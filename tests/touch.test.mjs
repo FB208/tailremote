@@ -9,7 +9,9 @@ function createFakeClock() {
   const timers = new Map();
   const origSetTimeout = globalThis.setTimeout;
   const origClearTimeout = globalThis.clearTimeout;
+  const origPerfNow = globalThis.performance.now.bind(globalThis.performance);
 
+  globalThis.performance.now = () => now;
   globalThis.setTimeout = (fn, delay = 0) => {
     const id = nextId++;
     timers.set(id, { fn, runAt: now + Math.max(0, Number(delay) || 0) });
@@ -43,6 +45,7 @@ function createFakeClock() {
     timers.clear();
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
+    globalThis.performance.now = origPerfNow;
   }
 
   return { advance, restore };
@@ -695,4 +698,88 @@ test('createDesktopView preserves physical pixel alignment across DPR, odd gutte
   stage.offsetHeight = stage.clientHeight = 0;
   resizeCb();
   assert.equal(view.frame, null);
+});
+
+test('native touch mode emits down/move/keep-alive/up and cancels 1st finger cleanly on 2-finger pinch upgrade', () => {
+  const clock = createFakeClock();
+  try {
+    const h = createTouchHarness({
+      stageRect: { left: 0, top: 0, width: 800, height: 450 },
+      videoWidth: 1600,
+      videoHeight: 900,
+      initialMode: 'native',
+    });
+    assert.equal(h.touchCursor.hidden, true);
+
+    // Single-finger press + stationary 50ms keep-alive (for Windows native long-press right-click) + move + lift
+    h.dispatchTouch('touchstart', [[400, 225]]);
+    assert.equal(h.sent.length, 1);
+    assert.equal(h.sent[0].type, 'touch');
+    assert.equal(h.sent[0].action, 'down');
+
+    clock.advance(110);
+    assert.equal(h.sent.length, 3);
+    assert.equal(h.sent[1].action, 'move');
+    assert.equal(h.sent[2].action, 'move');
+
+    h.dispatchTouch('touchmove', [[440, 260]]);
+    assert.equal(h.sent[3].action, 'move');
+
+    h.dispatchTouch('touchend', []);
+    assert.equal(h.sent[4].action, 'up');
+    clock.advance(100);
+    assert.equal(h.sent.length, 5); // keep-alive stopped cleanly
+
+    // 1st finger lands -> 2nd finger lands 20ms later -> 1st finger cancelled cleanly, local pinch zoom works, zero stray pointer clicks
+    h.sent.length = 0;
+    h.pointerEvents.length = 0;
+    h.dispatchTouch('touchstart', [[350, 225]]);
+    clock.advance(20);
+    h.dispatchTouch('touchstart', [[350, 225], [450, 225]]);
+    assert.deepEqual(h.sent.map((e) => [e.type, e.action]), [
+      ['touch', 'down'],
+      ['touch', 'cancel'],
+    ]);
+
+    h.dispatchTouch('touchmove', [[300, 225], [500, 225]]);
+    assert.ok(h.zoom.scale > 1);
+    const frameLeftBeforePan = h.zoom.frame.left;
+
+    // Parallel 2-finger drag while zoomed in pans the local canvas and NEVER sends wheel events
+    h.dispatchTouch('touchstart', [[300, 225], [500, 225]]);
+    h.dispatchTouch('touchmove', [[300, 175], [500, 175]]);
+    h.dispatchTouch('touchmove', [[240, 145], [440, 145]]);
+    assert.ok(h.zoom.frame.left < frameLeftBeforePan);
+    assert.equal(h.sent.filter((e) => e.type === 'wheel').length, 0);
+    h.dispatchTouch('touchend', [[240, 145]]);
+    h.dispatchTouch('touchend', []);
+    assert.equal(h.pointerEvents.length, 0);
+
+    // Quick 2-finger stationary tap (<400ms) triggers right-click at 2-finger midpoint
+    h.sent.length = 0;
+    h.pointerEvents.length = 0;
+    h.dispatchTouch('touchstart', [[360, 200]]);
+    clock.advance(25);
+    h.dispatchTouch('touchstart', [[360, 200], [440, 200]]);
+    clock.advance(120);
+    h.dispatchTouch('touchend', [[360, 200]]);
+    h.dispatchTouch('touchend', []);
+    assert.deepEqual(h.sent.map((e) => [e.type, e.action]), [
+      ['touch', 'down'],
+      ['touch', 'cancel'],
+    ]);
+    assert.deepEqual(h.pointerEvents.map((e) => [e.action, e.button]), [
+      ['down', 2],
+      ['up', 2],
+    ]);
+
+    // Prolonged 2-finger stationary hold (>=400ms) does NOT trigger accidental right-click
+    h.pointerEvents.length = 0;
+    h.dispatchTouch('touchstart', [[360, 200], [440, 200]]);
+    clock.advance(450);
+    h.dispatchTouch('touchend', []);
+    assert.equal(h.pointerEvents.length, 0);
+  } finally {
+    clock.restore();
+  }
 });

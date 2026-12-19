@@ -80,7 +80,7 @@ export function installTouchInput({
   function renderCursor() {
     if (!touchCursor) return;
     const { frame, viewport } = zoom;
-    const visible = Boolean(touchViewer && !hardwarePointer && mode() !== 'direct' && frame && viewport);
+    const visible = Boolean(touchViewer && !hardwarePointer && mode() !== 'direct' && mode() !== 'native' && frame && viewport);
     touchCursor.hidden = !visible;
     if (!visible) {
       mouseDock?.classList.remove('cursor-under');
@@ -144,6 +144,36 @@ export function installTouchInput({
 
   let gesture;
   let holdTimer;
+  let touchKeepAliveTimer = 0;
+
+  // 停止 Windows 原生触控的静止长按保活心跳
+  function stopTouchKeepAlive() {
+    if (touchKeepAliveTimer) {
+      clearTimeout(touchKeepAliveTimer);
+      touchKeepAliveTimer = 0;
+    }
+  }
+
+  // 启动 50ms 周期保活心跳，防止手指静止长按（如唤起 Windows 原生右键菜单）时内核超时断触
+  function armTouchKeepAlive() {
+    stopTouchKeepAlive();
+    touchKeepAliveTimer = setTimeout(() => {
+      touchKeepAliveTimer = 0;
+      if (gesture?.kind === 'native' && gesture.active) {
+        send({ type: 'touch', action: 'move', ...gesture.pos });
+        armTouchKeepAlive();
+      }
+    }, 50);
+  }
+
+  // 取消正在进行的单指原生触控（如第二根手指按下切入双指缩放或会话释放时）
+  function cancelNativeTouch() {
+    stopTouchKeepAlive();
+    if (gesture?.kind === 'native' && gesture.active) {
+      gesture.active = false;
+      send({ type: 'touch', action: 'cancel', ...gesture.pos });
+    }
+  }
   function clampCursorToViewport() {
     const { frame, viewport } = zoom;
     if (!frame || !viewport) return;
@@ -199,6 +229,7 @@ export function installTouchInput({
   }
 
   function endDrag() {
+    cancelNativeTouch();
     if (gesture?.drag) pointer('up', 0, modifiers());
     clearTimeout(holdTimer);
   }
@@ -217,17 +248,31 @@ export function installTouchInput({
       const count = touches.length;
       if (!count) return;
       const p = center(touches);
-      const direct = mode() === 'direct' && !state.buttons;
+      const curMode = mode();
+      const nativeTouch = curMode === 'native' && !state.buttons;
+      const direct = curMode === 'direct' && !state.buttons;
       if (document.activeElement !== softKeyboard) stage.focus({ preventScroll: true });
-      gesture = { count, last: p, start: p, direct, moved: false, drag: false };
+      gesture = { count, last: p, start: p, startAt: performance.now(), direct, native: nativeTouch, moved: false, drag: false };
       if (count >= 3) {
         gesture.kind = 'pan';
       } else if (count === 2) {
         gesture.kind = 'pair';
         gesture.span = span(touches);
         gesture.startSpan = gesture.span;
-        gesture.target = direct ? pointAt(p.x, p.y) : state.pos;
+        gesture.target = (direct || nativeTouch) ? pointAt(p.x, p.y) : state.pos;
         if (gesture.target) state.pos = gesture.target;
+      } else if (nativeTouch) {
+        const target = pointAt(p.x, p.y);
+        if (target) {
+          state.pos = target;
+          gesture.kind = 'native';
+          gesture.pos = target;
+          gesture.active = true;
+          send({ type: 'touch', action: 'down', ...target });
+          armTouchKeepAlive();
+        } else {
+          gesture = null;
+        }
       } else if (direct) {
         const target = pointAt(p.x, p.y);
         if (target) state.pos = target;
@@ -256,6 +301,17 @@ export function installTouchInput({
       const touches = event.targetTouches;
       if (touches.length !== g.count) return;
       const p = center(touches);
+      if (g.kind === 'native') {
+        if (!g.active) return;
+        const nextPos = pointAt(p.x, p.y, true);
+        state.pos = nextPos;
+        g.pos = nextPos;
+        g.moved = true;
+        g.last = p;
+        send({ type: 'touch', action: 'move', ...nextPos });
+        armTouchKeepAlive();
+        return;
+      }
       const dx = p.x - g.last.x,
         dy = p.y - g.last.y;
       const travel = Math.hypot(dx, dy);
@@ -264,13 +320,18 @@ export function installTouchInput({
         if (g.kind === 'pair') {
           const totalSpread = Math.abs(distance - g.startSpan);
           const totalTravel = Math.hypot(p.x - g.start.x, p.y - g.start.y);
-          if (Math.max(totalSpread, totalTravel) < 12) return;
-          // Lock once using cumulative motion: spread zooms, parallel motion scrolls.
-          g.kind = totalSpread >= totalTravel * 0.7 && totalSpread >= 10 ? 'pinch' : 'scroll';
+          if (g.native) {
+            if (Math.max(totalSpread, totalTravel) < 8) return;
+            g.kind = 'pinch';
+          } else {
+            if (Math.max(totalSpread, totalTravel) < 12) return;
+            // Lock once using cumulative motion: spread zooms, parallel motion scrolls.
+            g.kind = totalSpread >= totalTravel * 0.7 && totalSpread >= 10 ? 'pinch' : 'scroll';
+          }
         }
         if (g.kind === 'pinch') {
           if (g.span > 0) zoom.zoomAt((zoom.scale * distance) / g.span, g.last, p);
-          if (!g.direct) {
+          if (!g.direct && !g.native) {
             clampCursorToViewport();
           }
         } else if (g.target) {
@@ -306,15 +367,25 @@ export function installTouchInput({
       if (event.cancelable) event.preventDefault();
       clearTimeout(holdTimer);
       if (event.targetTouches.length) return;
+      if (gesture.kind === 'native') {
+        stopTouchKeepAlive();
+        if (gesture.active) {
+          gesture.active = false;
+          send({ type: 'touch', action: 'up', ...gesture.pos });
+        }
+        gesture = null;
+        return;
+      }
       if (gesture.drag) endDrag();
       else if (gesture.kind === 'pinch' || gesture.kind === 'pan') {
-        if (!gesture.direct) {
+        if (!gesture.direct && !gesture.native) {
           clampCursorToViewport();
           pointer('move', 0, modifiers());
         }
       } else if (
         !gesture.moved &&
-        (gesture.count === 1 || gesture.target)
+        (gesture.count === 1 || gesture.target) &&
+        (!gesture.native || performance.now() - gesture.startAt < 400)
       ) {
         const button = gesture.count === 2 ? 2 : 0;
         pulseCursorClick();
@@ -440,6 +511,7 @@ export function installTouchInput({
     clearHudAvoidance: () => statsHud?.classList.remove('cursor-near'),
     moveTrackpad,
     cancelGesture() {
+      cancelNativeTouch();
       clearTimeout(holdTimer);
       gesture = null;
     },

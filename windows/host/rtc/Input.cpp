@@ -14,15 +14,15 @@ constexpr uint8_t kHangulSlot = 0x7Fu;
 constexpr uint8_t kHanjaSlot = 0xFFu;
 constexpr double kMagnifyWheelScale = 600.0;
 
-void syncDesktop(bool force = false) {
+bool syncDesktop(bool force = false) {
     thread_local auto lastSync = std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
     if (!force && lastSync.time_since_epoch().count() != 0 &&
         now - lastSync < std::chrono::milliseconds(500)) {
-        return;
+        return false;
     }
     lastSync = now;
-    syncThreadInputDesktop();
+    return syncThreadInputDesktop();
 }
 
 // Encodes an IBM PC AT Set-1 physical scan code in 1 byte (0 = unmapped):
@@ -233,12 +233,72 @@ void Input::handleMagnify(std::string_view phase, bool hasPos, double x, double 
         if (delta) mouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(delta));
     }
 }
+// 将归一化触点坐标映射为物理屏幕像素并注入 Windows 原生触屏事件
+void Input::handleTouch(uint8_t phase, double xNorm, double yNorm) {
+    if (phase > 3) return;
+    const double cx = std::isfinite(xNorm) ? std::clamp(xNorm, 0.0, 1.0) : 0.0;
+    const double cy = std::isfinite(yNorm) ? std::clamp(yNorm, 0.0, 1.0) : 0.0;
+    const LONG px = bounds_.left + static_cast<LONG>(std::lround(cx * static_cast<double>(std::max<LONG>(0, bounds_.right - bounds_.left - 1))));
+    const LONG py = bounds_.top + static_cast<LONG>(std::lround(cy * static_cast<double>(std::max<LONG>(0, bounds_.bottom - bounds_.top - 1))));
+
+    auto inject = [&](POINT pt, POINTER_FLAGS flags, bool allowRecreate) {
+        if (sink_) return;
+        if (!touchDevice_) {
+            touchDevice_ = CreateSyntheticPointerDevice(PT_TOUCH, 2, POINTER_FEEDBACK_DEFAULT);
+            if (!touchDevice_) return;
+        }
+        POINTER_TYPE_INFO pti{};
+        pti.type = PT_TOUCH;
+        auto& contact = pti.touchInfo;
+        contact.pointerInfo.pointerType = PT_TOUCH;
+        contact.pointerInfo.pointerId = 0;
+        contact.pointerInfo.ptPixelLocation = pt;
+        contact.pointerInfo.pointerFlags = flags;
+        contact.touchFlags = TOUCH_FLAG_NONE;
+        contact.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+        contact.orientation = 90;
+        contact.pressure = 32000;
+        contact.rcContact = {pt.x - 2, pt.y - 2, pt.x + 2, pt.y + 2};
+        if (!InjectSyntheticPointerInput(touchDevice_, &pti, 1) && allowRecreate) {
+            syncDesktop(true);
+            DestroySyntheticPointerDevice(touchDevice_);
+            touchDevice_ = CreateSyntheticPointerDevice(PT_TOUCH, 2, POINTER_FEEDBACK_DEFAULT);
+            if (touchDevice_) InjectSyntheticPointerInput(touchDevice_, &pti, 1);
+        }
+    };
+
+    if (phase == 0) { // down
+        if (touchDown_) {
+            inject(lastTouchPx_, POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false);
+        }
+        lastTouchPx_ = {px, py};
+        touchDown_ = true;
+        inject(lastTouchPx_, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, true);
+    } else if (phase == 1) { // move / keep-alive
+        if (!touchDown_) return;
+        lastTouchPx_ = {px, py};
+        inject(lastTouchPx_, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, false);
+    } else if (phase == 2) { // up
+        if (!touchDown_) return;
+        lastTouchPx_ = {px, py};
+        touchDown_ = false;
+        inject(lastTouchPx_, POINTER_FLAG_UP, false);
+    } else { // cancel
+        if (!touchDown_) return;
+        touchDown_ = false;
+        inject(lastTouchPx_, POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false);
+    }
+}
 void Input::receiveBinary(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     const uint8_t tag = data[0];
     std::lock_guard lock(mutex_);
     if (closed_) return;
-    if (!sink_) syncDesktop();
+    if (!sink_ && syncDesktop() && touchDevice_) {
+        DestroySyntheticPointerDevice(touchDevice_);
+        touchDevice_ = nullptr;
+        touchDown_ = false;
+    }
     switch (tag) {
     case 0x01: { // mousemove: type(u8=1), mods(u8), x(u16), y(u16), seq(u32)
         if (len != 10) return;
@@ -300,6 +360,14 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
         handleKey(code, tag == 0x05);
         break;
     }
+    case 0x07: { // touch: type(u8=7), phase(u8: 0=down,1=move,2=up,3=cancel), x(u16), y(u16)
+        if (len != 6) return;
+        const uint8_t phase = data[1];
+        const uint16_t xRaw = readLE16(data + 2);
+        const uint16_t yRaw = readLE16(data + 4);
+        handleTouch(phase, static_cast<double>(xRaw) / 65535.0, static_cast<double>(yRaw) / 65535.0);
+        break;
+    }
     default:
         break;
     }
@@ -311,7 +379,11 @@ void Input::receive(std::string_view message) {
     if (!e.isObject()) return;
     std::lock_guard lock(mutex_);
     if (closed_) return;
-    if (!sink_) syncDesktop();
+    if (!sink_ && syncDesktop() && touchDevice_) {
+        DestroySyntheticPointerDevice(touchDevice_);
+        touchDevice_ = nullptr;
+        touchDown_ = false;
+    }
     auto type = e.str("type");
     auto action = e.str("action");
     if (type == "key") {
@@ -360,9 +432,19 @@ void Input::receive(std::string_view message) {
         auto xv = e["x"], yv = e["y"];
         const bool hasPos = xv.isNum() && yv.isNum();
         handleMagnify(e.str("phase"), hasPos, hasPos ? xv.num() : 0.0, hasPos ? yv.num() : 0.0, e.num("amount", 0.0));
+    } else if (type == "touch") {
+        uint8_t phase = 255;
+        if (action == "down") phase = 0;
+        else if (action == "move") phase = 1;
+        else if (action == "up") phase = 2;
+        else if (action == "cancel") phase = 3;
+        if (phase <= 3) handleTouch(phase, e.num("x", 0.5), e.num("y", 0.5));
     }
 }
 void Input::releaseLocked() {
+    if (touchDown_) {
+        handleTouch(3, 0.0, 0.0);
+    }
     for (unsigned w = 0; w < 4; ++w) {
         uint64_t bits = keys_[w];
         keys_[w] = 0;
@@ -388,5 +470,9 @@ void Input::close() {
     std::lock_guard lock(mutex_);
     closed_ = true;
     releaseLocked();
+    if (touchDevice_) {
+        DestroySyntheticPointerDevice(touchDevice_);
+        touchDevice_ = nullptr;
+    }
 }
 }

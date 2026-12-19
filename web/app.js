@@ -45,6 +45,7 @@ const DEFAULTS = {
   dataSaver: false,
   audio: true,
   touch: 'trackpad',
+  touchMode: 'touch',
   view: 'fit',
   hud: false,
   hdr: false,
@@ -639,7 +640,10 @@ function startViewer() {
     stage,
     touchCursor: $('touchCursor'),
     softKeyboard: $('softKeyboard'),
-    mode: () => prefs?.touch || 'trackpad',
+    mode: () => {
+      if (prefs?.touchMode === 'trackpad') return 'trackpad';
+      return host?.platform === 'windows' ? 'native' : 'direct';
+    },
     getHost,
     getSwapCtrlCmd,
     getVoiceInput,

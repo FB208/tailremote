@@ -4,6 +4,7 @@ const BIN_MOUSE_UP = 0x03;
 const BIN_WHEEL = 0x04;
 const BIN_KEY_DOWN = 0x05;
 const BIN_KEY_UP = 0x06;
+const BIN_TOUCH = 0x07;
 const textEncoder = new TextEncoder();
 const toU16 = (n) => Math.round(Math.max(0, Math.min(1, n)) * 65535);
 
@@ -17,6 +18,7 @@ export function setReliableChannelCloseHandler(handler) {
 export function inputSender(channel, mouseChannel) {
   let pendingMove = null;
   let pendingWheel = null;
+  let pendingTouchMove = null;
   let pointerSeq = 0;
   let lastMoveTime = -Infinity;
   let lastDragMoveTime = -Infinity;
@@ -56,6 +58,8 @@ export function inputSender(channel, mouseChannel) {
   const wheelView = new DataView(wheelBuf);
   const keyBuf = new ArrayBuffer(260);
   const keyBytes = new Uint8Array(keyBuf);
+  const touchBuf = new ArrayBuffer(6);
+  const touchView = new DataView(touchBuf);
   const moveChannel = (event) => (!event.buttons && mouseChannel?.readyState === 'open' ? mouseChannel : channel);
   const nextPointerSeq = () => {
     pointerSeq = (pointerSeq + 1) >>> 0;
@@ -216,6 +220,22 @@ export function inputSender(channel, mouseChannel) {
     keyBytes[3] = written;
     channel.send(keyBytes.subarray(0, 4 + written));
   }
+  // 将原生触屏事件编码为 6 字节二进制帧发送
+  function sendTouch(phase, x, y) {
+    touchView.setUint8(0, BIN_TOUCH);
+    touchView.setUint8(1, phase);
+    touchView.setUint16(2, toU16(x), true);
+    touchView.setUint16(4, toU16(y), true);
+    channel.send(touchBuf);
+  }
+  // 在通道缓冲区排空时冲刷合并后的触屏移动帧
+  function flushTouchMove(force = false) {
+    if (!pendingTouchMove || channel.readyState !== 'open') return;
+    if (!force && (channel.bufferedAmount || 0) > 0) return;
+    const ev = pendingTouchMove;
+    pendingTouchMove = null;
+    sendTouch(1, ev.x, ev.y);
+  }
   channel.bufferedAmountLowThreshold = 0;
   if (mouseChannel) mouseChannel.bufferedAmountLowThreshold = 0;
   function canSendMove(target) {
@@ -288,6 +308,7 @@ export function inputSender(channel, mouseChannel) {
       lastRelSendStart = 0;
     }
     if (channel.readyState === 'open') {
+      flushTouchMove();
       flushWheel();
       flushMove();
       flushDeferredSettle();
@@ -364,6 +385,7 @@ export function inputSender(channel, mouseChannel) {
   function cancelPending() {
     clearMovePending();
     pendingWheel = null;
+    pendingTouchMove = null;
     if (wheelPaceTimer) {
       clearTimeout(wheelPaceTimer);
       wheelPaceTimer = 0;
@@ -422,6 +444,20 @@ export function inputSender(channel, mouseChannel) {
       }
       flushWheel(true);
       sendButton(event);
+    } else if (event.type === 'touch') {
+      if (event.action === 'move') {
+        pendingTouchMove = event;
+        flushTouchMove();
+      } else if (event.action === 'down') {
+        pendingTouchMove = null;
+        sendTouch(0, event.x, event.y);
+      } else if (event.action === 'up') {
+        flushTouchMove(true);
+        sendTouch(2, event.x, event.y);
+      } else if (event.action === 'cancel') {
+        pendingTouchMove = null;
+        sendTouch(3, event.x || 0, event.y || 0);
+      }
     } else if (
       event.type === 'key' &&
       (event.action === 'down' || event.action === 'up') &&

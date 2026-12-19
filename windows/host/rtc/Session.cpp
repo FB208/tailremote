@@ -157,7 +157,7 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     if (!data || len == 0 || self->closed_.load(std::memory_order_acquire)) return;
     self->peerEventCount_.fetch_add(1, std::memory_order_relaxed);
     if (data[0] != '{') {
-        if (data[0] >= 0x01 && data[0] <= 0x06) {
+        if (data[0] >= 0x01 && data[0] <= 0x07) {
             self->input_.receiveBinary(data, len);
             return;
         }

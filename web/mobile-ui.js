@@ -48,7 +48,7 @@ export function installMobileUI({
     }
     const prefs = getPrefs();
     if (!prefs) return;
-    const mouseOn = prefs.touch !== 'direct';
+    const mouseOn = prefs.touchMode === 'trackpad';
     const kbOpen = !keyBar.hidden;
     if (draggingCount === 0) {
       mouseDock.style.transition = '';
@@ -70,7 +70,7 @@ export function installMobileUI({
   mouseButton.onclick = () => {
     const prefs = getPrefs();
     if (!prefs) return;
-    prefs.touch = prefs.touch === 'direct' ? 'trackpad' : 'direct';
+    prefs.touchMode = prefs.touchMode === 'trackpad' ? 'touch' : 'trackpad';
     save();
     refreshTouchMode();
     restoreStageFocus?.(mouseButton);
