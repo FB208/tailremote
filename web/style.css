@@ -1997,9 +1997,8 @@ body:not(.touch-mode) .touch-only {
 #keyBar .keyBarArrows button:active {
   background: rgba(255, 255, 255, 0.16);
 }
-body.touch-mode #full,
 body.touch-mode #voiceInput,
-body.touch-mode #toolbar .divider {
+body.touch-mode #displaySwitcher .divider {
   display: none;
 }
 body.touch-mode #toolbar .touch-only:not([hidden]) {
