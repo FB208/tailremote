@@ -79,6 +79,7 @@
   "panel.openNewTab": "在新标签页打开",
   "panel.openNamedNewTab": "在新标签页打开 {name}",
   "panel.removeVirtual": "移除虚拟显示器",
+  "panel.virtualOnly": "仅虚拟屏（关闭原屏）",
   "panel.addVirtualRow": "+ 添加虚拟显示器",
   "panel.addingVirtualDriver": "正在配置虚拟显示器… 如弹出 Windows 驱动安装窗口请点击安装",
   "panel.addVirtualTitle": "创建与当前屏幕 1:1 匹配的虚拟显示器",

@@ -148,9 +148,14 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         }
         return outputs;
     };
+    // 恢复临时显示器状态（含退出仅虚拟屏并点亮物理原屏、还原物理屏临时分辨率）
     auto restoreModes = [&] {
-        bool complete=true;
-        for (auto& d : state.available()) if (!modes::restore(d)) complete=false;
+        bool complete = true;
+        if (vdd::isVirtualOnlyActive()) {
+            std::string err;
+            if (!vdd::disableVirtualOnlyMode(err)) complete = false;
+        }
+        for (auto& d : state.available()) if (!modes::restore(d)) complete = false;
         return complete;
     };
     using Clock = std::chrono::steady_clock;

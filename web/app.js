@@ -95,6 +95,13 @@ function startViewer() {
   };
   let voiceInput = !touchViewer && localStorage.getItem('tailremote.voiceInput') === '1';
   const getVoiceInput = () => voiceInput;
+  let virtualOnly = localStorage.getItem('tailremote.virtualOnly') === '1';
+  const getVirtualOnly = () => virtualOnly;
+  // 更新并持久化“仅虚拟屏（关闭原屏）”开关状态
+  const setVirtualOnly = (enabled) => {
+    virtualOnly = Boolean(enabled);
+    localStorage.setItem('tailremote.virtualOnly', virtualOnly ? '1' : '0');
+  };
   const getCurrent = () => session?.current;
   const beginSelection = () => ++selectionGeneration;
   const getSelectionGeneration = () => selectionGeneration;
@@ -350,6 +357,22 @@ function startViewer() {
         $('reconnect').hidden = true;
         return;
       }
+      let autoVirtualApplied = false;
+      if (host.platform === 'windows' && host.virtualDisplays !== false && virtualOnly && !host.virtualOnly) {
+        try {
+          await api('/api/displays', 'POST', {
+            ...viewerMatchTarget('windows', { virtual: true }),
+            exclusive: true,
+          });
+          if (!isSelectionCurrent(generation)) return;
+          host = await api('/api/status');
+          if (!isSelectionCurrent(generation)) return;
+          autoVirtualApplied = true;
+        } catch (vErr) {
+          if (!isSelectionCurrent(generation)) return;
+          transfer?.showToast(vErr.message, 5000);
+        }
+      }
       const routeID =
         location.pathname.split('/')[1] === 'display'
           ? decodeURIComponent(location.pathname.split('/')[2] || '')
@@ -368,7 +391,7 @@ function startViewer() {
       if (fellBackFromRoute) {
         history.replaceState(null, '', '/display/' + encodeURIComponent(next.id));
       }
-      await selectDisplay(next, false, generation);
+      await selectDisplay(next, false, generation, !autoVirtualApplied);
     } catch (error) {
       if (!isSelectionCurrent(generation)) return;
       if (error.status === 401 || error.authRequired) {
@@ -641,6 +664,8 @@ function startViewer() {
     getPrefs,
     getSwapCtrlCmd,
     setSwapCtrlCmd,
+    getVirtualOnly,
+    setVirtualOnly,
     getCurrent,
     save,
     streamMode,

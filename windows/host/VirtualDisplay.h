@@ -58,6 +58,15 @@ bool setVirtualDisplay(int width, int height, bool hiDPI, std::string& error);
 // Removes active virtual display (sets count=0 and reloads driver).
 bool removeVirtualDisplay(std::string& error);
 
+// 检测当前是否处于“仅虚拟屏（物理原屏已关闭）”状态
+bool isVirtualOnlyActive();
+
+// 开启“仅虚拟屏”模式：保存物理多屏拓扑快照，启用 1:1 虚拟屏并关闭所有物理原屏
+bool enableVirtualOnlyMode(int width, int height, bool hiDPI, std::string& error);
+
+// 退出“仅虚拟屏”模式：恢复点亮所有物理原屏并移除虚拟屏
+bool disableVirtualOnlyMode(std::string& error);
+
 // Returns true if the current process is elevated (Administrator or LocalSystem).
 bool isProcessElevated();
 

@@ -246,6 +246,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                .set("remoteUnlock", serviceInstalled())
                .set("displayModes", physicalModes)
                .set("virtualDisplays", physicalModes)
+               .set("virtualOnly", physicalModes && vdd::isVirtualOnlyActive())
                .set("virtualDisplayDriverInstalled", vddState != vdd::DriverState::NotInstalled)
                .set("virtualDisplayDriverDisabled", vddState == vdd::DriverState::Disabled);
         auto sessArr = payload.addArr("sessions");
@@ -569,6 +570,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!dim("width", 1920, reqW) || !dim("height", 1080, reqH))
             return replyError(res, "Invalid display dimensions", 400);
         bool hiDPI = body.boolean("hiDPI", false);
+        const bool exclusive = body.boolean("exclusive", false);
         if (!vdd::isDriverInstalled()) {
             if (vdd::isProcessElevated()) {
                 int pxW = std::clamp(reqW * (hiDPI ? 2 : 1), 640, 5120) & ~1;
@@ -585,14 +587,16 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                     std::lock_guard lock(mutex);
                     state.lastVddInstallError.clear();
                 }
-                auto list = available();
-                auto d = std::find_if(list.begin(), list.end(), [](const auto& item){ return vdd::isVirtualOutput(item.name); });
-                if (d != list.end() &&
-                    (d->bounds.right - d->bounds.left) == pxW &&
-                    (d->bounds.bottom - d->bounds.top) == pxH) {
-                    auto outDoc = MutJsonDoc::object();
-                    modes::writeRow(outDoc.root(), *d);
-                    return reply(res, outDoc);
+                if (!exclusive) {
+                    auto list = available();
+                    auto d = std::find_if(list.begin(), list.end(), [](const auto& item){ return vdd::isVirtualOutput(item.name); });
+                    if (d != list.end() &&
+                        (d->bounds.right - d->bounds.left) == pxW &&
+                        (d->bounds.bottom - d->bounds.top) == pxH) {
+                        auto outDoc = MutJsonDoc::object();
+                        modes::writeRow(outDoc.root(), *d);
+                        return reply(res, outDoc);
+                    }
                 }
             } else {
                 auto outDoc = MutJsonDoc::object();
@@ -602,8 +606,20 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
             }
         }
         std::string err;
-        if (!vdd::setVirtualDisplay(reqW, reqH, hiDPI, err)) {
+        const bool applied = exclusive
+            ? vdd::enableVirtualOnlyMode(reqW, reqH, hiDPI, err)
+            : vdd::setVirtualDisplay(reqW, reqH, hiDPI, err);
+        if (!applied) {
             return replyError(res, err.empty() ? "Could not create virtual display." : err, 500);
+        }
+        if (exclusive) {
+            std::lock_guard lock(mutex);
+            restorePending = true;
+            if (sessions.empty()) {
+                idleSince = std::chrono::steady_clock::now() + std::chrono::seconds(7);
+            } else {
+                idleSince.reset();
+            }
         }
         auto list = available();
         auto d = std::find_if(list.begin(), list.end(), [](const auto& item){ return vdd::isVirtualOutput(item.name); });
@@ -619,8 +635,9 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         auto d = (reqId == "virtual")
             ? std::find_if(list.begin(), list.end(), [](const auto& item){ return vdd::isVirtualOutput(item.name); })
             : std::find_if(list.begin(), list.end(), [&](const auto& item){ return item.id == reqId && vdd::isVirtualOutput(item.name); });
-        if (d == list.end()) return replyError(res, "Virtual display not found.", 404);
-        const std::string removedId = d->id;
+        if (d == list.end() && !(reqId == "virtual" && vdd::isVirtualOnlyActive()))
+            return replyError(res, "Virtual display not found.", 404);
+        const std::string removedId = (d != list.end()) ? d->id : std::string();
         std::string err;
         if (!vdd::removeVirtualDisplay(err))
             return replyError(res, err.empty() ? "Could not remove virtual display." : err, 500);

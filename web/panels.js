@@ -87,6 +87,8 @@ export function installPanels({
   getPrefs,
   getSwapCtrlCmd,
   setSwapCtrlCmd,
+  getVirtualOnly,
+  setVirtualOnly,
   getCurrent,
   save,
   streamMode,
@@ -282,6 +284,7 @@ export function installPanels({
             remove.disabled = true;
             const removalGeneration = getSelectionGeneration();
             try {
+              if (getHost()?.virtualOnly) setVirtualOnly?.(false);
               await api('/api/displays/' + encodeURIComponent(d.id), 'DELETE');
               if (!isSelectionCurrent(removalGeneration)) return;
               closePanel();
@@ -403,11 +406,65 @@ export function installPanels({
       }
       if (!modeHost?.querySelector('fieldset:disabled')) renderModeControls(getHost());
     };
-    if (!touchViewer || showModes) {
+    const canVirtualOnly = hostSnapshot.platform === 'windows' && hostSnapshot.virtualDisplays !== false;
+    if (!touchViewer || showModes || canVirtualOnly) {
       content.append(el('div', null, 'panelDivider'));
 
       const controlsBox = el('div', null, 'controlsSection');
       content.append(controlsBox);
+      if (canVirtualOnly) {
+        segmentedField(
+          controlsBox,
+          t('panel.virtualOnly'),
+          [
+            ['off', t('panel.off')],
+            ['on', t('panel.on')],
+          ],
+          hostSnapshot.virtualOnly ? 'on' : 'off',
+          async (v) => {
+            if (creatingVirtualDisplay) return;
+            const enable = v === 'on';
+            setVirtualOnly?.(enable);
+            creatingVirtualDisplay = true;
+            const switchGen = beginSelection();
+            closePanel();
+            const driverHintTimer =
+              enable && showToast
+                ? setTimeout(() => {
+                    if (isSelectionCurrent(switchGen)) showToast(t('panel.addingVirtualDriver'), 8000);
+                  }, 1000)
+                : null;
+            try {
+              if (enable) {
+                const created = await api('/api/displays', 'POST', {
+                  ...viewerMatchTarget('windows', { virtual: true }),
+                  exclusive: true,
+                });
+                if (!isSelectionCurrent(switchGen)) return;
+                const refreshed = await api('/api/status');
+                if (!isSelectionCurrent(switchGen)) return;
+                setHost(refreshed);
+                await selectDisplay(created, true, switchGen, false);
+              } else {
+                await api('/api/displays/virtual', 'DELETE');
+                if (!isSelectionCurrent(switchGen)) return;
+                const refreshed = await api('/api/status');
+                if (!isSelectionCurrent(switchGen)) return;
+                setHost(refreshed);
+                const fallback = refreshed.displays.find((item) => item.primary) || refreshed.displays[0];
+                if (fallback) await selectDisplay(fallback, true, switchGen);
+                else await load();
+              }
+            } catch (error) {
+              if (!isSelectionCurrent(switchGen)) return;
+              if (showToast) showToast(error.message, 5000);
+            } finally {
+              creatingVirtualDisplay = false;
+              if (driverHintTimer) clearTimeout(driverHintTimer);
+            }
+          },
+        );
+      }
       if (!touchViewer) {
         segmentedField(
           controlsBox,

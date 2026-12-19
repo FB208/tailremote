@@ -98,6 +98,7 @@ const EN_DICT = {
   "panel.openNewTab": "Open in new tab",
   "panel.openNamedNewTab": "Open {name} in new tab",
   "panel.removeVirtual": "Remove virtual display",
+  "panel.virtualOnly": "Virtual display only",
   "panel.addVirtualRow": "+ Add virtual display",
   "panel.addingVirtualDriver": "Setting up virtual display… approve any Windows driver prompt if shown",
   "panel.addVirtualTitle": "Create a virtual display matched 1:1 to this screen",
@@ -323,11 +324,13 @@ const LOCAL_EXTRA_PACKS = {
     'toolbar.voice': '语音',
     'toolbar.voiceEnable': '开启本地语音输入',
     'toolbar.voiceDisable': '关闭本地语音输入',
+    'panel.virtualOnly': '仅虚拟屏（关闭原屏）',
   },
   'zh-Hant': {
     'toolbar.voice': '語音',
     'toolbar.voiceEnable': '開啟本機語音輸入',
     'toolbar.voiceDisable': '關閉本機語音輸入',
+    'panel.virtualOnly': '僅虛擬螢幕（關閉原螢幕）',
   },
 };
 

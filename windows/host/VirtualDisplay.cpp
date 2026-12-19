@@ -13,7 +13,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cwchar>
+#include <cstring>
 #include <memory>
+#include <mutex>
 
 namespace tv::vdd {
 using detail::runHiddenProcess;
@@ -21,7 +23,25 @@ namespace {
 
 constexpr wchar_t kConfigDir[] = L"C:\\VirtualDisplayDriver";
 constexpr wchar_t kConfigFile[] = L"C:\\VirtualDisplayDriver\\vdd_settings.xml";
+constexpr wchar_t kSnapshotFile[] = L"C:\\VirtualDisplayDriver\\physical_snapshot.bin";
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\MTTVirtualDisplayPipe";
+constexpr uint32_t kSnapshotMagic = 0x5452564Fu; // 'TRVO'
+
+struct SavedPhysicalHeader {
+    uint32_t magic;
+    uint32_t count;
+};
+
+struct SavedPhysicalEntry {
+    wchar_t deviceName[32];
+    wchar_t monitorId[256];
+    DEVMODEW mode;
+    uint32_t isPrimary;
+};
+
+std::mutex gVirtualOnlyMutex;
+std::vector<DISPLAYCONFIG_PATH_INFO> gSavedCcdPaths;
+std::vector<DISPLAYCONFIG_MODE_INFO> gSavedCcdModes;
 
 std::wstring toLowerWide(std::wstring s) {
     for (auto& c : s) c = towlower(c);
@@ -171,6 +191,186 @@ bool attachVirtualDisplay(const std::wstring& deviceName, int targetW, int targe
         }
     }
     return !findVirtualDisplayDeviceName(true).empty();
+}
+
+// 统计当前已附着到桌面的非虚拟（物理）显示器数量
+int countAttachedPhysicalDisplays() {
+    int count = 0;
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (!isVirtualOutput(dd.DeviceName)) ++count;
+    }
+    return count;
+}
+
+// 获取指定显示设备的底层显示器硬件接口标识
+std::wstring queryMonitorInterfaceId(const wchar_t* gdiDeviceName) {
+    DISPLAY_DEVICEW mon{};
+    mon.cb = sizeof(mon);
+    if (!EnumDisplayDevicesW(gdiDeviceName, 0, &mon, EDD_GET_DEVICE_INTERFACE_NAME)) return {};
+    return mon.DeviceID;
+}
+
+// 采集当前所有已附着物理显示器的 CCD 拓扑与 GDI 模式快照
+void capturePhysicalTopology(std::vector<DISPLAYCONFIG_PATH_INFO>& ccdPathsOut,
+                             std::vector<DISPLAYCONFIG_MODE_INFO>& ccdModesOut,
+                             std::vector<SavedPhysicalEntry>& gdiEntriesOut) {
+    ccdPathsOut.clear();
+    ccdModesOut.clear();
+    gdiEntriesOut.clear();
+
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) == ERROR_SUCCESS && pathCount > 0) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) == ERROR_SUCCESS) {
+            paths.resize(pathCount);
+            modes.resize(modeCount);
+            bool hasPhysPath = false;
+            for (auto& path : paths) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+                srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                srcName.header.size = sizeof(srcName);
+                srcName.header.adapterId = path.sourceInfo.adapterId;
+                srcName.header.id = path.sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS &&
+                    isVirtualOutput(srcName.viewGdiDeviceName)) {
+                    path.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+                } else {
+                    hasPhysPath = true;
+                }
+            }
+            if (hasPhysPath) {
+                ccdPathsOut = std::move(paths);
+                ccdModesOut = std::move(modes);
+            }
+        }
+    }
+
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (isVirtualOutput(dd.DeviceName)) continue;
+        DEVMODEW cur{};
+        cur.dmSize = sizeof(cur);
+        if (!EnumDisplaySettingsExW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &cur, 0)) continue;
+        SavedPhysicalEntry entry{};
+        wcsncpy_s(entry.deviceName, dd.DeviceName, _TRUNCATE);
+        std::wstring monId = queryMonitorInterfaceId(dd.DeviceName);
+        if (!monId.empty()) wcsncpy_s(entry.monitorId, monId.c_str(), _TRUNCATE);
+        entry.mode = cur;
+        entry.isPrimary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) ? 1u : 0u;
+        gdiEntriesOut.push_back(entry);
+    }
+}
+
+// 将物理屏 GDI 快照原子写入磁盘，供服务重启或断电后自愈恢复
+bool writePhysicalSnapshotFile(const std::vector<SavedPhysicalEntry>& entries) {
+    if (!fs::isDirectory(kConfigDir)) {
+        const std::wstring sddl = fs::buildVddConfigDirSddl(fs::activeInteractiveUserSidString());
+        if (!fs::ensureProtectedDirectory(kConfigDir, sddl.c_str())) return false;
+    }
+    SavedPhysicalHeader hdr{kSnapshotMagic, static_cast<uint32_t>(entries.size())};
+    std::vector<uint8_t> buf(sizeof(hdr) + entries.size() * sizeof(SavedPhysicalEntry));
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    if (!entries.empty()) {
+        std::memcpy(buf.data() + sizeof(hdr), entries.data(), entries.size() * sizeof(SavedPhysicalEntry));
+    }
+    return fs::writeFileAtomicExclusive(kSnapshotFile, L"phys_snap", reinterpret_cast<const char*>(buf.data()), buf.size());
+}
+
+// 从磁盘读取之前持久化的物理屏 GDI 快照
+std::vector<SavedPhysicalEntry> readPhysicalSnapshotFile() {
+    std::vector<SavedPhysicalEntry> out;
+    HANDLE h = CreateFileW(kSnapshotFile, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    SavedPhysicalHeader hdr{};
+    DWORD got = 0;
+    if (ReadFile(h, &hdr, sizeof(hdr), &got, nullptr) && got == sizeof(hdr) &&
+        hdr.magic == kSnapshotMagic && hdr.count > 0 && hdr.count <= 16) {
+        out.resize(hdr.count);
+        const DWORD want = hdr.count * static_cast<DWORD>(sizeof(SavedPhysicalEntry));
+        if (!ReadFile(h, out.data(), want, &got, nullptr) || got != want) {
+            out.clear();
+        }
+    }
+    CloseHandle(h);
+    return out;
+}
+
+// 将虚拟显示器置为主屏 (0,0) 并分离所有物理显示器使其黑屏待机
+bool detachPhysicalDisplays() {
+    std::vector<std::wstring> physDevs;
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (!isVirtualOutput(dd.DeviceName)) physDevs.emplace_back(dd.DeviceName);
+    }
+    if (physDevs.empty()) return !findVirtualDisplayDeviceName(true).empty();
+
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) == ERROR_SUCCESS && pathCount > 0) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) == ERROR_SUCCESS) {
+            paths.resize(pathCount);
+            modes.resize(modeCount);
+            bool sawVirt = false;
+            for (auto& path : paths) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+                srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                srcName.header.size = sizeof(srcName);
+                srcName.header.adapterId = path.sourceInfo.adapterId;
+                srcName.header.id = path.sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS) continue;
+                if (isVirtualOutput(srcName.viewGdiDeviceName)) {
+                    sawVirt = true;
+                    if (path.sourceInfo.modeInfoIdx < modes.size() &&
+                        modes[path.sourceInfo.modeInfoIdx].infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE) {
+                        modes[path.sourceInfo.modeInfoIdx].sourceMode.position = {0, 0};
+                    }
+                } else {
+                    path.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+                }
+            }
+            if (sawVirt) {
+                SetDisplayConfig(static_cast<UINT32>(paths.size()), paths.data(),
+                                 static_cast<UINT32>(modes.size()), modes.data(),
+                                 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+            }
+        }
+    }
+
+    if (countAttachedPhysicalDisplays() > 0) {
+        std::wstring virtDev = findVirtualDisplayDeviceName(true);
+        DEVMODEW vdm{};
+        vdm.dmSize = sizeof(vdm);
+        if (!virtDev.empty() && EnumDisplaySettingsExW(virtDev.c_str(), ENUM_CURRENT_SETTINGS, &vdm, 0)) {
+            vdm.dmPosition.x = 0;
+            vdm.dmPosition.y = 0;
+            vdm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+            ChangeDisplaySettingsExW(virtDev.c_str(), &vdm, nullptr, CDS_UPDATEREGISTRY | CDS_SET_PRIMARY | CDS_NORESET, nullptr);
+            for (const auto& pdev : physDevs) {
+                DEVMODEW pdm{};
+                pdm.dmSize = sizeof(pdm);
+                pdm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                ChangeDisplaySettingsExW(pdev.c_str(), &pdm, nullptr, CDS_UPDATEREGISTRY | CDS_NORESET, nullptr);
+            }
+            ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+        }
+    }
+
+    for (int i = 0; i < 15; ++i) {
+        if (countAttachedPhysicalDisplays() == 0 && !findVirtualDisplayDeviceName(true).empty()) {
+            return true;
+        }
+        Sleep(200);
+    }
+    return countAttachedPhysicalDisplays() == 0 && !findVirtualDisplayDeviceName(true).empty();
 }
 
 // Polls until the virtual display is attached in extended topology and accepts targetW x targetH.
@@ -532,6 +732,9 @@ bool setVirtualDisplay(int width, int height, bool hiDPI, std::string& error) {
         return false;
     }
     restorePhysicalModes(savedPhysical);
+    if (fs::isRegularFile(kSnapshotFile)) {
+        detachPhysicalDisplays();
+    }
     return true;
 }
 
@@ -568,9 +771,8 @@ bool detachViaDisplayConfig(const std::vector<std::wstring>& virtualDevices) {
                             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE) == ERROR_SUCCESS;
 }
 
-bool removeVirtualDisplay(std::string& error) {
-    if (!isDriverInstalled()) return true;
-
+// 从桌面分离当前所有虚拟显示器输出（要求桌面上已有其他活跃显示器）
+bool detachAttachedVirtualOutputs(std::string& error) {
     std::vector<std::wstring> virtualDevices;
     int totalAttached = 0;
     DISPLAY_DEVICEW dd{};
@@ -592,8 +794,6 @@ bool removeVirtualDisplay(std::string& error) {
         return false;
     }
 
-    // MttVDD rejects <count>0</count> and falls back to 1 monitor; detach via Windows CCD (SetDisplayConfig) first,
-    // falling back to ChangeDisplaySettingsExW — both work without UAC.
     if (!detachViaDisplayConfig(virtualDevices)) {
         for (const auto& devName : virtualDevices) {
             DEVMODEW dm{};
@@ -614,6 +814,122 @@ bool removeVirtualDisplay(std::string& error) {
     }
     error = "Virtual display could not be detached from desktop.";
     return false;
+}
+
+bool isVirtualOnlyActive() {
+    if (fs::isRegularFile(kSnapshotFile)) return true;
+    return countAttachedPhysicalDisplays() == 0 && !findVirtualDisplayDeviceName(true).empty();
+}
+
+bool enableVirtualOnlyMode(int width, int height, bool hiDPI, std::string& error) {
+    std::unique_lock lock(gVirtualOnlyMutex);
+    const bool hadSnapshot = fs::isRegularFile(kSnapshotFile);
+    std::vector<DISPLAYCONFIG_PATH_INFO> ccdPaths;
+    std::vector<DISPLAYCONFIG_MODE_INFO> ccdModes;
+    std::vector<SavedPhysicalEntry> gdiEntries;
+    if (!hadSnapshot && countAttachedPhysicalDisplays() > 0) {
+        capturePhysicalTopology(ccdPaths, ccdModes, gdiEntries);
+    }
+
+    if (!setVirtualDisplay(width, height, hiDPI, error)) {
+        return false;
+    }
+
+    if (!hadSnapshot && !gdiEntries.empty()) {
+        gSavedCcdPaths = std::move(ccdPaths);
+        gSavedCcdModes = std::move(ccdModes);
+        writePhysicalSnapshotFile(gdiEntries);
+    }
+
+    if (!detachPhysicalDisplays()) {
+        lock.unlock();
+        std::string restoreErr;
+        disableVirtualOnlyMode(restoreErr);
+        error = "Could not turn off physical displays.";
+        return false;
+    }
+    return true;
+}
+
+bool disableVirtualOnlyMode(std::string& error) {
+    std::lock_guard lock(gVirtualOnlyMutex);
+    if (!gSavedCcdPaths.empty()) {
+        SetDisplayConfig(static_cast<UINT32>(gSavedCcdPaths.size()), gSavedCcdPaths.data(),
+                         static_cast<UINT32>(gSavedCcdModes.size()), gSavedCcdModes.data(),
+                         SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE);
+    }
+
+    if (countAttachedPhysicalDisplays() == 0) {
+        auto entries = readPhysicalSnapshotFile();
+        if (!entries.empty()) {
+            struct PhysCandidate {
+                std::wstring devName;
+                std::wstring monId;
+            };
+            std::vector<PhysCandidate> candidates;
+            DISPLAY_DEVICEW dd{};
+            dd.cb = sizeof(dd);
+            for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+                if (isVirtualOutput(dd.DeviceName)) continue;
+                candidates.push_back({dd.DeviceName, queryMonitorInterfaceId(dd.DeviceName)});
+            }
+            bool stagedAny = false;
+            for (const auto& entry : entries) {
+                std::wstring targetDev;
+                for (const auto& cand : candidates) {
+                    if (entry.monitorId[0] && !cand.monId.empty() && _wcsicmp(entry.monitorId, cand.monId.c_str()) == 0) {
+                        targetDev = cand.devName;
+                        break;
+                    }
+                }
+                if (targetDev.empty()) {
+                    for (const auto& cand : candidates) {
+                        if (_wcsicmp(entry.deviceName, cand.devName.c_str()) == 0) {
+                            targetDev = cand.devName;
+                            break;
+                        }
+                    }
+                }
+                if (targetDev.empty()) continue;
+                DEVMODEW dm = entry.mode;
+                dm.dmSize = sizeof(dm);
+                dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
+                              DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
+                const DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET | (entry.isPrimary ? CDS_SET_PRIMARY : 0);
+                if (ChangeDisplaySettingsExW(targetDev.c_str(), &dm, nullptr, flags, nullptr) == DISP_CHANGE_SUCCESSFUL) {
+                    stagedAny = true;
+                }
+            }
+            if (stagedAny) {
+                ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+            }
+        }
+    }
+
+    if (countAttachedPhysicalDisplays() == 0) {
+        SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+    }
+
+    for (int i = 0; i < 15 && countAttachedPhysicalDisplays() == 0; ++i) {
+        Sleep(200);
+    }
+    if (countAttachedPhysicalDisplays() == 0) {
+        error = "Could not restore physical displays.";
+        return false;
+    }
+
+    std::string detachErr;
+    detachAttachedVirtualOutputs(detachErr);
+    gSavedCcdPaths.clear();
+    gSavedCcdModes.clear();
+    fs::removePath(kSnapshotFile);
+    return true;
+}
+
+bool removeVirtualDisplay(std::string& error) {
+    if (!isDriverInstalled()) return true;
+    if (isVirtualOnlyActive()) return disableVirtualOnlyMode(error);
+    return detachAttachedVirtualOutputs(error);
 }
 
 bool isProcessElevated() {
