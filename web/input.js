@@ -33,7 +33,7 @@ export function canSwapCtrlCmd(hostPlatform, touchViewer = false) {
   return /Mac/i.test(plat) ? (hostPlatform === 'windows' || hostPlatform === 'linux') : hostPlatform === 'macos';
 }
 
-export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, getSwapCtrlCmd, onBeforePaste, onRemoteClipboardAction, pasteTimeoutMs = 10000 }) {
+export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, getSwapCtrlCmd, getVoiceInput, onBeforePaste, onRemoteClipboardAction, pasteTimeoutMs = 10000 }) {
   const rawTransmit = send;
   let wireButtons = 0;
   function transmit(event) {
@@ -174,7 +174,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     if (pasteCatcher) {
       pasteCatcher.textContent = '';
       if (document.activeElement === pasteCatcher) {
-        stage.focus({ preventScroll: true });
+        focusSurface();
       }
     }
   }
@@ -371,7 +371,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     const p = pointAt(event.clientX, event.clientY);
     if (!p || !buttonBits[event.button]) return;
     event.preventDefault();
-    stage.focus({ preventScroll: true });
+    focusSurface();
     state.pos = p;
     pointer('down', event.button, modifiers(event), event.detail);
   });
@@ -571,8 +571,29 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
         capturingPaste = true;
         pasteCatcher.focus({ preventScroll: true });
       }
+      const hostPlatform = getHost?.()?.platform;
+      const remapMacPaste =
+        !touchViewer &&
+        Boolean(getVoiceInput?.()) &&
+        isMacClient &&
+        !swapEnabled() &&
+        (hostPlatform === 'windows' || hostPlatform === 'linux');
       paste(
-        () => emitKey('down', 'KeyV', mods, false),
+        () => {
+          if (remapMacPaste) {
+            const hadCtrl = wireHeld.has('ControlLeft');
+            if (!hadCtrl) emitKey('down', 'ControlLeft', 2, false);
+            if (wireHeld.has('MetaLeft')) emitKey('up', 'MetaLeft', 2, false);
+            if (wireHeld.has('MetaRight')) emitKey('up', 'MetaRight', 2, false);
+            emitKey('down', 'KeyV', 2, false);
+            emitKey('up', 'KeyV', 2, false);
+            if (!hadCtrl) emitKey('up', 'ControlLeft', 0, false);
+            held.delete('KeyV');
+            metaChordKeys.delete('KeyV');
+            return;
+          }
+          emitKey('down', 'KeyV', mods, false);
+        },
         payloadPromise,
         () => { held.delete('KeyV'); metaChordKeys.delete('KeyV'); },
       );
@@ -614,16 +635,30 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     if (conn && !conn.hidden) return;
     const panel = document.getElementById?.('panel');
     if (panel?.open) return;
-    if (event.type === 'keydown') stage.focus?.({ preventScroll: true });
+    if (event.type === 'keydown') focusSurface();
     hardwareKey(event);
   }
+  let skComposing = false;
+  // 在隐藏输入框获焦时：输入法组词/语音上屏放行给文本框，普通物理按键按扫描码透传给被控端
+  function softKeyboardKey(event) {
+    if (touchViewer || !getVoiceInput?.()) return;
+    if (skComposing || event.isComposing) return;
+    if (event.keyCode === 229 && !event.ctrlKey && !event.metaKey && !event.altKey) return;
+    hardwareKey(event);
+  }
+  softKeyboard.addEventListener('compositionstart', () => { skComposing = true; });
+  softKeyboard.addEventListener('compositionend', () => { skComposing = false; });
+  softKeyboard.addEventListener('blur', () => { skComposing = false; });
+  softKeyboard.addEventListener('keydown', softKeyboardKey);
+  softKeyboard.addEventListener('keyup', softKeyboardKey);
   stage.addEventListener('keydown', hardwareKey);
   stage.addEventListener('keyup', hardwareKey);
   window.addEventListener('keydown', fallbackHardwareKey);
   window.addEventListener('keyup', fallbackHardwareKey);
   window.addEventListener('paste', (event) => {
     if (!onBeforePaste || !pendingPaste) return;
-    if (document.activeElement !== stage && !stage.contains(document.activeElement)) return;
+    const active = document.activeElement;
+    if (active !== stage && active !== softKeyboard && !stage.contains(active)) return;
     event.preventDefault();
     pendingPaste.resolve(extractClipboardData(event.clipboardData));
   });
@@ -701,11 +736,20 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     releaseAll();
     return transmit({ type: 'sas' });
   }
+  // 根据语音开关状态将焦点保持在隐藏文本框或远程画布上
+  function focusSurface() {
+    if (!touchViewer && getVoiceInput?.()) {
+      if (document.activeElement !== softKeyboard) openSoftKeyboard();
+    } else {
+      stage.focus?.({ preventScroll: true });
+    }
+  }
+
   setReliableChannelCloseHandler(() => releaseAll(false));
   // Release device state on deactivation.
   window.addEventListener('blur', () => releaseAll());
   stage.addEventListener('blur', () => {
-    if (capturingPaste) return;
+    if (capturingPaste || document.activeElement === softKeyboard) return;
     releaseAll();
   });
   document.addEventListener('visibilitychange', () => {
@@ -714,6 +758,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   return {
     releaseAll,
     sendSas,
+    focusSurface,
     openSoftKeyboard,
     closeSoftKeyboard,
     isSoftKeyboardOpen,

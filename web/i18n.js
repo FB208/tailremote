@@ -80,6 +80,9 @@ const EN_DICT = {
   "toolbar.sound": "Sound",
   "toolbar.mute": "Mute remote sound",
   "toolbar.unmute": "Unmute remote sound",
+  "toolbar.voice": "Voice",
+  "toolbar.voiceEnable": "Enable local voice input",
+  "toolbar.voiceDisable": "Disable local voice input",
   "toolbar.mouse": "Mouse",
   "toolbar.mouseAria": "Toggle mouse buttons",
   "toolbar.keys": "Keys",
@@ -315,9 +318,26 @@ if (currentLang !== 'en') {
   if (cached) packs[currentLang] = cached;
 }
 
+const LOCAL_EXTRA_PACKS = {
+  'zh-Hans': {
+    'toolbar.voice': '语音',
+    'toolbar.voiceEnable': '开启本地语音输入',
+    'toolbar.voiceDisable': '关闭本地语音输入',
+  },
+  'zh-Hant': {
+    'toolbar.voice': '語音',
+    'toolbar.voiceEnable': '開啟本機語音輸入',
+    'toolbar.voiceDisable': '關閉本機語音輸入',
+  },
+};
+
+// 按当前语言返回文案并替换模板变量，兼容本地新增词条
 export function t(key, vars) {
   const table = packs[currentLang];
-  let text = (table && table[key]) ?? (Object.prototype.hasOwnProperty.call(EN_DICT, key) ? EN_DICT[key] : key);
+  let text =
+    (table && table[key]) ??
+    LOCAL_EXTRA_PACKS[currentLang]?.[key] ??
+    (Object.prototype.hasOwnProperty.call(EN_DICT, key) ? EN_DICT[key] : key);
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
       text = text.replaceAll('{' + k + '}', String(v));

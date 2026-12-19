@@ -696,7 +696,10 @@ export function initSession({
     ov()?.clearSlowConnect();
     $('connection').hidden = true;
     refreshSound();
-    if (!panel.open) stage.focus({ preventScroll: true });
+    if (!panel.open) {
+      if (getInput()?.focusSurface) getInput().focusSurface();
+      else stage.focus({ preventScroll: true });
+    }
     onFirstFrame();
   };
 

@@ -93,6 +93,8 @@ function startViewer() {
     } catch {}
     input?.releaseAll?.();
   };
+  let voiceInput = !touchViewer && localStorage.getItem('tailremote.voiceInput') === '1';
+  const getVoiceInput = () => voiceInput;
   const getCurrent = () => session?.current;
   const beginSelection = () => ++selectionGeneration;
   const getSelectionGeneration = () => selectionGeneration;
@@ -159,6 +161,7 @@ function startViewer() {
     $('qualityButton').title = t('toolbar.streamTitle');
   }
 
+  // 在面板或按钮操作结束后将焦点恢复到当前激活的输入表面
   function restoreStageFocus(expectedEl) {
     if (panel.open || !$('connection').hidden) return;
     const active = document.activeElement;
@@ -168,7 +171,8 @@ function startViewer() {
       active === document.documentElement ||
       (expectedEl && (active === expectedEl || expectedEl.contains?.(active)))
     ) {
-      stage.focus({ preventScroll: true });
+      if (input) input.focusSurface();
+      else stage.focus({ preventScroll: true });
     }
   }
 
@@ -222,6 +226,22 @@ function startViewer() {
     }
   };
 
+  // 刷新顶部工具栏语音输入开关按钮的文案与激活态
+  function refreshVoiceInput() {
+    const btn = $('voiceInput');
+    setLabel('voiceInput', t('toolbar.voice'));
+    btn.setAttribute('aria-pressed', String(voiceInput));
+    btn.title = voiceInput ? t('toolbar.voiceDisable') : t('toolbar.voiceEnable');
+  }
+  refreshVoiceInput();
+  $('voiceInput').onclick = () => {
+    voiceInput = !voiceInput;
+    localStorage.setItem('tailremote.voiceInput', voiceInput ? '1' : '0');
+    refreshVoiceInput();
+    if (!voiceInput) input?.closeSoftKeyboard();
+    restoreStageFocus($('voiceInput'));
+  };
+
   // Hide the toolbar fullscreen toggle in macOS standalone --app= windows; keep it on Windows.
   const isMacClient = /Mac/i.test(navigator.platform || navigator.userAgent) && !/iPhone|iPad|iPod/i.test(navigator.userAgent);
   const isMacStandalone = () =>
@@ -260,7 +280,7 @@ function startViewer() {
   $('full').onclick = async () => {
     if (document.fullscreenElement) await document.exitFullscreen();
     else if (!isMacStandalone() && !isOsFullscreen()) await $('viewer').requestFullscreen();
-    stage.focus({ preventScroll: true });
+    input.focusSurface();
   };
 
   let hasPlayedFirstFrame = false;
@@ -571,7 +591,7 @@ function startViewer() {
   toolbar.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !panel.open) {
       e.preventDefault();
-      stage.focus({ preventScroll: true });
+      input.focusSurface();
       collapse();
     }
   });
@@ -599,6 +619,7 @@ function startViewer() {
     mode: () => prefs?.touch || 'trackpad',
     getHost,
     getSwapCtrlCmd,
+    getVoiceInput,
     send: (data) => getCurrent()?.sendInput(data) ?? false,
     cancelPending: () => getCurrent()?.sendInput.cancelPending?.(),
     onBeforePaste: transfer.syncClipboardBeforePaste,
@@ -682,6 +703,7 @@ function startViewer() {
     displaySwitcher?.refresh();
     refreshBadges();
     if (prefs) refreshSound();
+    refreshVoiceInput();
     refreshPin();
     const activeFS = Boolean(document.fullscreenElement);
     setLabel('full', activeFS ? t('toolbar.exitFullscreen') : t('toolbar.fullscreen'));

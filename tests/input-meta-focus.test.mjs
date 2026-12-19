@@ -631,3 +631,77 @@ test('Alt+Tab and Alt+Shift+Tab forward cleanly and releaseAll clears held keys 
     { action: 'up', code: 'Escape', modifiers: 0, repeat: false },
   ]);
 });
+
+test('desktop voiceInput mode keeps focus on softKeyboard, forwards hardware keys, emits voice text, and remaps Mac Cmd+V to Windows Ctrl+V', async () => {
+  const skListeners = new Map();
+  const softKeyboard = {
+    value: '\u200b',
+    addEventListener(type, fn) {
+      if (!skListeners.has(type)) skListeners.set(type, new Set());
+      skListeners.get(type).add(fn);
+    },
+    setSelectionRange() {},
+    focus() {
+      globalThis.document.activeElement = softKeyboard;
+      for (const fn of skListeners.get('focus') ?? []) fn({});
+    },
+    blur() {},
+  };
+  const emitSK = (type, ev = {}) => {
+    for (const fn of skListeners.get(type) ?? []) fn(ev);
+  };
+  let pastedPayload = null;
+  const h = createHarness({
+    nav: APPLE_NAV,
+    softKeyboard,
+    getHost: () => ({ platform: 'windows' }),
+    getVoiceInput: () => true,
+    onBeforePaste: async (ready) => {
+      pastedPayload = await ready;
+      return true;
+    },
+  });
+
+  // Clicking remote canvas focuses softKeyboard instead of stage
+  h.dispatchStage('mousedown', { button: 0, buttons: 1, clientX: 640, clientY: 360 });
+  h.dispatchWindow('mouseup', { button: 0, buttons: 0, clientX: 640, clientY: 360 });
+  assert.equal(globalThis.document.activeElement, softKeyboard);
+  h.sent.length = 0;
+
+  // Regular hardware keys on softKeyboard forward as scan codes
+  let aPrevented = false;
+  emitSK('keydown', { type: 'keydown', code: 'KeyA', key: 'a', isComposing: false, preventDefault() { aPrevented = true; } });
+  emitSK('keyup', { type: 'keyup', code: 'KeyA', key: 'a', isComposing: false, preventDefault() {} });
+  assert.equal(aPrevented, true);
+  assert.deepEqual(keyFrames(h.sent), [
+    { action: 'down', code: 'KeyA', modifiers: 0, repeat: false },
+    { action: 'up', code: 'KeyA', modifiers: 0, repeat: false },
+  ]);
+  h.sent.length = 0;
+
+  // Direct IME / voice dictation text injection emits type='text'
+  emitSK('compositionstart');
+  emitSK('keydown', { type: 'keydown', code: 'KeyN', key: 'Process', keyCode: 229, isComposing: true, preventDefault() { throw new Error('must not prevent IME keydown'); } });
+  softKeyboard.value = '\u200b你好豆包';
+  emitSK('compositionend');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(h.sent, [{ type: 'text', text: '你好豆包' }]);
+  h.sent.length = 0;
+
+  // Mac Doubao simulated Cmd+V triggers native paste on softKeyboard and remaps to Windows Ctrl+V
+  emitSK('keydown', { type: 'keydown', code: 'MetaLeft', key: 'Meta', metaKey: true, preventDefault() {} });
+  emitSK('keydown', { type: 'keydown', code: 'KeyV', key: 'v', metaKey: true, preventDefault() {} });
+  h.dispatchPaste('语音转出的长句子');
+  emitSK('keyup', { type: 'keyup', code: 'MetaLeft', key: 'Meta', metaKey: false, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.deepEqual(pastedPayload, { kind: 'text', text: '语音转出的长句子' });
+  assert.deepEqual(keyFrames(h.sent), [
+    { action: 'down', code: 'MetaLeft', modifiers: 8, repeat: false },
+    { action: 'down', code: 'ControlLeft', modifiers: 10, repeat: false },
+    { action: 'up', code: 'MetaLeft', modifiers: 2, repeat: false },
+    { action: 'down', code: 'KeyV', modifiers: 2, repeat: false },
+    { action: 'up', code: 'KeyV', modifiers: 2, repeat: false },
+    { action: 'up', code: 'ControlLeft', modifiers: 0, repeat: false },
+  ]);
+});

@@ -163,11 +163,18 @@ export function createInputHarness(extraOpts = {}) {
     return ev;
   }
 
-  function dispatchPaste() {
-    globalThis.document.activeElement = stage;
+  function dispatchPaste(text = '') {
+    if (globalThis.document.activeElement !== inputOpts.softKeyboard) {
+      globalThis.document.activeElement = stage;
+    }
     emit(windowListeners, 'paste', {
       preventDefault() {},
-      clipboardData: { files: [], items: [], getData: () => '' },
+      clipboardData: {
+        files: [],
+        items: text ? [{ kind: 'string', type: 'text/plain' }] : [],
+        types: text ? ['text/plain'] : [],
+        getData: (type) => (type === 'text/plain' ? text : ''),
+      },
     });
   }
 

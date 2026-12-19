@@ -644,7 +644,8 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     }
     enqueueDropJob(items, topLevelNames, destination, jobOpts);
     if (destination === 'clipboard') {
-      stage.focus({ preventScroll: true });
+      if (restoreStageFocus) restoreStageFocus(stage);
+      else stage.focus({ preventScroll: true });
     }
   });
 

@@ -453,11 +453,14 @@ body.view-mode {
 #toolbar .disp-item:active, #toolbar .disp-more:active { transform: scale(0.96); }
 #sound .icon-on,
 #sound[aria-pressed='true'] .icon-off,
+#voiceInput .icon-on,
+#voiceInput[aria-pressed='true'] .icon-off,
 #full .icon-exit,
 #full[data-fullscreen='true'] .icon-enter {
   display: none;
 }
 #sound[aria-pressed='true'] .icon-on,
+#voiceInput[aria-pressed='true'] .icon-on,
 #full[data-fullscreen='true'] .icon-exit {
   display: block;
 }
@@ -626,6 +629,7 @@ body.view-mode {
   transform: rotate(0deg);
 }
 #toolbar #pinBarButton[aria-pressed='true'],
+#toolbar #voiceInput[aria-pressed='true'],
 #toolbar #mouseButton[aria-pressed='true'] {
   background: rgba(59, 130, 246, 0.28);
   color: #93c5fd;
@@ -1994,6 +1998,7 @@ body:not(.touch-mode) .touch-only {
   background: rgba(255, 255, 255, 0.16);
 }
 body.touch-mode #full,
+body.touch-mode #voiceInput,
 body.touch-mode #toolbar .divider {
   display: none;
 }
