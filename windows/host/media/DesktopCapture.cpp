@@ -22,11 +22,17 @@ const char* querySystemCursorShape() {
         {LoadCursorW(nullptr, IDC_NO),          "not-allowed"},
         {LoadCursorW(nullptr, IDC_ARROW),       "default"},
     };
+    static const bool kInteractiveSession = []() {
+        DWORD sid = 0;
+        return ProcessIdToSessionId(GetCurrentProcessId(), &sid) != FALSE && sid != 0;
+    }();
     CURSORINFO ci{sizeof(ci)};
     if (!GetCursorInfo(&ci))
         return "default";
-    if (isSystemCursorHidden(true, ci.flags, ci.hCursor != nullptr))
+    if (isSystemCursorHidden(true, ci.flags, kInteractiveSession, GetSystemMetrics(SM_MOUSEPRESENT) != 0))
         return "none";
+    if (!ci.hCursor)
+        return "default";
     for (const auto& e : kCursors) {
         if (ci.hCursor == e.handle) return e.css;
     }

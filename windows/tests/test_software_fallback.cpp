@@ -202,11 +202,13 @@ static void testSoftwareBridgeRecoveryPolicy() {
 }
 
 void testSystemCursorHiddenPolicy() {
-    CHECK(!isSystemCursorHidden(false, 0u, false));
-    CHECK(isSystemCursorHidden(true, 0u, true));
-    CHECK(isSystemCursorHidden(true, 0x00000002u, true));
-    CHECK(isSystemCursorHidden(true, 0x00000001u, false));
-    CHECK(!isSystemCursorHidden(true, 0x00000001u, true));
+    CHECK(!isSystemCursorHidden(false, 0u, true, true));
+    CHECK(!isSystemCursorHidden(true, 0u, false, true));
+    CHECK(!isSystemCursorHidden(true, 0u, true, false));
+    CHECK(!isSystemCursorHidden(true, 0x00000001u, true, true));
+    CHECK(!isSystemCursorHidden(true, 0x00000002u, true, true));
+    CHECK(!isSystemCursorHidden(true, 0x00000003u, true, true));
+    CHECK(isSystemCursorHidden(true, 0u, true, true));
 }
 
 void testCaptureErrorCodePolicy() {
