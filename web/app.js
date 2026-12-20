@@ -544,6 +544,51 @@ function startViewer() {
     getHost,
     getDisplay,
     getPrefs,
+    // 在开启仅虚拟屏模式时随 WebRTC 建连请求附带匹配当前控制端屏幕的虚拟屏目标参数
+    getVirtualOffer: () => {
+      if (host?.platform !== 'windows' || host.virtualDisplays === false || !virtualOnly) return null;
+      const vt = viewerMatchTarget('windows', { virtual: true });
+      return {
+        virtualOnly: true,
+        virtualWidth: vt.width,
+        virtualHeight: vt.height,
+        virtualHiDPI: Boolean(vt.hiDPI),
+      };
+    },
+    // 当服务端自动创建或回退到新显示器时，静默同步本地显示器上下文与地址栏路径
+    onResolvedDisplay: (nextDisplay, nextVirtualOnly) => {
+      if (!nextDisplay?.id) return;
+      const prevId = display?.id;
+      if (host) {
+        if (typeof nextVirtualOnly === 'boolean') host.virtualOnly = nextVirtualOnly;
+        if (nextVirtualOnly) {
+          host.displays = [nextDisplay];
+        } else if (Array.isArray(host.displays)) {
+          const filtered = prevId && prevId !== nextDisplay.id
+            ? host.displays.filter((d) => d.id !== prevId)
+            : [...host.displays];
+          const idx = filtered.findIndex((d) => d.id === nextDisplay.id);
+          if (idx >= 0) filtered[idx] = nextDisplay;
+          else filtered.push(nextDisplay);
+          host.displays = filtered;
+        }
+      }
+      display = nextDisplay;
+      syncCursorBaked();
+      localStorage.setItem('tailremote.lastDisplay', display.id);
+      const path = '/display/' + encodeURIComponent(display.id);
+      if (location.pathname !== path) history.replaceState(null, '', path);
+      if (host) {
+        document.title =
+          host.displays?.length > 1
+            ? host.name + ' · ' + display.name + ' · TailRemote'
+            : host.name + ' · TailRemote';
+      }
+      setLabel('displayButton', display.name);
+      $('displayButton').title = t('toolbar.displayTitle');
+      displaySwitcher?.refresh();
+      refreshBadges();
+    },
     refreshSound,
     scheduleHide,
     onFirstFrame: () => {

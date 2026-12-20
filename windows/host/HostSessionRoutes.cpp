@@ -1,6 +1,8 @@
 #include "transfer/DropTargetProbe.h"
+#include "DisplayModes.h"
 #include "HostInternal.h"
 #include "Service.h"
+#include "VirtualDisplay.h"
 #include "WinFs.h"
 #include <objbase.h>
 #include <algorithm>
@@ -160,9 +162,42 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                         if (address == owner) dns = peer.dns;
                 }
             }
-            auto outputs=available();
-            auto d=std::find_if(outputs.begin(),outputs.end(),[&](const auto& display){return display.id==displayID;});
-            if(d==outputs.end()) return replyError(res, "Display unavailable", 404);
+            if (state.restorePending) {
+                idleSince = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            }
+        }
+        // 在锁外解析目标显示器：若旧虚拟屏已回收则自动重建仅虚拟屏或回退至当前主显示器
+        {
+            auto outputs = available();
+            auto d = std::find_if(outputs.begin(), outputs.end(), [&](const auto& display) { return display.id == displayID; });
+            const bool wantVirtualOnly = offer.boolean("virtualOnly", false) && state.physicalModes && vdd::isDriverInstalled();
+            if (wantVirtualOnly && (d == outputs.end() || !vdd::isVirtualOnlyActive())) {
+                int reqW = 1920, reqH = 1080;
+                if (offer["virtualWidth"].isInt()) {
+                    const int64_t vw = offer["virtualWidth"].i64();
+                    if (vw >= 640 && vw <= 32768) reqW = static_cast<int>(vw);
+                }
+                if (offer["virtualHeight"].isInt()) {
+                    const int64_t vh = offer["virtualHeight"].i64();
+                    if (vh >= 480 && vh <= 32768) reqH = static_cast<int>(vh);
+                }
+                const bool hiDPI = offer.boolean("virtualHiDPI", false);
+                std::string vErr;
+                if (vdd::enableVirtualOnlyMode(reqW, reqH, hiDPI, vErr)) {
+                    {
+                        std::lock_guard lock(mutex);
+                        state.restorePending = true;
+                        idleSince = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                    }
+                    outputs = available();
+                    d = std::find_if(outputs.begin(), outputs.end(), [](const auto& item) { return vdd::isVirtualOutput(item.name); });
+                }
+            }
+            if (d == outputs.end()) {
+                d = std::find_if(outputs.begin(), outputs.end(), [](const auto& display) { return display.primary; });
+                if (d == outputs.end()) d = outputs.begin();
+            }
+            if (d == outputs.end()) return replyError(res, "Display unavailable", 404);
             targetDisplay = *d;
         }
         // Construct Session outside `mutex`.
@@ -263,6 +298,10 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         auto doc = MutJsonDoc::object();
         doc.root().set("sessionID", key)
                   .set("sdp", sdp);
+        modes::writeRow(doc.root().addObj("display"), targetDisplay);
+        if (state.physicalModes) {
+            doc.root().set("virtualOnly", vdd::isVirtualOnlyActive());
+        }
         reply(res, doc);
     });
     auto sessionRoute = [&, ownerOf](const Req& r, Res& res) {

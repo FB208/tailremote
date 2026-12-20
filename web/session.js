@@ -127,6 +127,8 @@ export function initSession({
   getHost,
   getDisplay,
   getPrefs,
+  getVirtualOffer,
+  onResolvedDisplay,
   refreshSound,
   scheduleHide,
   onFirstFrame,
@@ -600,6 +602,7 @@ export function initSession({
         audio: prefs.audio,
         showCursor: false,
         clientId: getClientId(),
+        ...getVirtualOffer?.(),
       };
       if (prefs.dataSaver) request.maxBitrateMbps = 3;
       if (prefs.codec !== 'auto') request.codec = prefs.codec;
@@ -620,6 +623,11 @@ export function initSession({
       if (generation !== version) {
         retire(session);
         return;
+      }
+      if (answer.display?.id) {
+        const switched = answer.display.id !== display.id;
+        onResolvedDisplay?.(answer.display, answer.virtualOnly);
+        if (switched) claimTab(answer.display.id);
       }
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
       if (generation !== version) return;
