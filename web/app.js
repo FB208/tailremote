@@ -250,18 +250,10 @@ function startViewer() {
     restoreStageFocus($('voiceInput'));
   };
 
-  // Hide the toolbar fullscreen toggle in macOS standalone --app= windows; keep it on Windows.
-  const isMacClient = /Mac/i.test(navigator.platform || navigator.userAgent) && !/iPhone|iPad|iPod/i.test(navigator.userAgent);
-  const isMacStandalone = () =>
-    isMacClient &&
-    window.matchMedia('(display-mode: standalone), (display-mode: minimal-ui), (display-mode: window-controls-overlay)').matches;
-  const isOsFullscreen = () =>
-    !document.fullscreenElement &&
-    (window.matchMedia('(display-mode: fullscreen)').matches ||
-      (!touchViewer && window.innerWidth >= screen.width - 2 && window.innerHeight >= screen.availHeight - 2));
+  // 同步全屏按钮显隐与文案状态（仅在浏览器支持全屏 API 时常驻显示）
   const syncFullscreenButton = () => {
     const active = Boolean(document.fullscreenElement);
-    const hideFull = !document.fullscreenEnabled || isMacStandalone() || (!active && isOsFullscreen());
+    const hideFull = !document.fullscreenEnabled;
     setLabel('full', active ? t('toolbar.exitFullscreen') : t('toolbar.fullscreen'));
     $('full').dataset.fullscreen = String(active);
     $('full').hidden = hideFull;
@@ -287,7 +279,7 @@ function startViewer() {
   syncFullscreenButton();
   $('full').onclick = async () => {
     if (document.fullscreenElement) await document.exitFullscreen();
-    else if (!isMacStandalone() && !isOsFullscreen()) await $('viewer').requestFullscreen();
+    else await $('viewer').requestFullscreen();
     if (!touchViewer) input.focusSurface();
   };
 
