@@ -143,7 +143,7 @@ function startViewer() {
     return hz;
   });
 
-  const prefKey = () => 'tailremote.display.' + display.id;
+  const prefKey = () => 'tailremote.prefs';
   function save() {
     if (!display || !prefs) return;
     try {
@@ -184,9 +184,10 @@ function startViewer() {
     }
   }
 
+  // 刷新顶部工具栏声音开关按钮状态（如实展示用户持久化的 prefs.audio 开关）
   function refreshSound() {
     if (!prefs) return;
-    const active = prefs.audio && !video.muted;
+    const active = Boolean(prefs.audio);
     setLabel('sound', t('toolbar.sound'));
     $('sound').setAttribute('aria-pressed', String(active));
     $('sound').title = active ? t('toolbar.mute') : t('toolbar.unmute');
@@ -195,9 +196,10 @@ function startViewer() {
   $('sound').onclick = async () => {
     const activeSession = getCurrent();
     if (!prefs || !activeSession?.id) return;
-    const enable = !(prefs.audio && !video.muted);
+    const enable = !prefs.audio;
     prefs.audio = enable;
     save();
+    activeSession.clearAutoplayBlocked?.();
     video.muted = !enable;
     refreshSound();
     if (!enable) {

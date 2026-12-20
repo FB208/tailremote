@@ -320,6 +320,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
                 for (const auto& peer : net.peers) {
                     if (std::find(peer.ips.begin(), peer.ips.end(), i->second.owner) != peer.ips.end()) {
                         if (!peer.curAddr.empty()) networkPath = "direct";
+                        else if (!peer.peerRelay.empty()) networkPath = "peer-relay:" + peer.peerRelay;
                         else if (!peer.relay.empty()) networkPath = "relay:" + peer.relay;
                         break;
                     }

@@ -171,7 +171,7 @@ def main() -> int:
             cdp.call("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 400, "y": 300, "deltaX": 0, "deltaY": -60}, session_id=session_id)
 
             # Regression: corrupted localStorage prefs, update-panel null refresh, and display-gone stale prefs
-            cdp.evaluate("localStorage.setItem('tailremote.display.disp-1', '{bad-json')", session_id)
+            cdp.evaluate("localStorage.setItem('tailremote.prefs', '{bad-json')", session_id)
             status_state["displays"] = [
                 {
                     "id": "disp-1",

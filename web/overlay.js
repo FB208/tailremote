@@ -327,7 +327,7 @@ export function initOverlay({
   function setRevealRelayState(path) {
     const bar = $('revealBar');
     if (!bar) return;
-    const isRelay = typeof path === 'string' && path.startsWith('relay:');
+    const isRelay = typeof path === 'string' && (path.startsWith('relay:') || path.startsWith('peer-relay:'));
     if (isRelay) {
       bar.dataset.relay = 'true';
       bar.title = t('toolbar.showControls') + ' (' + formatNetworkPath(path) + ')';
@@ -469,12 +469,12 @@ export function initOverlay({
           }
         }
         if (!getPrefs()?.hud) return;
-        const relayLabel = hudPath.startsWith('relay:') ? formatNetworkPath(hudPath) : null;
+        const pathLabel = formatNetworkPath(hudPath) || null;
         const parts = [
           codec?.mimeType ? codec.mimeType.split('/')[1]?.toUpperCase() : null,
           fps !== null ? fps + ' fps' : null,
           rtt !== null ? rtt + ' ms' : null,
-          relayLabel,
+          pathLabel,
           mbps !== null ? mbps.toFixed(1) + ' Mbps' : null,
           lossPct >= 0.1 ? t('hud.loss', { pct: lossPct.toFixed(1) }) : t('hud.loss', { pct: '0' }),
         ].filter(Boolean);

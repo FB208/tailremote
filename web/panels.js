@@ -6,9 +6,14 @@ import { canSwapCtrlCmd } from './input.js';
 
 const $ = (id) => document.getElementById(id);
 
+// 将网络通信路径标识格式化为可读文案（Direct / Peer Relay / DERP）
 export function formatNetworkPath(path) {
   if (!path) return '';
   if (path === 'direct') return 'Direct';
+  if (path.startsWith('peer-relay:')) {
+    const target = path.slice(11).trim();
+    return target ? 'Peer Relay (' + target + ')' : 'Peer Relay';
+  }
   if (path.startsWith('relay:')) {
     const region = path.slice(6).trim();
     return region ? 'DERP (' + region + ')' : 'DERP';

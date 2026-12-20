@@ -505,6 +505,9 @@ export function initSession({
         });
       };
       session.resumeVideo = ensureVideoPlaying;
+      session.clearAutoplayBlocked = () => {
+        autoplayBlocked = false;
+      };
       session.applyAudio = () => {
         autoplayBlocked = false;
         ensureVideoPlaying();
@@ -664,7 +667,9 @@ export function initSession({
     }
   };
 
-  const unlockAutoplayAudio = () => {
+  // 在用户首次点击、触屏抬手或按键时自动解除浏览器的音频自动播放静音限制
+  const unlockAutoplayAudio = (event) => {
+    if (event?.target?.closest?.('#sound')) return;
     current?.tryAutoUnmute?.();
     if (current?.pc?.connectionState === 'connected' && video.paused && video.srcObject) {
       clearTimeout(pauseResumeTimer);
@@ -672,8 +677,9 @@ export function initSession({
       current.resumeVideo?.();
     }
   };
-  stage.addEventListener('pointerdown', unlockAutoplayAudio, { capture: true, passive: true });
-  window.addEventListener('keydown', unlockAutoplayAudio, { capture: true, passive: true });
+  for (const evt of ['pointerdown', 'pointerup', 'touchend', 'keydown']) {
+    window.addEventListener(evt, unlockAutoplayAudio, { capture: true, passive: true });
+  }
   video.addEventListener('pause', () => {
     const session = current;
     clearTimeout(pauseResumeTimer);

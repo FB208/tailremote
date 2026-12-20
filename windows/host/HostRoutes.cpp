@@ -270,6 +270,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                     if (std::find(peer.ips.begin(), peer.ips.end(), active.owner) != peer.ips.end()) {
                         if (!peer.id.empty()) item.set("peerId", peer.id);
                         if (!peer.curAddr.empty()) item.set("networkPath", "direct");
+                        else if (!peer.peerRelay.empty()) item.set("networkPath", "peer-relay:" + peer.peerRelay);
                         else if (!peer.relay.empty()) item.set("networkPath", "relay:" + peer.relay);
                         break;
                     }
