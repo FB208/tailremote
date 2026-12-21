@@ -102,13 +102,15 @@ jobs:
             RELEASE_FLAGS=(--prerelease=false --latest)
           fi
 
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
               --title "TailRemote ${TAG_NAME}" \
               --notes-file release_notes.md \
               "${RELEASE_FLAGS[@]}"
           else
             gh release create "$TAG_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
               --title "TailRemote ${TAG_NAME}" \
               --target "$TARGET_COMMIT" \
               --notes-file release_notes.md \
@@ -174,7 +176,7 @@ jobs:
           if (!(Test-Path -LiteralPath $setup) -or !(Test-Path -LiteralPath $zip)) {
             throw "Expected Windows artifacts not found in dist/"
           }
-          gh release upload "$env:TAG_NAME" $setup $zip --clobber
+          gh release upload "$env:TAG_NAME" $setup $zip --repo "$env:GITHUB_REPOSITORY" --clobber
           if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
 
   build-macos:
@@ -303,6 +305,7 @@ jobs:
           gh release upload "$TAG_NAME" \
             "macos/dist/TailRemote-${VERSION}-${ARCH}.dmg" \
             "macos/dist/TailRemote-${VERSION}-${ARCH}.zip" \
+            --repo "$GITHUB_REPOSITORY" \
             --clobber
 
   build-linux-arch:
@@ -317,6 +320,7 @@ jobs:
           ref: ${{ needs.create-release.outputs.tag_name }}
 
       - name: Install Arch build dependencies
+        shell: bash
         run: |
           pacman -Syu --noconfirm --needed \
             cmake ninja pkgconf wayland wayland-protocols libpipewire wl-clipboard \
@@ -330,6 +334,7 @@ jobs:
           echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
 
       - name: Build Arch package
+        shell: bash
         env:
           VERSION: ${{ needs.create-release.outputs.version }}
           BASE_VERSION: ${{ needs.create-release.outputs.base_version }}
@@ -350,6 +355,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload Linux release assets
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
@@ -361,7 +367,7 @@ jobs:
             echo "::error::No Arch package found in dist/"
             exit 1
           fi
-          gh release upload "$TAG_NAME" "${pkgs[@]}" --clobber
+          gh release upload "$TAG_NAME" "${pkgs[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
   publish-checksums:
     name: Publish SHA-256 Checksums
