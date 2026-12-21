@@ -88,7 +88,7 @@ static void release_pending_offer(tr_host_t *host, uint64_t offer_id) {
     release_pending_offer_locked(host, offer_id, NULL, NULL);
     bool need_wake = tr_host_update_idle_state_locked(host);
     pthread_mutex_unlock(&host->mu);
-    if (need_wake || published) tr_host_wake_reaper(host);
+    if (need_wake) tr_host_wake_reaper(host);
 }
 
 static bool is_desktop_peer_os(const char *os) {
