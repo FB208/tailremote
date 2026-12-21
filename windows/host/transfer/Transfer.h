@@ -36,6 +36,7 @@ public:
     explicit Transfer(const std::wstring& fixtureDirectory = {});
     void syncSequence();
     std::string clipboardText() const;
+    std::string clipboardImage() const;
     bool setClipboardText(const std::string& text, std::string* err = nullptr);
     bool setClipboardHtml(const std::string& html, const std::string& text = {}, std::string* err = nullptr);
     bool setClipboardFiles(const std::vector<std::string>& filenames, std::string* err = nullptr);
@@ -84,6 +85,7 @@ private:
     mutable std::mutex probedFoldersMutex_;
     mutable std::vector<ProbedFolderEntry> probedFolders_;
     DWORD lastSeq_ = 0;
+    std::string lastClipboardPng_;
     std::vector<std::pair<std::string, DownloadEntry>> downloads_;
 };
 }

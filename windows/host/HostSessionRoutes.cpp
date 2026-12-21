@@ -456,6 +456,11 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         doc.root().set("text", transfer.clipboardText());
         reply(res, doc);
     });
+    srv.Get("/api/clipboard/image", [&](const Req&, Res& res){
+        auto png = transfer.clipboardImage();
+        if (png.empty()) return replyError(res, "Clipboard image unavailable.", 404);
+        res.set_content(std::move(png), "image/png");
+    });
     srv.Post("/api/clipboard", [&](const Req& r, Res& res){
         auto bodyDoc = parseBody(r.body);
         if (!bodyDoc) return replyError(res, "Invalid JSON body", 400);

@@ -242,6 +242,8 @@ TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_
                         dst->ipv6, sizeof(dst->ipv6));
             snprintf(dst->cur_addr, sizeof(dst->cur_addr), "%s",
                      tr_jv_str(tr_jv_get(p, "CurAddr"), ""));
+            snprintf(dst->peer_relay, sizeof(dst->peer_relay), "%s",
+                     tr_jv_str(tr_jv_get(p, "PeerRelay"), ""));
             snprintf(dst->relay, sizeof(dst->relay), "%s",
                      tr_jv_str(tr_jv_get(p, "Relay"), ""));
             snprintf(dst->last_seen, sizeof(dst->last_seen), "%s",
@@ -249,6 +251,60 @@ TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_
             dst->last_seen_epoch = tr_parse_rfc3339_utc(dst->last_seen);
             dst->online = tr_jv_bool(tr_jv_get(p, "Online"), false);
             out->peer_count++;
+        }
+        /* 将 PeerRelay 原始端点反查为中继节点的短主机名 */
+        for (size_t i = 0; i < out->peer_count; ++i) {
+            if (!out->peers[i].peer_relay[0]) continue;
+            char host_part[128];
+            snprintf(host_part, sizeof(host_part), "%s", out->peers[i].peer_relay);
+            char *vni = strstr(host_part, ":vni:");
+            if (vni) *vni = '\0';
+            const char *clean_host = host_part;
+            if (host_part[0] == '[') {
+                char *close_br = strchr(host_part + 1, ']');
+                if (close_br) {
+                    *close_br = '\0';
+                    clean_host = host_part + 1;
+                }
+            } else {
+                char *c1 = strchr(host_part, ':');
+                if (c1 && !strchr(c1 + 1, ':')) *c1 = '\0';
+            }
+            if (!clean_host[0]) continue;
+            char resolved[128];
+            snprintf(resolved, sizeof(resolved), "%s", clean_host);
+            for (size_t j = 0; j < out->peer_count; ++j) {
+                const tr_ts_peer_t *cand = &out->peers[j];
+                bool match = false;
+                if (cand->cur_addr[0]) {
+                    char cand_host[128];
+                    snprintf(cand_host, sizeof(cand_host), "%s", cand->cur_addr);
+                    const char *ch = cand_host;
+                    if (cand_host[0] == '[') {
+                        char *cb = strchr(cand_host + 1, ']');
+                        if (cb) { *cb = '\0'; ch = cand_host + 1; }
+                    } else {
+                        char *cc = strchr(cand_host, ':');
+                        if (cc && !strchr(cc + 1, ':')) *cc = '\0';
+                    }
+                    if (strcmp(ch, clean_host) == 0) match = true;
+                }
+                if (!match && ((cand->ipv4[0] && strcmp(cand->ipv4, clean_host) == 0) ||
+                               (cand->ipv6[0] && strcmp(cand->ipv6, clean_host) == 0))) {
+                    match = true;
+                }
+                if (match) {
+                    if (cand->dns[0]) {
+                        snprintf(resolved, sizeof(resolved), "%s", cand->dns);
+                        char *dot = strchr(resolved, '.');
+                        if (dot) *dot = '\0';
+                    } else if (cand->hostname[0]) {
+                        snprintf(resolved, sizeof(resolved), "%s", cand->hostname);
+                    }
+                    break;
+                }
+            }
+            snprintf(out->peers[i].peer_relay, sizeof(out->peers[i].peer_relay), "%s", resolved);
         }
     }
 
@@ -334,6 +390,10 @@ bool tr_tailscale_peer_network_path(const tr_ts_status_t *st, const char *peer_i
             (p->ipv6[0] && strcmp(p->ipv6, peer_ip) == 0)) {
             if (p->cur_addr[0]) {
                 snprintf(out, out_cap, "direct");
+                return true;
+            }
+            if (p->peer_relay[0]) {
+                snprintf(out, out_cap, "peer-relay:%s", p->peer_relay);
                 return true;
             }
             if (p->relay[0]) {

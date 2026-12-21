@@ -88,7 +88,7 @@ static void release_pending_offer(tr_host_t *host, uint64_t offer_id) {
     release_pending_offer_locked(host, offer_id, NULL, NULL);
     bool need_wake = tr_host_update_idle_state_locked(host);
     pthread_mutex_unlock(&host->mu);
-    if (need_wake) tr_host_wake_reaper(host);
+    if (need_wake || published) tr_host_wake_reaper(host);
 }
 
 static bool is_desktop_peer_os(const char *os) {
@@ -257,15 +257,31 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         }
     }
 
-    /* Verify display exists */
+    /* Verify display exists; fall back to primary/first display when stale virtual display is gone */
     tr_display_t displays[TR_MAX_DISPLAYS];
     int dcount = tr_capture_list_displays(displays, TR_MAX_DISPLAYS);
     bool disp_found = false;
+    bool used_fallback = false;
+    tr_display_t fallback_disp;
+    memset(&fallback_disp, 0, sizeof(fallback_disp));
     for (int i = 0; i < dcount; ++i) {
         if (strcmp(displays[i].id, display_id) == 0) {
             disp_found = true;
             break;
         }
+    }
+    if (!disp_found && dcount > 0) {
+        int pick = 0;
+        for (int i = 0; i < dcount; ++i) {
+            if (displays[i].primary) {
+                pick = i;
+                break;
+            }
+        }
+        fallback_disp = displays[pick];
+        display_id = fallback_disp.id;
+        disp_found = true;
+        used_fallback = true;
     }
     if (!disp_found) {
         release_pending_offer(host, offer_id);
@@ -457,7 +473,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         }
         tr_host_teardown_session_resources(displaced[i]);
     }
-    if (need_wake) tr_host_wake_reaper(host);
+    if (need_wake || published) tr_host_wake_reaper(host);
 
     if (!published) {
         tr_host_teardown_session_resources(s);
@@ -477,10 +493,14 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     }
 
     tr_jb_t jb;
-    tr_jb_init(&jb, strlen(answer_sdp) + 128);
+    tr_jb_init(&jb, strlen(answer_sdp) + 384);
     tr_jb_obj_begin(&jb);
     tr_jb_kv_str(&jb, "sessionID", sid_copy);
     tr_jb_kv_str(&jb, "sdp", answer_sdp);
+    if (used_fallback) {
+        tr_jb_key(&jb, "display");
+        tr_host_write_display_json(&jb, &fallback_disp);
+    }
     tr_jb_obj_end(&jb);
     size_t jlen = 0;
     char *json = tr_jb_take(&jb, &jlen);

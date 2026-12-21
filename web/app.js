@@ -673,6 +673,14 @@ function startViewer() {
     getHostName: () => host?.name || 'host',
     restoreStageFocus,
   });
+  for (const id of ['fileUploadInput', 'folderUploadInput']) {
+    const picker = $(id);
+    picker.onchange = () => {
+      void transfer.uploadSelectedFiles(picker.files);
+      picker.value = '';
+      restoreStageFocus(picker);
+    };
+  }
   input = installInput({
     zoom,
     touchViewer,

@@ -54,6 +54,10 @@ int tr_transfer_finish_upload(tr_transfer_t *t, tr_upload_handle_t *h);
 
 /* Clipboard bridge (calls tr_clipboard_read / tr_clipboard_write from tr_input.h) */
 char *tr_transfer_clipboard_get_text(tr_transfer_t *t);
+bool tr_transfer_clipboard_get_image(tr_transfer_t *t, uint8_t **out_data, size_t *out_len);
+char *tr_transfer_poll_clipboard(tr_transfer_t *t);
+void tr_transfer_reset_clipboard_watch(tr_transfer_t *t);
+void tr_transfer_note_clipboard_write(tr_transfer_t *t, const char *mime, const uint8_t *data, size_t len);
 int tr_transfer_clipboard_set_text(tr_transfer_t *t, const char *text, size_t len);
 int tr_transfer_clipboard_set_html(tr_transfer_t *t, const char *html, size_t html_len,
                                    const char *fallback_text, size_t text_len);

@@ -28,9 +28,11 @@ std::vector<std::wstring> parseClipboardFileLines(std::string_view utf8Payload, 
 
 struct UserClipboardProbeResult {
     std::vector<std::wstring> paths;
+    std::string pngData;
     bool hasRichFormats = false;
 };
 UserClipboardProbeResult readUserSessionClipboardFiles();
+std::string extractOpenClipboardPng();
 
 bool clipboardTempDir(std::wstring& out, std::string* err = nullptr);
 bool isReparsePoint(const std::wstring& p);

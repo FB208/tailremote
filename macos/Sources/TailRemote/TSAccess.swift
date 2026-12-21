@@ -110,6 +110,7 @@ struct TSAccess: Sendable {
         let Active: Bool?
         let TailscaleIPs: [String]?
         let CurAddr: String?
+        var PeerRelay: String?
         let Relay: String?
         let LastSeen: String?
 
@@ -125,6 +126,7 @@ struct TSAccess: Sendable {
             self.Active = JSONObject.bool(dict, "Active")
             self.TailscaleIPs = dict["TailscaleIPs"] as? [String]
             self.CurAddr = dict["CurAddr"] as? String
+            self.PeerRelay = dict["PeerRelay"] as? String
             self.Relay = dict["Relay"] as? String
             self.LastSeen = dict["LastSeen"] as? String
         }
@@ -134,9 +136,13 @@ struct TSAccess: Sendable {
             return host.isEmpty ? nil : URL(string: "https://\(host):\(TSAccess.remotePort)")
         }
 
+        // 解析当前 Tailscale 对端通信路径（direct / peer-relay / relay）
         var networkPath: String? {
             if let cur = CurAddr?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty {
                 return "direct"
+            }
+            if let pr = PeerRelay?.trimmingCharacters(in: .whitespacesAndNewlines), !pr.isEmpty {
+                return "peer-relay:\(pr)"
             }
             if let relay = Relay?.trimmingCharacters(in: .whitespacesAndNewlines), !relay.isEmpty {
                 return "relay:\(relay)"
@@ -148,6 +154,9 @@ struct TSAccess: Sendable {
         var activeNetworkPath: String? {
             if let cur = CurAddr?.trimmingCharacters(in: .whitespacesAndNewlines), !cur.isEmpty {
                 return "direct"
+            }
+            if let pr = PeerRelay?.trimmingCharacters(in: .whitespacesAndNewlines), !pr.isEmpty {
+                return "peer-relay:\(pr)"
             }
             if Active == true, let relay = Relay?.trimmingCharacters(in: .whitespacesAndNewlines), !relay.isEmpty {
                 return "relay:\(relay)"
@@ -175,6 +184,40 @@ struct TSAccess: Sendable {
                 var parsed: [String: Node] = [:]
                 for (k, v) in rawPeers {
                     if let obj = v as? [String: Any], let node = Node(dictionary: obj) { parsed[k] = node }
+                }
+                func extractEndpointHost(_ raw: String) -> String {
+                    var ep = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let vniRange = ep.range(of: ":vni:") {
+                        ep = String(ep[..<vniRange.lowerBound])
+                    }
+                    if ep.hasPrefix("["), let close = ep.firstIndex(of: "]") {
+                        return String(ep[ep.index(after: ep.startIndex)..<close])
+                    }
+                    let parts = ep.split(separator: ":", omittingEmptySubsequences: false)
+                    if parts.count == 2 {
+                        return String(parts[0])
+                    }
+                    return ep
+                }
+                let allNodes = Array(parsed.values)
+                for (k, var node) in parsed {
+                    guard let pr = node.PeerRelay, !pr.isEmpty else { continue }
+                    let hostPart = extractEndpointHost(pr)
+                    guard !hostPart.isEmpty else { continue }
+                    var resolved = hostPart
+                    for candidate in allNodes {
+                        let matchAddr = candidate.CurAddr.map { !$0.isEmpty && extractEndpointHost($0) == hostPart } ?? false
+                        let matchIp = !matchAddr && (candidate.TailscaleIPs?.contains(hostPart) == true)
+                        if matchAddr || matchIp {
+                            let cleanDNS = candidate.DNSName.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                            if !cleanDNS.isEmpty {
+                                resolved = String(cleanDNS.split(separator: ".").first ?? Substring(cleanDNS))
+                            }
+                            break
+                        }
+                    }
+                    node.PeerRelay = resolved
+                    parsed[k] = node
                 }
                 self.Peer = parsed
             } else {

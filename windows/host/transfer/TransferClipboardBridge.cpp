@@ -99,7 +99,7 @@ UserClipboardProbeResult readUserSessionClipboardFiles() {
     HandleGuard procGuard{pi.hProcess}, threadGuard{pi.hThread};
 
     std::string payload;
-    constexpr size_t kMaxPayloadBytes = 256 * 1024;
+    constexpr size_t kMaxPayloadBytes = 32u * 1024u * 1024u;
     const ULONGLONG deadline = GetTickCount64() + 1500;
     bool exited = false;
     auto drainPipe = [&]() {
@@ -131,6 +131,8 @@ UserClipboardProbeResult readUserSessionClipboardFiles() {
     if (!GetExitCodeProcess(pi.hProcess, &exitCode)) return result;
     if (exitCode == 0) {
         result.paths = parseClipboardFileLines(payload, 64);
+    } else if (exitCode == 3 && payload.size() >= 33) {
+        result.pngData = std::move(payload);
     } else if (exitCode == 2) {
         result.hasRichFormats = true;
     }
@@ -166,6 +168,22 @@ int Transfer::runReadClipboardFilesHelper() {
                 }
             }
             if (wroteAny) return 0;
+        }
+    }
+    std::string png = transfer_detail::extractOpenClipboardPng();
+    if (!png.empty()) {
+        HANDLE stdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (stdoutHandle && stdoutHandle != INVALID_HANDLE_VALUE) {
+            size_t offset = 0;
+            while (offset < png.size()) {
+                const DWORD chunk = static_cast<DWORD>(std::min<size_t>(png.size() - offset, 1u << 20));
+                DWORD written = 0;
+                if (!WriteFile(stdoutHandle, png.data() + offset, chunk, &written, nullptr) || written == 0) {
+                    return 2;
+                }
+                offset += written;
+            }
+            return 3;
         }
     }
     return CountClipboardFormats() > 0 ? 2 : 1;

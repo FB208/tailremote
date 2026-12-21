@@ -649,6 +649,13 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     }
   });
 
+  // 将文件或文件夹选择器选中的文件列表上传至被控端下载目录
+  async function uploadSelectedFiles(fileList) {
+    if (!fileList?.length || !getCurrent()) return;
+    const { items, topLevelNames } = await collectDroppedItems([], Array.from(fileList));
+    if (items.length > 0) enqueueDropJob(items, topLevelNames, 'downloads', {});
+  }
+
   return {
     showToast: (text, opts) =>
       showTransferToast(text, typeof opts === 'number' ? { autoHideMs: opts } : (opts || {})),
@@ -658,5 +665,6 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     syncClipboardBeforePaste: clipboard.syncClipboardBeforePaste,
     noteRemoteClipboardAction: clipboard.noteRemoteClipboardAction,
     handleRemoteMessage: clipboard.handleRemoteMessage,
+    uploadSelectedFiles,
   };
 }

@@ -557,6 +557,11 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         return;
     }
 
+    if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/clipboard/image") == 0) {
+        tr_host_handle_clipboard_image(host, conn);
+        return;
+    }
+
     if (strcmp(req->path, "/api/clipboard") == 0) {
         tr_host_handle_clipboard(host, conn, req);
         return;

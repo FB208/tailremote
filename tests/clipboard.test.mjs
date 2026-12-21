@@ -531,3 +531,67 @@ test('multi-file clipboard-file toast triggers all downloads and ignores stale s
     clock.restore();
   }
 });
+
+test('host->viewer clipboard-image writes PNG automatically when focused and shows Copy toast when blurred', async () => {
+  const clock = createFakeClock();
+  try {
+    const h = createClipboardHarness();
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 9, 8, 7, 6]);
+    const pngBlob = new Blob([pngBytes], { type: 'image/png' });
+    h.setFetchHandler(async (url) => {
+      if (url === '/api/clipboard/image') {
+        return { ok: true, status: 200, blob: async () => pngBlob };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+
+    // Focused tab: automatically writes PNG ClipboardItem without showing toast
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-image' });
+    await flushMicrotasks();
+    assert.equal(h.writeItemCalls.length, 1);
+    assert.deepEqual(h.writeItemCalls[0][0].types, ['image/png']);
+    assert.equal(h.els.get('transferToast').hidden, true);
+
+    // Blurred tab: shows Copy toast and writes upon user click
+    const pngBlob2 = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47, 11, 22, 33, 44])], { type: 'image/png' });
+    h.setFetchHandler(async (url) => {
+      if (url === '/api/clipboard/image') {
+        return { ok: true, status: 200, blob: async () => pngBlob2 };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+    h.setFocused(false);
+    await h.transfer.handleRemoteMessage({ type: 'clipboard-image' });
+    await flushMicrotasks();
+    assert.equal(h.writeItemCalls.length, 1);
+    assert.equal(h.els.get('transferToast').hidden, false);
+    assert.equal(h.els.get('transferToastAction').textContent, 'Copy');
+
+    h.els.get('transferToastAction').onclick();
+    await flushMicrotasks();
+    assert.equal(h.writeItemCalls.length, 2);
+  } finally {
+    clock.restore();
+  }
+});
+
+test('uploadSelectedFiles uploads files and nested folder entries directly to Downloads', async () => {
+  const clock = createFakeClock();
+  try {
+    const h = createClipboardHarness();
+    const f1 = new File(['hello'], 'notes.txt', { type: 'text/plain' });
+    const f2 = new File(['world'], 'sub.txt', { type: 'text/plain' });
+    Object.defineProperty(f2, 'webkitRelativePath', { value: 'docs/sub.txt' });
+
+    await h.transfer.uploadSelectedFiles([f1, f2]);
+    await flushMicrotasks();
+
+    assert.equal(h.xhrCalls.length, 2);
+    assert.equal(h.xhrCalls[0].headers['X-Destination'], 'downloads');
+    assert.equal(h.xhrCalls[1].headers['X-Destination'], 'downloads');
+    const relPaths = h.xhrCalls.map((c) => decodeURIComponent(c.headers['X-Relative-Path']));
+    assert.deepEqual(relPaths.sort(), ['docs/sub.txt', 'notes.txt']);
+  } finally {
+    clock.restore();
+  }
+});

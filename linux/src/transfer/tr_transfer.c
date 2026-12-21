@@ -261,6 +261,7 @@ tr_transfer_t *tr_transfer_create(void) {
 
 void tr_transfer_destroy(tr_transfer_t *t) {
     if (!t) return;
+    free(t->last_png);
     pthread_mutex_destroy(&t->mu);
     free(t);
 }

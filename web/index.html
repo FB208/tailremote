@@ -221,6 +221,12 @@
           </svg>
           <span class="btnLabel" data-i18n="toolbar.voice">Voice</span>
         </button>
+        <button id="fileButton" aria-haspopup="dialog" aria-expanded="false">
+          <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.25 4.5a1.5 1.5 0 0 1 1.5-1.5h2.6l1.3 1.5h4.6a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5V4.5Z" />
+          </svg>
+          <span class="btnLabel" data-i18n="toolbar.files">Files</span>
+        </button>
         <button id="mouseButton" class="touch-only" aria-pressed="false" aria-label="Toggle mouse buttons" data-i18n-aria="toolbar.mouseAria">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="4" y="2" width="8" height="12" rx="4" />
@@ -259,6 +265,8 @@
         autocapitalize="off"
         spellcheck="false"
       ></textarea>
+      <input id="fileUploadInput" type="file" multiple hidden />
+      <input id="folderUploadInput" type="file" webkitdirectory multiple hidden />
       <dialog id="panel">
         <div id="panelContent"></div>
         <template id="displayMode">

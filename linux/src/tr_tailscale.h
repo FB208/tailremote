@@ -19,6 +19,7 @@ typedef struct {
     char ipv4[64];
     char ipv6[64];
     char cur_addr[128];
+    char peer_relay[128];
     char relay[64];
     char last_seen[64];
     int64_t last_seen_epoch;

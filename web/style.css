@@ -1713,6 +1713,9 @@ dialog select:hover {
   opacity: 0.55;
   color: var(--faint);
 }
+dialog[data-kind='files'] {
+  width: 220px;
+}
 .panelActionBtn {
   width: 100%;
   margin-top: 8px;
@@ -1721,6 +1724,9 @@ dialog select:hover {
   font-weight: 540;
   border-radius: 9px;
   text-align: center;
+}
+.panelActionBtn:first-child {
+  margin-top: 0;
 }
 .readings {
   font-size: 13px;

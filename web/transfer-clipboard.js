@@ -121,7 +121,11 @@ export function installClipboard({
       while (pendingClipboardWrite && !clipboardWriteTimer) {
         const next = pendingClipboardWrite;
         pendingClipboardWrite = null;
-        await applyRemoteClipboardText(next.text, next.version, next.sessKey, Boolean(next.fromUserGesture));
+        if (next.blob) {
+          await applyRemoteClipboardImage(next.blob, next.sig, next.version, next.sessKey, Boolean(next.fromUserGesture));
+        } else {
+          await applyRemoteClipboardText(next.text, next.version, next.sessKey, Boolean(next.fromUserGesture));
+        }
       }
     })();
     clipboardWriteInFlight = run;
@@ -594,6 +598,112 @@ export function installClipboard({
     }
   }
 
+  // 将被控端复制的 PNG 图片写入控制端系统剪贴板，失焦或受限时提示一键复制/下载
+  async function applyRemoteClipboardImage(blob, sig, version, sessKey, fromUserGesture = false) {
+    const cur = activeSessionKey();
+    if (!cur || (sessKey && cur !== sessKey)) return;
+    if (version !== remoteClipboardVersion || !blob?.size || isPostInFlightFor(cur)) return;
+    const canWriteImage = typeof ClipboardItem !== 'undefined' && typeof navigator.clipboard?.write === 'function';
+    const label = t('transfer.copiedImageOn', { name: getHostName() });
+    const markCopied = () => {
+      remoteOwnsClipboard = false;
+      leftSinceRemoteOwnership = false;
+      lastLocalSig = sig;
+    };
+    const downloadImage = () => {
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `clipboard-${Date.now()}.png`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+    const showImageToast = (forceDownload = false) => {
+      const useCopy = canWriteImage && !forceDownload;
+      clipboardToastActive = true;
+      showTransferToast(label, {
+        actionLabel: t(useCopy ? 'transfer.copy' : 'transfer.download'),
+        onAction: () => {
+          if (activeSessionKey() !== cur || version !== remoteClipboardVersion) {
+            clearActiveClipboardToast();
+            return;
+          }
+          cancelPendingClipboardWrite();
+          if (!useCopy) {
+            markCopied();
+            clipboardToastActive = false;
+            hideTransferToast();
+            restoreStageFocus?.();
+            downloadImage();
+            return;
+          }
+          pendingClipboardWrite = { blob, sig, version, sessKey: cur, fromUserGesture: true };
+          void drainClipboardWrites();
+        },
+        autoHideMs: 8000,
+      });
+    };
+    if (
+      !canWriteImage ||
+      (!fromUserGesture && (document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus())))
+    ) {
+      snapshotLocalForRemoteOwnership(version);
+      showImageToast();
+      return;
+    }
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      if (activeSessionKey() === cur && version === remoteClipboardVersion) {
+        markCopied();
+        if (fromUserGesture) {
+          clipboardToastActive = false;
+          hideTransferToast();
+          restoreStageFocus?.();
+        }
+      }
+    } catch {
+      if (activeSessionKey() !== cur || version !== remoteClipboardVersion) return;
+      snapshotLocalForRemoteOwnership(version);
+      showImageToast(fromUserGesture);
+    }
+  }
+
+  // 拉取被控端最新缓存的剪贴板 PNG 图片并触发写入队列
+  async function fetchRemoteClipboardImage(version, sessKey) {
+    const { controller, cleanup } = linkAbort(undefined, CLIPBOARD_GET_TIMEOUT_MS);
+    clipboardGetAbort = controller;
+    let rawBlob;
+    try {
+      const res = await fetch('/api/clipboard/image', {
+        cache: 'no-store',
+        credentials: 'same-origin',
+        signal: controller.signal,
+      });
+      if (!res.ok) return;
+      rawBlob = await res.blob();
+    } catch (err) {
+      if (err?.name !== 'AbortError' && !controller.signal.aborted && activeSessionKey() === sessKey && version === remoteClipboardVersion) {
+        showTransferToast(err.message, { autoHideMs: 4000 });
+      }
+      return;
+    } finally {
+      cleanup();
+      if (clipboardGetAbort === controller) clipboardGetAbort = null;
+    }
+    if (activeSessionKey() !== sessKey || version !== remoteClipboardVersion || !rawBlob?.size) return;
+    const pngBlob = rawBlob.type === 'image/png' ? rawBlob : new Blob([rawBlob], { type: 'image/png' });
+    const sig = await imageSig(pngBlob, 'image/png');
+    if (activeSessionKey() !== sessKey || version !== remoteClipboardVersion || isPostInFlightFor(sessKey)) return;
+    if (consumeExpectedEcho(sig, sessKey)) return;
+    clearPendingEchoes();
+    remoteOwnsClipboard = true;
+    leftSinceRemoteOwnership = Boolean(document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus()));
+    pendingClipboardWrite = { blob: pngBlob, sig, version, sessKey };
+    void drainClipboardWrites();
+  }
+
   function scheduleClipboardGet(sessKey) {
     const cur = sessKey || activeSessionKey();
     if (!cur) return Promise.resolve();
@@ -652,6 +762,18 @@ export function installClipboard({
       clipboardGetDirty = false;
       try { clipboardGetAbort?.abort(); } catch {}
       snapshotLocalForRemoteOwnership(++remoteClipboardVersion);
+      return;
+    }
+    if (msg.type === 'clipboard-image') {
+      if (isPostInFlightFor(sessKey)) return;
+      cancelPendingClipboardWrite();
+      clearActiveClipboardToast(true);
+      pendingRemoteAfterPost = false;
+      pendingRemoteAfterPostSessionKey = null;
+      clipboardGetDirty = false;
+      try { clipboardGetAbort?.abort(); } catch {}
+      const version = ++remoteClipboardVersion;
+      await fetchRemoteClipboardImage(version, sessKey);
       return;
     }
     if (msg.type === 'clipboard-file') {

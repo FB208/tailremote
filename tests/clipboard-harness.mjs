@@ -234,8 +234,20 @@ export function createClipboardHarness({ session = { id: 'sess-A' }, clipboard =
   let localText = '';
   let localItems = null;
   const writeCalls = [];
+  const writeItemCalls = [];
   let writeHandler = async (text) => {
     localText = text;
+  };
+  let writeItemsHandler = async () => {};
+
+  globalThis.ClipboardItem = class MockClipboardItem {
+    constructor(items) {
+      this.items = items;
+      this.types = Object.keys(items || {});
+    }
+    async getType(type) {
+      return this.items[type];
+    }
   };
 
   const defaultClipboard = {
@@ -249,6 +261,10 @@ export function createClipboardHarness({ session = { id: 'sess-A' }, clipboard =
     async writeText(text) {
       writeCalls.push(text);
       return writeHandler(text);
+    },
+    async write(items) {
+      writeItemCalls.push(items);
+      return writeItemsHandler(items);
     },
   };
   const navigatorValue = clipboard === null ? {} : { clipboard: clipboard === 'default' ? defaultClipboard : clipboard };
@@ -344,11 +360,13 @@ export function createClipboardHarness({ session = { id: 'sess-A' }, clipboard =
     fetchCalls,
     xhrCalls,
     writeCalls,
+    writeItemCalls,
     execCalls,
     setExecCommand(fn) { execCommandHandler = fn; },
     setLocalText(t) { localText = t; localItems = null; },
     setLocalItems(items) { localItems = items; },
     setWriteHandler(fn) { writeHandler = fn; },
+    setWriteItemsHandler(fn) { writeItemsHandler = fn; },
     setFetchHandler(fn) { fetchHandler = fn; },
     setXhrHandler(fn) { xhrHandler = fn; },
     setSession(s) { currentSession = s; },

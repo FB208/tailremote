@@ -538,6 +538,29 @@ export function installPanels({
   }
   $('displayButton').onclick = () => openDisplayPanel($('displayButton'));
 
+  // 处理顶栏文件按钮点击：触屏端直接唤起文件多选，桌面端弹出上传文件/文件夹菜单
+  $('fileButton').onclick = () => {
+    if (touchViewer) {
+      closePanel();
+      $('fileUploadInput').click();
+      return;
+    }
+    if (!openPanel(t('toolbar.files'), $('fileButton'), 'files')) return;
+    const filesBtn = el('button', t('panel.uploadFiles'), 'panelActionBtn');
+    filesBtn.type = 'button';
+    filesBtn.onclick = () => {
+      closePanel();
+      $('fileUploadInput').click();
+    };
+    const folderBtn = el('button', t('panel.uploadFolder'), 'panelActionBtn');
+    folderBtn.type = 'button';
+    folderBtn.onclick = () => {
+      closePanel();
+      $('folderUploadInput').click();
+    };
+    content.append(filesBtn, folderBtn);
+  };
+
   function preference(key, value) {
     const prefs = getPrefs();
     if (prefs[key] === value) return;

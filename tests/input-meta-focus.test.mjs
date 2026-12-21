@@ -403,6 +403,7 @@ test('closing settings panel delegates focus restoration and does not steal focu
     updateButton: { ...noopBtn },
     displayButton: { ...noopBtn },
     qualityButton: { ...noopBtn },
+    fileButton: { ...noopBtn },
   };
   globalThis.document = {
     body: { tagName: 'BODY' },
@@ -703,5 +704,56 @@ test('desktop voiceInput mode keeps focus on softKeyboard, forwards hardware key
     { action: 'down', code: 'KeyV', modifiers: 2, repeat: false },
     { action: 'up', code: 'KeyV', modifiers: 2, repeat: false },
     { action: 'up', code: 'ControlLeft', modifiers: 0, repeat: false },
+  ]);
+});
+
+test('desktop voiceInput mode on Windows/Linux viewer remaps Ctrl+V to macOS Cmd+V when swapCtrlCmd is off', async () => {
+  const skListeners = new Map();
+  const softKeyboard = {
+    value: '\u200b',
+    addEventListener(type, fn) {
+      if (!skListeners.has(type)) skListeners.set(type, new Set());
+      skListeners.get(type).add(fn);
+    },
+    setSelectionRange() {},
+    focus() {
+      globalThis.document.activeElement = softKeyboard;
+      for (const fn of skListeners.get('focus') ?? []) fn({});
+    },
+    blur() {},
+  };
+  const emitSK = (type, ev = {}) => {
+    for (const fn of skListeners.get(type) ?? []) fn(ev);
+  };
+  let pastedPayload = null;
+  const h = createHarness({
+    nav: { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+    softKeyboard,
+    getHost: () => ({ platform: 'macos' }),
+    getVoiceInput: () => true,
+    onBeforePaste: async (ready) => {
+      pastedPayload = await ready;
+      return true;
+    },
+  });
+
+  h.dispatchStage('mousedown', { button: 0, buttons: 1, clientX: 640, clientY: 360 });
+  h.dispatchWindow('mouseup', { button: 0, buttons: 0, clientX: 640, clientY: 360 });
+  h.sent.length = 0;
+
+  emitSK('keydown', { type: 'keydown', code: 'ControlLeft', key: 'Control', ctrlKey: true, preventDefault() {} });
+  emitSK('keydown', { type: 'keydown', code: 'KeyV', key: 'v', ctrlKey: true, preventDefault() {} });
+  h.dispatchPaste('跨系统粘贴到Mac');
+  emitSK('keyup', { type: 'keyup', code: 'ControlLeft', key: 'Control', ctrlKey: false, preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.deepEqual(pastedPayload, { kind: 'text', text: '跨系统粘贴到Mac' });
+  assert.deepEqual(keyFrames(h.sent), [
+    { action: 'down', code: 'ControlLeft', modifiers: 2, repeat: false },
+    { action: 'down', code: 'MetaLeft', modifiers: 10, repeat: false },
+    { action: 'up', code: 'ControlLeft', modifiers: 8, repeat: false },
+    { action: 'down', code: 'KeyV', modifiers: 8, repeat: false },
+    { action: 'up', code: 'KeyV', modifiers: 8, repeat: false },
+    { action: 'up', code: 'MetaLeft', modifiers: 0, repeat: false },
   ]);
 });

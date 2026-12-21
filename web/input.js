@@ -572,15 +572,21 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
         pasteCatcher.focus({ preventScroll: true });
       }
       const hostPlatform = getHost?.()?.platform;
-      const remapMacPaste =
+      const canRemapVoicePaste =
         !touchViewer &&
         Boolean(getVoiceInput?.()) &&
+        !swapEnabled();
+      const remapMacToCtrlPaste =
+        canRemapVoicePaste &&
         isMacClient &&
-        !swapEnabled() &&
         (hostPlatform === 'windows' || hostPlatform === 'linux');
+      const remapCtrlToMacPaste =
+        canRemapVoicePaste &&
+        !isMacClient &&
+        hostPlatform === 'macos';
       paste(
         () => {
-          if (remapMacPaste) {
+          if (remapMacToCtrlPaste) {
             const hadCtrl = wireHeld.has('ControlLeft');
             if (!hadCtrl) emitKey('down', 'ControlLeft', 2, false);
             if (wireHeld.has('MetaLeft')) emitKey('up', 'MetaLeft', 2, false);
@@ -590,6 +596,17 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
             if (!hadCtrl) emitKey('up', 'ControlLeft', 0, false);
             held.delete('KeyV');
             metaChordKeys.delete('KeyV');
+            return;
+          }
+          if (remapCtrlToMacPaste) {
+            const hadMeta = wireHeld.has('MetaLeft');
+            if (!hadMeta) emitKey('down', 'MetaLeft', 8, false);
+            if (wireHeld.has('ControlLeft')) emitKey('up', 'ControlLeft', 8, false);
+            if (wireHeld.has('ControlRight')) emitKey('up', 'ControlRight', 8, false);
+            emitKey('down', 'KeyV', 8, false);
+            emitKey('up', 'KeyV', 8, false);
+            if (!hadMeta) emitKey('up', 'MetaLeft', 0, false);
+            held.delete('KeyV');
             return;
           }
           emitKey('down', 'KeyV', mods, false);

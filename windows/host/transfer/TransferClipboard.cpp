@@ -289,9 +289,219 @@ DecodedClipboardImage prepareClipboardImage(const std::wstring& path) {
     return out;
 }
 
+// 校验内存块是否为合法 PNG 流，并定位至 IEND 块末尾以剥离多余对齐字节
+size_t validPngLength(const uint8_t* p, size_t cap) {
+    static constexpr uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (cap < 33 || std::memcmp(p, kSig, 8) != 0) return 0;
+    size_t pos = 8;
+    while (pos + 12 <= cap) {
+        const uint32_t len = (static_cast<uint32_t>(p[pos]) << 24) |
+                             (static_cast<uint32_t>(p[pos + 1]) << 16) |
+                             (static_cast<uint32_t>(p[pos + 2]) << 8) |
+                             static_cast<uint32_t>(p[pos + 3]);
+        if (len > cap - pos - 12) return 0;
+        const bool isEnd = std::memcmp(p + pos + 4, "IEND", 4) == 0;
+        pos += 12 + static_cast<size_t>(len);
+        if (isEnd) return pos;
+    }
+    return 0;
+}
+
+// 使用 WIC 将任意图像源编码为内存中的 PNG 字节流，并修正 GDI 全零透明通道位图
+std::string encodeWicSourceToPng(IWICImagingFactory* factory, IWICBitmapSource* source) {
+    UINT w = 0, h = 0;
+    if (FAILED(source->GetSize(&w, &h)) || w == 0 || h == 0 || w > 16384 || h > 16384) return {};
+    const uint64_t pixelBytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4u;
+    if (pixelBytes > kMaxDecodedClipboardImageBytes) return {};
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(factory->CreateFormatConverter(&converter))) return {};
+    if (FAILED(converter->Initialize(source, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+                                     nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return {};
+    }
+
+    std::vector<BYTE> bgra(static_cast<size_t>(pixelBytes));
+    if (FAILED(converter->CopyPixels(nullptr, w * 4u, static_cast<UINT>(bgra.size()), bgra.data()))) return {};
+
+    bool anyAlpha = false;
+    for (size_t i = 3; i < bgra.size(); i += 4) {
+        if (bgra[i] != 0) {
+            anyAlpha = true;
+            break;
+        }
+    }
+    if (!anyAlpha) {
+        for (size_t i = 3; i < bgra.size(); i += 4) bgra[i] = 0xFF;
+    }
+
+    ComPtr<IWICBitmap> memBmp;
+    if (FAILED(factory->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppBGRA, w * 4u,
+                                               static_cast<UINT>(bgra.size()), bgra.data(), &memBmp))) {
+        return {};
+    }
+
+    ComPtr<IStream> outStream;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &outStream))) return {};
+    ComPtr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))) return {};
+    if (FAILED(encoder->Initialize(outStream.Get(), WICBitmapEncoderNoCache))) return {};
+    ComPtr<IWICBitmapFrameEncode> frame;
+    if (FAILED(encoder->CreateNewFrame(&frame, nullptr))) return {};
+    if (FAILED(frame->Initialize(nullptr))) return {};
+    if (FAILED(frame->SetSize(w, h))) return {};
+    WICPixelFormatGUID outFmt = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(frame->SetPixelFormat(&outFmt))) return {};
+    if (FAILED(frame->WriteSource(memBmp.Get(), nullptr))) return {};
+    if (FAILED(frame->Commit()) || FAILED(encoder->Commit())) return {};
+
+    STATSTG stat{};
+    if (FAILED(outStream->Stat(&stat, STATFLAG_NONAME)) ||
+        stat.cbSize.QuadPart == 0 ||
+        stat.cbSize.QuadPart > kMaxEncodedClipboardImageBytes) {
+        return {};
+    }
+    HGLOBAL hMem = nullptr;
+    if (FAILED(GetHGlobalFromStream(outStream.Get(), &hMem)) || !hMem) return {};
+    const auto* outPtr = static_cast<const char*>(GlobalLock(hMem));
+    if (!outPtr) return {};
+    std::string png(outPtr, static_cast<size_t>(stat.cbSize.QuadPart));
+    GlobalUnlock(hMem);
+    return png;
+}
+
+// 为剪贴板 DIB/DIBV5 内存块补齐 14 字节 BMP 文件头以便交由 WIC 解码
+bool wrapDibAsBmpBuffer(const BYTE* dib, size_t dibSize, std::vector<BYTE>& outBmp) {
+    if (dibSize < sizeof(BITMAPCOREHEADER) || dibSize > kMaxDecodedClipboardImageBytes + 4096) return false;
+    const DWORD hdrSize = *reinterpret_cast<const DWORD*>(dib);
+    if (hdrSize < sizeof(BITMAPCOREHEADER) || hdrSize > dibSize) return false;
+
+    DWORD extraBytes = 0;
+    if (hdrSize == sizeof(BITMAPCOREHEADER)) {
+        const auto* core = reinterpret_cast<const BITMAPCOREHEADER*>(dib);
+        if (core->bcBitCount <= 8 && core->bcBitCount > 0) extraBytes = (1u << core->bcBitCount) * 3u;
+    } else if (hdrSize >= sizeof(BITMAPINFOHEADER)) {
+        const auto* bih = reinterpret_cast<const BITMAPINFOHEADER*>(dib);
+        if (hdrSize == sizeof(BITMAPINFOHEADER)) {
+            if (bih->biCompression == BI_BITFIELDS) extraBytes += 12u;
+            else if (bih->biCompression == 6u) extraBytes += 16u;
+        }
+        if (bih->biClrUsed > 0 && bih->biClrUsed <= 256) {
+            extraBytes += bih->biClrUsed * 4u;
+        } else if (bih->biBitCount > 0 && bih->biBitCount <= 8) {
+            extraBytes += (1u << bih->biBitCount) * 4u;
+        }
+    }
+    const size_t offBits = sizeof(BITMAPFILEHEADER) + static_cast<size_t>(hdrSize) + extraBytes;
+    const size_t totalSize = sizeof(BITMAPFILEHEADER) + dibSize;
+    if (offBits > totalSize || totalSize > 0xFFFFFFFFull) return false;
+
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42; // 'BM'
+    bfh.bfSize = static_cast<DWORD>(totalSize);
+    bfh.bfOffBits = static_cast<DWORD>(offBits);
+    outBmp.resize(totalSize);
+    std::memcpy(outBmp.data(), &bfh, sizeof(bfh));
+    std::memcpy(outBmp.data() + sizeof(bfh), dib, dibSize);
+    return true;
+}
+
 } // namespace
 
 namespace transfer_detail {
+
+// 从已打开的 Windows 剪贴板中提取图片并统一转换为 PNG 字节流
+std::string extractOpenClipboardPng() {
+    static const UINT kFmtPng = RegisterClipboardFormatW(L"PNG");
+    static const UINT kFmtImagePng = RegisterClipboardFormatW(L"image/png");
+    const UINT pngFmts[] = {kFmtPng, kFmtImagePng};
+    for (UINT fmt : pngFmts) {
+        if (fmt == 0 || !IsClipboardFormatAvailable(fmt)) continue;
+        HANDLE h = GetClipboardData(fmt);
+        if (!h) continue;
+        const SIZE_T sz = GlobalSize(h);
+        if (sz < 33 || sz > kMaxEncodedClipboardImageBytes) continue;
+        if (const auto* ptr = static_cast<const uint8_t*>(GlobalLock(h))) {
+            const size_t pngLen = validPngLength(ptr, sz);
+            std::string out;
+            if (pngLen > 0) out.assign(reinterpret_cast<const char*>(ptr), pngLen);
+            GlobalUnlock(h);
+            if (!out.empty()) return out;
+        }
+    }
+
+    static std::mutex wicEncodeMutex;
+    std::lock_guard encodeLock(wicEncodeMutex);
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool uninit = (coHr == S_OK || coHr == S_FALSE);
+    struct CoGuard { bool active; ~CoGuard() { if (active) CoUninitialize(); } } coGuard{uninit};
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) return {};
+
+    ComPtr<IWICImagingFactory> factory;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
+        return {};
+    }
+
+    auto decodeMemoryToPng = [&](const BYTE* bytes, size_t len) -> std::string {
+        if (!bytes || len == 0 || len > 0x7FFFFFFFu) return {};
+        ComPtr<IWICStream> stream;
+        if (FAILED(factory->CreateStream(&stream))) return {};
+        if (FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes), static_cast<DWORD>(len)))) return {};
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &decoder))) {
+            return {};
+        }
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(0, &frame))) return {};
+        return encodeWicSourceToPng(factory.Get(), frame.Get());
+    };
+
+    static const UINT kFmtJfif = RegisterClipboardFormatW(L"JFIF");
+    static const UINT kFmtImageJpeg = RegisterClipboardFormatW(L"image/jpeg");
+    static const UINT kFmtGif = RegisterClipboardFormatW(L"GIF");
+    const UINT streamFmts[] = {kFmtJfif, kFmtImageJpeg, kFmtGif};
+    for (UINT fmt : streamFmts) {
+        if (fmt == 0 || !IsClipboardFormatAvailable(fmt)) continue;
+        HANDLE h = GetClipboardData(fmt);
+        if (!h) continue;
+        const SIZE_T sz = GlobalSize(h);
+        if (sz == 0 || sz > kMaxEncodedClipboardImageBytes) continue;
+        if (const auto* ptr = static_cast<const BYTE*>(GlobalLock(h))) {
+            std::string png = decodeMemoryToPng(ptr, sz);
+            GlobalUnlock(h);
+            if (!png.empty()) return png;
+        }
+    }
+
+    const UINT dibFmts[] = {CF_DIBV5, CF_DIB};
+    for (UINT fmt : dibFmts) {
+        if (!IsClipboardFormatAvailable(fmt)) continue;
+        HANDLE h = GetClipboardData(fmt);
+        if (!h) continue;
+        const SIZE_T sz = GlobalSize(h);
+        if (sz == 0 || sz > kMaxDecodedClipboardImageBytes + 4096) continue;
+        std::vector<BYTE> bmpBuf;
+        if (const auto* ptr = static_cast<const BYTE*>(GlobalLock(h))) {
+            wrapDibAsBmpBuffer(ptr, sz, bmpBuf);
+            GlobalUnlock(h);
+        }
+        if (!bmpBuf.empty()) {
+            std::string png = decodeMemoryToPng(bmpBuf.data(), bmpBuf.size());
+            if (!png.empty()) return png;
+        }
+    }
+
+    if (IsClipboardFormatAvailable(CF_BITMAP)) {
+        if (auto hbm = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP))) {
+            ComPtr<IWICBitmap> wicBmp;
+            if (SUCCEEDED(factory->CreateBitmapFromHBITMAP(hbm, nullptr, WICBitmapUseAlpha, &wicBmp))) {
+                std::string png = encodeWicSourceToPng(factory.Get(), wicBmp.Get());
+                if (!png.empty()) return png;
+            }
+        }
+    }
+    return {};
+}
 
 ClipboardTextStatus decodeBoundedUtf16ToUtf8(const wchar_t* wptr, size_t maxWchars,
                                              size_t maxUtf8Bytes, std::string& out) {
@@ -331,6 +541,12 @@ std::string Transfer::clipboardText() const {
         return {};
     }
     return text;
+}
+
+// 读取最近一次轮询缓存的剪贴板 PNG 图片数据
+std::string Transfer::clipboardImage() const {
+    std::lock_guard lock(mutex_);
+    return lastClipboardPng_;
 }
 
 bool Transfer::setClipboardText(const std::string& text, std::string* err) {
@@ -651,6 +867,11 @@ std::optional<std::string> Transfer::pollClipboard() {
         (kFmtImagePng != 0 && IsClipboardFormatAvailable(kFmtImagePng)) ||
         (kFmtImageJpeg != 0 && IsClipboardFormatAvailable(kFmtImageJpeg));
 
+    std::string extractedPng;
+    if (hasImage) {
+        extractedPng = extractOpenClipboardPng();
+    }
+
     bool htmlHasMedia = false;
     if (!hasImage && kFmtHtml != 0 && IsClipboardFormatAvailable(kFmtHtml)) {
         if (HANDLE h = GetClipboardData(kFmtHtml)) {
@@ -682,10 +903,20 @@ std::optional<std::string> Transfer::pollClipboard() {
     const bool hasOpaqueFormat = EnumClipboardFormats(0) != 0;
     clip.reset();
 
+    if (!extractedPng.empty()) {
+        {
+            std::lock_guard lock(mutex_);
+            lastClipboardPng_ = std::move(extractedPng);
+        }
+        auto doc = MutJsonDoc::object();
+        doc.root().set("type", "clipboard-image");
+        return doc.dump();
+    }
+
     bool isSys = false;
     if (fixtureDirectory_.empty() && isLocalSystemProcess(isSys) && isSys &&
-        !hasImage && !htmlHasMedia && !hasText && !textTooLarge &&
-        (hasOwner || hasOpaqueFormat || formatCount > 0)) {
+        !htmlHasMedia && !hasText && !textTooLarge &&
+        (hasImage || hasOwner || hasOpaqueFormat || formatCount > 0)) {
         const auto desktop = checkThreadInputDesktop();
         if (desktop.lastError == ERROR_SUCCESS && (desktop.attachedToInput || desktop.mismatch) && !desktop.isSecure) {
             auto probe = readUserSessionClipboardFiles();
@@ -693,6 +924,15 @@ std::optional<std::string> Transfer::pollClipboard() {
                 if (auto evt = registerClipboardFiles(probe.paths)) return evt;
                 auto doc = MutJsonDoc::object();
                 doc.root().set("type", "clipboard-rich");
+                return doc.dump();
+            }
+            if (!probe.pngData.empty()) {
+                {
+                    std::lock_guard lock(mutex_);
+                    lastClipboardPng_ = std::move(probe.pngData);
+                }
+                auto doc = MutJsonDoc::object();
+                doc.root().set("type", "clipboard-image");
                 return doc.dump();
             }
             if (probe.hasRichFormats) {

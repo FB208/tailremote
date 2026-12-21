@@ -19,6 +19,10 @@ struct tr_transfer {
     pthread_mutex_t mu;
     probed_folder_t probed[TR_MAX_PROBED_FOLDERS];
     char clipboard_dir[PATH_MAX];
+    bool clip_hash_init;
+    uint64_t last_clip_hash;
+    uint8_t *last_png;
+    size_t last_png_len;
 };
 
 void tr_transfer_resolve_user_dir(const char *env_override, const char *subdir, char *out, size_t cap);

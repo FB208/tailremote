@@ -13,6 +13,7 @@ final class PlatformTransfer {
     }
 
     nonisolated static let maxClipboardTextBytes = 2 * 1024 * 1024
+    nonisolated static let maxClipboardImageBytes = 32 * 1024 * 1024
     nonisolated static let maxRelativePathDepth = 32
     nonisolated static let maxRelativePathBytes = 1024
     nonisolated static let maxSegmentBytes = 255
@@ -25,6 +26,7 @@ final class PlatformTransfer {
         didSet { lastChangeCount = pasteboard.changeCount }
     }
     private var lastChangeCount = NSPasteboard.general.changeCount
+    private var lastClipboardPng: Data?
     private var downloads: [String: DownloadEntry] = [:]
     private var downloadOrder: [String] = []
     private struct DirReservationEntry {
@@ -70,6 +72,30 @@ final class PlatformTransfer {
               let text = pasteboard.string(forType: .string),
               text.utf8.count <= Self.maxClipboardTextBytes else { return "" }
         return text
+    }
+
+    // 读取最近一次轮询缓存的剪贴板 PNG 图片数据
+    func clipboardImage() -> Data? {
+        lastClipboardPng
+    }
+
+    // 从 macOS 剪贴板提取图片并统一转换为 PNG 数据
+    private func extractPasteboardPng(_ pb: NSPasteboard) -> Data? {
+        let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        if let rawPng = pb.data(forType: .png),
+           rawPng.count >= 33,
+           rawPng.count <= Self.maxClipboardImageBytes,
+           rawPng.starts(with: pngSig) {
+            return rawPng
+        }
+        if let tiff = pb.data(forType: .tiff) ?? NSImage(pasteboard: pb)?.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]),
+           png.count >= 33,
+           png.count <= Self.maxClipboardImageBytes {
+            return png
+        }
+        return nil
     }
 
     func setClipboardText(_ text: String) throws {
@@ -601,7 +627,16 @@ final class PlatformTransfer {
         let htmlHasMedia = !hasImageOrAttachment && (pb.string(forType: .html).map(Self.htmlContainsMedia) == true)
         let text = pb.string(forType: .string)
         let hasNonEmptyText = text.map { !$0.isEmpty } ?? false
-        if hasImageOrAttachment || htmlHasMedia || (!types.isEmpty && !hasNonEmptyText) {
+        if hasImageOrAttachment {
+            if let png = extractPasteboardPng(pb) {
+                lastClipboardPng = png
+                emit(["type": "clipboard-image"])
+            } else {
+                emit(["type": "clipboard-rich"])
+            }
+            return
+        }
+        if htmlHasMedia || (!types.isEmpty && !hasNonEmptyText) {
             emit(["type": "clipboard-rich"])
             return
         }

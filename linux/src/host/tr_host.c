@@ -417,6 +417,22 @@ static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
     return now + 6ULL * 3600ULL * 1000ULL;
 }
 
+/* 轮询剪贴板变更并通过数据通道广播给当前活跃会话 */
+static void poll_and_broadcast_clipboard(tr_host_t *host) {
+    char *msg = tr_transfer_poll_clipboard(host->transfer);
+    if (!msg) return;
+    size_t msg_len = strlen(msg);
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (s && s->rtc) {
+            tailrtc_send_datachannel(s->rtc, msg, msg_len);
+        }
+    }
+    pthread_mutex_unlock(&host->mu);
+    free(msg);
+}
+
 static void *reaper_thread_main(void *arg) {
     tr_host_t *host = (tr_host_t *)arg;
     uint64_t start_ms = tr_host_now_ms();
@@ -438,7 +454,17 @@ static void *reaper_thread_main(void *arg) {
         pthread_mutex_unlock(&host->reaper_mu);
         pthread_mutex_lock(&host->mu);
         bool idle_pending = tr_vdisp_idle_pending(&host->vdisp);
+        bool has_sessions = false;
+        for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+            if (host->sessions[i]) {
+                has_sessions = true;
+                break;
+            }
+        }
         pthread_mutex_unlock(&host->mu);
+        if (!has_sessions) {
+            tr_transfer_reset_clipboard_watch(host->transfer);
+        }
         pthread_mutex_lock(&host->reaper_mu);
         if (host->reaper_stop) break;
 
@@ -446,10 +472,22 @@ static void *reaper_thread_main(void *arg) {
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t cur_ms = tr_host_now_ms();
         bool update_soon = (next_update_check_ms <= cur_ms + 2000ULL);
-        ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
+        if (has_sessions) {
+            ts.tv_nsec += 500000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+        } else {
+            ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
+        }
         pthread_cond_timedwait(&host->reaper_cv, &host->reaper_mu, &ts);
         if (host->reaper_stop) break;
         pthread_mutex_unlock(&host->reaper_mu);
+
+        if (has_sessions) {
+            poll_and_broadcast_clipboard(host);
+        }
 
         tr_host_reap_stale_sessions(host);
         cleanup_idle_virtual_display(host);

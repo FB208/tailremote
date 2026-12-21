@@ -1,5 +1,6 @@
 #include "tr_transfer_internal.h"
 #include "tr_input.h"
+#include "tr_json.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -109,12 +110,127 @@ void tr_transfer_ensure_staging_dir(char *out, size_t cap) {
     (void)mkdir(out, 0700);
 }
 
-char *tr_transfer_clipboard_get_text(tr_transfer_t *t) {
-    (void)t;
+/* 计算剪贴板 MIME 与载荷的 64 位 FNV-1a 哈希，用于变更检测与回显过滤 */
+static uint64_t clip_fnv1a64(const char *mime, const uint8_t *data, size_t len) {
+    if (!data || len == 0) return 0;
+    uint64_t h = 14695981039346656037ULL;
+    if (mime) {
+        for (const unsigned char *p = (const unsigned char *)mime; *p; ++p) {
+            h ^= (uint64_t)(*p);
+            h *= 1099511628211ULL;
+        }
+    }
+    h ^= 0xFFULL;
+    h *= 1099511628211ULL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t)data[i];
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
+
+void tr_transfer_note_clipboard_write(tr_transfer_t *t, const char *mime, const uint8_t *data, size_t len) {
+    if (!t) return;
+    uint64_t h = clip_fnv1a64(mime, data, len);
+    pthread_mutex_lock(&t->mu);
+    t->clip_hash_init = true;
+    t->last_clip_hash = h;
+    pthread_mutex_unlock(&t->mu);
+}
+
+void tr_transfer_reset_clipboard_watch(tr_transfer_t *t) {
+    if (!t) return;
+    pthread_mutex_lock(&t->mu);
+    t->clip_hash_init = false;
+    pthread_mutex_unlock(&t->mu);
+}
+
+bool tr_transfer_clipboard_get_image(tr_transfer_t *t, uint8_t **out_data, size_t *out_len) {
+    if (out_data) *out_data = NULL;
+    if (out_len) *out_len = 0;
+    if (!t || !out_data || !out_len) return false;
+    pthread_mutex_lock(&t->mu);
+    if (!t->last_png || t->last_png_len == 0) {
+        pthread_mutex_unlock(&t->mu);
+        return false;
+    }
+    uint8_t *copy = (uint8_t *)malloc(t->last_png_len);
+    if (!copy) {
+        pthread_mutex_unlock(&t->mu);
+        return false;
+    }
+    memcpy(copy, t->last_png, t->last_png_len);
+    size_t len = t->last_png_len;
+    pthread_mutex_unlock(&t->mu);
+    *out_data = copy;
+    *out_len = len;
+    return true;
+}
+
+/* 轮询 Wayland 剪贴板变更并返回待推送给前端的 JSON 消息（clipboard-text / clipboard-image） */
+char *tr_transfer_poll_clipboard(tr_transfer_t *t) {
+    if (!t) return NULL;
     char mime[128] = {0};
     uint8_t *data = NULL;
     size_t len = 0;
-    if (tr_clipboard_read(mime, sizeof(mime), &data, &len) != 0 || !data) {
+    int rc = tr_clipboard_read(mime, sizeof(mime), &data, &len);
+    uint64_t h = (rc == 0 && data && len > 0) ? clip_fnv1a64(mime, data, len) : 0;
+
+    pthread_mutex_lock(&t->mu);
+    if (!t->clip_hash_init) {
+        t->clip_hash_init = true;
+        t->last_clip_hash = h;
+        pthread_mutex_unlock(&t->mu);
+        free(data);
+        return NULL;
+    }
+    if (h == t->last_clip_hash) {
+        pthread_mutex_unlock(&t->mu);
+        free(data);
+        return NULL;
+    }
+    t->last_clip_hash = h;
+    if (h == 0) {
+        pthread_mutex_unlock(&t->mu);
+        free(data);
+        return NULL;
+    }
+    if (strcmp(mime, "image/png") == 0 && len >= 33) {
+        free(t->last_png);
+        t->last_png = data;
+        t->last_png_len = len;
+        pthread_mutex_unlock(&t->mu);
+        return strdup("{\"type\":\"clipboard-image\"}");
+    }
+    pthread_mutex_unlock(&t->mu);
+
+    if (strncmp(mime, "text/", 5) == 0 && len <= 2 * 1024 * 1024) {
+        tr_jb_t jb;
+        tr_jb_init(&jb, len <= 65536 ? (len + 64) : 64);
+        tr_jb_obj_begin(&jb);
+        tr_jb_kv_str(&jb, "type", "clipboard-text");
+        if (len <= 65536) {
+            tr_jb_key(&jb, "text");
+            tr_jb_strn(&jb, (const char *)data, len);
+        } else {
+            tr_jb_kv_bool(&jb, "fetch", true);
+        }
+        tr_jb_obj_end(&jb);
+        free(data);
+        return tr_jb_take(&jb, NULL);
+    }
+
+    free(data);
+    return NULL;
+}
+
+char *tr_transfer_clipboard_get_text(tr_transfer_t *t) {
+    (void)t;
+    char mime[128] = "text/plain;charset=utf-8";
+    uint8_t *data = NULL;
+    size_t len = 0;
+    if (tr_clipboard_read(mime, sizeof(mime), &data, &len) != 0 || !data ||
+        strncmp(mime, "text/", 5) != 0) {
         free(data);
         return strdup("");
     }
@@ -122,21 +238,26 @@ char *tr_transfer_clipboard_get_text(tr_transfer_t *t) {
 }
 
 int tr_transfer_clipboard_set_text(tr_transfer_t *t, const char *text, size_t len) {
-    (void)t;
     if (!text) return -1;
-    return tr_clipboard_write("text/plain;charset=utf-8", (const uint8_t *)text, len);
+    int rc = tr_clipboard_write("text/plain;charset=utf-8", (const uint8_t *)text, len);
+    if (rc == 0) tr_transfer_note_clipboard_write(t, "text/plain;charset=utf-8", (const uint8_t *)text, len);
+    return rc;
 }
 
 int tr_transfer_clipboard_set_html(tr_transfer_t *t, const char *html, size_t html_len,
                                    const char *fallback_text, size_t text_len) {
-    (void)t;
     if (!html) return -1;
     if (tr_clipboard_write("text/html", (const uint8_t *)html, html_len) == 0) {
+        if (fallback_text && text_len > 0) {
+            tr_transfer_note_clipboard_write(t, "text/plain;charset=utf-8", (const uint8_t *)fallback_text, text_len);
+        }
         return 0;
     }
     if (fallback_text && text_len > 0) {
-        return tr_clipboard_write("text/plain;charset=utf-8",
-                                  (const uint8_t *)fallback_text, text_len);
+        int rc = tr_clipboard_write("text/plain;charset=utf-8",
+                                    (const uint8_t *)fallback_text, text_len);
+        if (rc == 0) tr_transfer_note_clipboard_write(t, "text/plain;charset=utf-8", (const uint8_t *)fallback_text, text_len);
+        return rc;
     }
     return -1;
 }
@@ -219,6 +340,7 @@ int tr_transfer_clipboard_set_files(tr_transfer_t *t, const char *const *rel_pat
         return -1;
     }
     int rc = tr_clipboard_write("text/uri-list", (const uint8_t *)uris, len);
+    if (rc == 0) tr_transfer_note_clipboard_write(t, "text/uri-list", (const uint8_t *)uris, len);
     free(uris);
     if (rc != 0 && err_out) {
         snprintf(err_out, err_cap, "Clipboard write failed.");

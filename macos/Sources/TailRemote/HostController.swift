@@ -373,6 +373,7 @@ final class HostController {
     private struct ParsedOffer {
         let sdp: String
         let display: CGDirectDisplayID
+        let fallbackDisplay: [String: Any]?
         let fps: Int
         let audio: Bool
         let maxBitrateMbps: Int?
@@ -386,6 +387,7 @@ final class HostController {
         let clientID: String?
     }
 
+    // 解析 WebRTC Offer 请求，当目标显示器不存在时自动回退至可用主显示器
     @inline(never)
     private func parseOffer(_ req: HostRequest) throws -> ParsedOffer {
         PlatformPower.wakeDisplay()
@@ -396,8 +398,20 @@ final class HostController {
               let audio = JSONObject.bool(o, "audio") else {
             throw PlatformError("Invalid offer payload.", status: 400)
         }
-        guard let display = displays.resolve(displayID) else {
-            throw PlatformError("This display is unavailable.", status: 404)
+        let display: CGDirectDisplayID
+        let fallbackDisplay: [String: Any]?
+        if let resolved = displays.resolve(displayID) {
+            display = resolved
+            fallbackDisplay = nil
+        } else {
+            let available = displays.list()
+            guard let chosenRow = available.first(where: { ($0["primary"] as? Bool) == true }) ?? available.first,
+                  let chosenIDStr = chosenRow["id"] as? String,
+                  let resolved = displays.resolve(chosenIDStr) else {
+                throw PlatformError("This display is unavailable.", status: 404)
+            }
+            display = resolved
+            fallbackDisplay = chosenRow
         }
         guard Self.supportedFrameRates.contains(fps) else {
             throw PlatformError("Unsupported frame rate.", status: 400)
@@ -421,7 +435,7 @@ final class HostController {
         let rawClientID = try JSONObject.optString(o, "clientId")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let clientID: String? = rawClientID.flatMap { $0.isEmpty ? nil : String($0.prefix(64)) }
         return ParsedOffer(
-            sdp: sdp, display: display, fps: fps, audio: audio,
+            sdp: sdp, display: display, fallbackDisplay: fallbackDisplay, fps: fps, audio: audio,
             maxBitrateMbps: maxBitrateMbps, showCursor: showCursor,
             codec: codec, preferredCodec: preferredCodec, hevcLevel: hevcLevel,
             maxCaptureSize: maxCaptureSize, trace: trace, switchDirection: switchDirection,
@@ -470,7 +484,11 @@ final class HostController {
                 ownerClientIP: Self.normalizeClientIP(req.clientIP),
                 switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace
             )
-            return ["sessionID": result.sessionID, "sdp": result.sdp]
+            var answerPayload: [String: Any] = ["sessionID": result.sessionID, "sdp": result.sdp]
+            if let fallback = parsed.fallbackDisplay {
+                answerPayload["display"] = fallback
+            }
+            return answerPayload
         } catch {
             media.lastSessionError = error.localizedDescription
             throw error
@@ -674,6 +692,12 @@ final class HostController {
 
     func handle(_ req: HostRequest) async -> HostResponse {
         do {
+            if req.method == "GET" && req.path == "/api/clipboard/image" {
+                guard let png = transfer.clipboardImage(), !png.isEmpty else {
+                    return .error("Clipboard image unavailable.", status: 404)
+                }
+                return HostResponse(status: 200, type: "image/png", body: png)
+            }
             if let syncPayload = try handleSyncRoute(req) {
                 return try .json(syncPayload)
             }

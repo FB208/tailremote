@@ -87,6 +87,19 @@ void tr_host_handle_drop_target(tr_host_t *host, tailhttp_conn_t *conn, const ta
     free(json);
 }
 
+/* 返回最近一次缓存的剪贴板 PNG 图片二进制响应 */
+void tr_host_handle_clipboard_image(tr_host_t *host, tailhttp_conn_t *conn) {
+    uint8_t *png = NULL;
+    size_t png_len = 0;
+    if (!tr_transfer_clipboard_get_image(host->transfer, &png, &png_len) || !png || png_len == 0) {
+        free(png);
+        tailhttp_send_error(conn, 404, "Clipboard image unavailable.", NULL, false);
+        return;
+    }
+    tailhttp_send_bytes(conn, 200, "image/png", png, png_len, NULL);
+    free(png);
+}
+
 void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
     if (strcmp(req->method, "GET") == 0) {
         char *text = tr_transfer_clipboard_get_text(host->transfer);
@@ -192,6 +205,9 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                     }
                 }
                 int clip_rc = tr_clipboard_write("text/uri-list", (const uint8_t *)uris, uri_len);
+                if (clip_rc == 0) {
+                    tr_transfer_note_clipboard_write(host->transfer, "text/uri-list", (const uint8_t *)uris, uri_len);
+                }
                 free(uris);
                 free(paths);
                 tr_json_free(body);
@@ -233,6 +249,9 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
             }
 
             int clip_rc = tr_clipboard_write("text/uri-list", (const uint8_t *)uris, uri_len);
+            if (clip_rc == 0) {
+                tr_transfer_note_clipboard_write(host->transfer, "text/uri-list", (const uint8_t *)uris, uri_len);
+            }
             free(uris);
             free(paths);
             if (clip_rc != 0) {
