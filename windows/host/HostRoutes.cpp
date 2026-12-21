@@ -248,7 +248,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
                .set("virtualDisplays", physicalModes)
                .set("virtualOnly", physicalModes && vdd::isVirtualOnlyActive())
                .set("virtualDisplayDriverInstalled", vddState != vdd::DriverState::NotInstalled)
-               .set("virtualDisplayDriverDisabled", vddState == vdd::DriverState::Disabled);
+               .set("virtualDisplayDriverDisabled", vddState == vdd::DriverState::Disabled && !vdd::isProcessElevated());
         auto sessArr = payload.addArr("sessions");
         for (const auto& [sid, active] : sessions) {
             auto d = active.session->diagnostics();
@@ -613,7 +613,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         if (!applied) {
             return replyError(res, err.empty() ? "Could not create virtual display." : err, 500);
         }
-        if (exclusive) {
+        {
             std::lock_guard lock(mutex);
             restorePending = true;
             if (sessions.empty()) {

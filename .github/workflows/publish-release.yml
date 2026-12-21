@@ -1,0 +1,398 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: '要发布的 tag，例如 v2.3.2.1'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  ESBUILD_VERSION: '0.28.2'
+
+jobs:
+  create-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      version: ${{ steps.meta.outputs.version }}
+      base_version: ${{ steps.meta.outputs.base_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and prepare release notes
+        id: meta
+        env:
+          RAW_TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          CLEAN="${RAW_TAG#v}"
+          CLEAN="${CLEAN#V}"
+          if [[ -z "$CLEAN" ]]; then
+            echo "::error::Tag version cannot be empty."
+            exit 1
+          fi
+          TAG_NAME="v${CLEAN}"
+          if [[ "$CLEAN" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            BASE_VERSION="${BASH_REMATCH[1]}"
+          else
+            BASE_VERSION="$CLEAN"
+          fi
+          if [[ "$CLEAN" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${TAG_NAME}" >/dev/null; then
+            TARGET_COMMIT="$(git rev-list -n 1 "${TAG_NAME}")"
+            PREVIOUS_TAG="$(git describe --tags --abbrev=0 "${TAG_NAME}^" 2>/dev/null || true)"
+          else
+            TARGET_COMMIT="$(git rev-parse HEAD)"
+            PREVIOUS_TAG="$(git describe --tags --abbrev=0 HEAD 2>/dev/null || true)"
+          fi
+
+          if [[ -n "$PREVIOUS_TAG" ]]; then
+            RANGE="${PREVIOUS_TAG}..${TARGET_COMMIT}"
+            COMPARE_URL="https://github.com/${{ github.repository }}/compare/${PREVIOUS_TAG}...${TAG_NAME}"
+          else
+            RANGE="${TARGET_COMMIT}"
+            COMPARE_URL="https://github.com/${{ github.repository }}/commits/${TAG_NAME}"
+          fi
+
+          {
+            echo "## 更新内容"
+            echo
+            git log "$RANGE" --no-merges --pretty=format:'- %s (%h)' || true
+            echo
+            echo
+            echo "**Full Changelog**: ${COMPARE_URL}"
+          } > release_notes.md
+
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "version=${CLEAN}"
+            echo "base_version=${BASE_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "target_commit=${TARGET_COMMIT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          TARGET_COMMIT: ${{ steps.meta.outputs.target_commit }}
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            RELEASE_FLAGS=(--prerelease --latest=false)
+          else
+            RELEASE_FLAGS=(--prerelease=false --latest)
+          fi
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --title "TailRemote ${TAG_NAME}" \
+              --notes-file release_notes.md \
+              "${RELEASE_FLAGS[@]}"
+          else
+            gh release create "$TAG_NAME" \
+              --title "TailRemote ${TAG_NAME}" \
+              --target "$TARGET_COMMIT" \
+              --notes-file release_notes.md \
+              "${RELEASE_FLAGS[@]}"
+          fi
+
+  build-windows:
+    name: Build Windows x64
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.create-release.outputs.tag_name }}
+
+      - name: Cache Mbed TLS (Windows x64)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: tailrtc/.deps/mbedtls-min
+          key: mbedtls-win-x64-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.ps1', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/cng_alt/**') }}
+
+      - name: Install esbuild for AST web minification
+        shell: pwsh
+        run: |
+          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION"
+          $npmRoot = (npm root -g).Trim()
+          $resolved = $null
+          foreach ($cand in @(
+            (Join-Path $npmRoot 'esbuild\node_modules\@esbuild\win32-x64\esbuild.exe'),
+            (Join-Path $npmRoot '@esbuild\win32-x64\esbuild.exe')
+          )) {
+            if (Test-Path -LiteralPath $cand) {
+              $resolved = $cand
+              break
+            }
+          }
+          if (-not $resolved) { throw "Pinned esbuild binary not found under $npmRoot" }
+          $actual = (& $resolved --version).Trim()
+          if ($actual -ne $env:ESBUILD_VERSION) { throw "Expected esbuild $env:ESBUILD_VERSION, got $actual" }
+          "ESBUILD_PATH=$resolved" >> $env:GITHUB_ENV
+
+      - name: Build and package Windows x64
+        shell: pwsh
+        run: |
+          ./windows/release.ps1 -Architecture x64 -Version "${{ needs.create-release.outputs.version }}"
+
+      - name: Windows Release GUI smoke & deterministic fuzzer
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'TailRemoteBuild\build-x64\Release\TailRemote.exe'
+          ./tests/gui/windows_ui_smoke.ps1 -ExePath $exe
+
+      - name: Upload Windows release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+        run: |
+          $setup = "dist/TailRemote-$env:VERSION-windows-x64-setup.exe"
+          $zip = "dist/TailRemote-$env:VERSION-windows-x64.zip"
+          if (!(Test-Path -LiteralPath $setup) -or !(Test-Path -LiteralPath $zip)) {
+            throw "Expected Windows artifacts not found in dist/"
+          }
+          gh release upload "$env:TAG_NAME" $setup $zip --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    needs: create-release
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            esbuild_pkg: darwin-arm64
+          - runner: macos-15-intel
+            arch: x86_64
+            esbuild_pkg: darwin-x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.create-release.outputs.tag_name }}
+
+      - name: Select newest stable Xcode and verify runner architecture
+        id: xcode
+        run: |
+          set -euo pipefail
+          ACTUAL_ARCH="$(uname -m)"
+          if [[ "$ACTUAL_ARCH" != "${{ matrix.arch }}" ]]; then
+            echo "::error::Expected ${{ matrix.arch }} runner, got ${ACTUAL_ARCH}."
+            exit 1
+          fi
+          BEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -viE 'beta|rc' | sort -V | tail -n 1 || true)
+          if [[ -n "$BEST" && -d "$BEST/Contents/Developer" ]]; then
+            sudo xcode-select -s "$BEST/Contents/Developer"
+          fi
+          xcodebuild -version
+          swiftc --version
+          VER=$(xcodebuild -version | tr '\n' '-' | tr -cs 'A-Za-z0-9._-' '_')
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Set macOS bundle version
+        run: |
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ needs.create-release.outputs.base_version }}" macos/Packaging/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ needs.create-release.outputs.version }}" macos/Packaging/Info.plist
+
+      - name: Cache Mbed TLS (macOS ${{ matrix.arch }})
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: tailrtc/.deps/mbedtls-min
+          key: mbedtls-macos-${{ matrix.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}
+
+      - name: Install pinned esbuild
+        run: |
+          set -euo pipefail
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${{ matrix.esbuild_pkg }}/bin/esbuild"
+          if [[ ! -x "$ESBUILD_BIN" ]]; then
+            ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
+          fi
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+
+      - name: Build macOS app (ad-hoc signed)
+        run: |
+          set -euo pipefail
+          ARCH="${{ matrix.arch }}" ./tailrtc/scripts/build_mbedtls_min.sh
+          SIGN_IDENTITY="-" HARDENED_RUNTIME=0 ARCH="${{ matrix.arch }}" TAILREMOTE_UI_TEST=0 ./macos/build.sh --release
+
+      - name: macOS Release smoke gate
+        run: |
+          set -euo pipefail
+          BIN="macos/.build/TailRemote.app/Contents/MacOS/TailRemote"
+          LOG="${RUNNER_TEMP:-/tmp}/tailremote-smoke.log"
+          OBJC_META=$(otool -ov "$BIN")
+          for sym in HubWindow MainWindowController; do
+            if ! grep -q "$sym" <<<"$OBJC_META"; then
+              echo "::error::Missing ObjC metadata for ${sym} in ${BIN}."
+              exit 1
+            fi
+          done
+          "$BIN" --headless >"$LOG" 2>&1 &
+          PID=$!
+          trap 'kill -TERM "$PID" 2>/dev/null || true' EXIT
+          sleep 3
+          if ! kill -0 "$PID" 2>/dev/null; then
+            STATUS=0
+            wait "$PID" || STATUS=$?
+            cat "$LOG" || true
+            echo "::error::TailRemote exited prematurely during launch smoke test (status ${STATUS})."
+            exit 1
+          fi
+          kill -TERM "$PID"
+          wait "$PID" 2>/dev/null || true
+          trap - EXIT
+
+      - name: Package macOS DMG and ZIP
+        run: |
+          set -euo pipefail
+          APP="macos/.build/TailRemote.app"
+          DIST="macos/dist"
+          BASE="TailRemote-${{ needs.create-release.outputs.version }}-${{ matrix.arch }}"
+          DMG="$DIST/${BASE}.dmg"
+          ZIP="$DIST/${BASE}.zip"
+          STAGING="$DIST/.dmg-staging"
+          rm -rf "$DIST"
+          mkdir -p "$STAGING"
+          cp -R "$APP" "$STAGING/TailRemote.app"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname "TailRemote" -srcfolder "$STAGING" -fs HFS+ -fsargs "-c c=64,a=16,e=16" -layout NONE -ov -format ULMO "$DMG" >/dev/null
+          rm -rf "$STAGING"
+          codesign --force --sign - --timestamp=none "$DMG"
+          ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
+          ls -lh "$DMG" "$ZIP"
+
+      - name: Upload macOS release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG_NAME" \
+            "macos/dist/TailRemote-${VERSION}-${ARCH}.dmg" \
+            "macos/dist/TailRemote-${VERSION}-${ARCH}.zip" \
+            --clobber
+
+  build-linux-arch:
+    name: Build Linux Arch x86_64
+    needs: create-release
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.create-release.outputs.tag_name }}
+
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            cmake ninja pkgconf wayland wayland-protocols libpipewire wl-clipboard \
+            curl openssl bzip2 tar zstd python nodejs npm git github-cli
+          npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          ESBUILD_BIN="/opt/tailremote-esbuild/node_modules/@esbuild/linux-x64/bin/esbuild"
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found at $ESBUILD_BIN"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          chmod -R a+rX /opt/tailremote-esbuild
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+
+      - name: Build Arch package
+        env:
+          VERSION: ${{ needs.create-release.outputs.version }}
+          BASE_VERSION: ${{ needs.create-release.outputs.base_version }}
+        run: |
+          set -euo pipefail
+          PKGVER="${VERSION//-/_}"
+          useradd -m builder
+          WORK_DIR="/tmp/tailremote-arch-pkg"
+          mkdir -p "$WORK_DIR" dist
+          cp linux/packaging/arch/PKGBUILD linux/packaging/arch/tailremote.install "$WORK_DIR/"
+          sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" "$WORK_DIR/PKGBUILD"
+          sed -i "s/-DTAILREMOTE_VERSION=\"\${pkgver}\"/-DTAILREMOTE_VERSION=\"${BASE_VERSION}\"/" "$WORK_DIR/PKGBUILD"
+          chown -R builder:builder "$WORK_DIR"
+          chmod -R a+rX "$PWD"
+          echo 'COMPRESSZST=(zstd -c -T0 -19 -)' >> /etc/makepkg.conf
+          su - builder -c "cd '$WORK_DIR' && TAILREMOTE_SRC_DIR='$PWD' ESBUILD_PATH='$ESBUILD_PATH' ESBUILD_VERSION='$ESBUILD_VERSION' makepkg -f --noconfirm"
+          cp "$WORK_DIR"/tailremote-*.pkg.tar.zst dist/
+          ls -lh dist/
+
+      - name: Upload Linux release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pkgs=(dist/tailremote-*.pkg.tar.zst)
+          if [[ ${#pkgs[@]} -eq 0 ]]; then
+            echo "::error::No Arch package found in dist/"
+            exit 1
+          fi
+          gh release upload "$TAG_NAME" "${pkgs[@]}" --clobber
+
+  publish-checksums:
+    name: Publish SHA-256 Checksums
+    needs: [create-release, build-windows, build-macos, build-linux-arch]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate and upload SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "$TAG_NAME" --repo "$REPO" --dir release-assets --clobber
+          rm -f release-assets/SHA256SUMS.txt
+          (
+            cd release-assets
+            shopt -s nullglob
+            files=(TailRemote-* tailremote-*.pkg.tar.zst)
+            if [[ ${#files[@]} -eq 0 ]]; then
+              echo "::error::No release assets found to checksum."
+              exit 1
+            fi
+            sha256sum "${files[@]}" > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+          gh release upload "$TAG_NAME" release-assets/SHA256SUMS.txt --repo "$REPO" --clobber
+          {
+            echo "### Release Assets (${TAG_NAME})"
+            echo '```'
+            cat release-assets/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
