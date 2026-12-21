@@ -195,7 +195,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-latest
             arch: arm64
             esbuild_pkg: darwin-arm64
           - runner: macos-15-intel
