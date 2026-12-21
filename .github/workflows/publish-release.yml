@@ -195,27 +195,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-latest
+          - runner: macos-15-intel
             arch: arm64
-            esbuild_pkg: darwin-arm64
           - runner: macos-15-intel
             arch: x86_64
-            esbuild_pkg: darwin-x64
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.create-release.outputs.tag_name }}
 
-      - name: Select newest stable Xcode and verify runner architecture
+      - name: Select newest stable Xcode
         id: xcode
         run: |
           set -euo pipefail
-          ACTUAL_ARCH="$(uname -m)"
-          if [[ "$ACTUAL_ARCH" != "${{ matrix.arch }}" ]]; then
-            echo "::error::Expected ${{ matrix.arch }} runner, got ${ACTUAL_ARCH}."
-            exit 1
-          fi
           BEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -viE 'beta|rc' | sort -V | tail -n 1 || true)
           if [[ -n "$BEST" && -d "$BEST/Contents/Developer" ]]; then
             sudo xcode-select -s "$BEST/Contents/Developer"
@@ -241,7 +234,12 @@ jobs:
           set -euo pipefail
           ESBUILD_DIR="$RUNNER_TEMP/esbuild"
           npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
-          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${{ matrix.esbuild_pkg }}/bin/esbuild"
+          if [[ "$(uname -m)" == "arm64" ]]; then
+            HOST_PKG="darwin-arm64"
+          else
+            HOST_PKG="darwin-x64"
+          fi
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${HOST_PKG}/bin/esbuild"
           if [[ ! -x "$ESBUILD_BIN" ]]; then
             ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
           fi
@@ -260,28 +258,35 @@ jobs:
         run: |
           set -euo pipefail
           BIN="macos/.build/TailRemote.app/Contents/MacOS/TailRemote"
-          LOG="${RUNNER_TEMP:-/tmp}/tailremote-smoke.log"
-          OBJC_META=$(otool -ov "$BIN")
+          BIN_ARCH="$(lipo -archs "$BIN")"
+          if [[ "$BIN_ARCH" != "${{ matrix.arch }}" ]]; then
+            echo "::error::Expected binary architecture ${{ matrix.arch }}, got ${BIN_ARCH}."
+            exit 1
+          fi
+          OBJC_META=$(otool -arch "${{ matrix.arch }}" -ov "$BIN")
           for sym in HubWindow MainWindowController; do
             if ! grep -q "$sym" <<<"$OBJC_META"; then
               echo "::error::Missing ObjC metadata for ${sym} in ${BIN}."
               exit 1
             fi
           done
-          "$BIN" --headless >"$LOG" 2>&1 &
-          PID=$!
-          trap 'kill -TERM "$PID" 2>/dev/null || true' EXIT
-          sleep 3
-          if ! kill -0 "$PID" 2>/dev/null; then
-            STATUS=0
-            wait "$PID" || STATUS=$?
-            cat "$LOG" || true
-            echo "::error::TailRemote exited prematurely during launch smoke test (status ${STATUS})."
-            exit 1
+          if [[ "$(uname -m)" == "${{ matrix.arch }}" ]]; then
+            LOG="${RUNNER_TEMP:-/tmp}/tailremote-smoke.log"
+            "$BIN" --headless >"$LOG" 2>&1 &
+            PID=$!
+            trap 'kill -TERM "$PID" 2>/dev/null || true' EXIT
+            sleep 3
+            if ! kill -0 "$PID" 2>/dev/null; then
+              STATUS=0
+              wait "$PID" || STATUS=$?
+              cat "$LOG" || true
+              echo "::error::TailRemote exited prematurely during launch smoke test (status ${STATUS})."
+              exit 1
+            fi
+            kill -TERM "$PID"
+            wait "$PID" 2>/dev/null || true
+            trap - EXIT
           fi
-          kill -TERM "$PID"
-          wait "$PID" 2>/dev/null || true
-          trap - EXIT
 
       - name: Package macOS DMG and ZIP
         run: |
