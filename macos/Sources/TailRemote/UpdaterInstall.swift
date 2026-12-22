@@ -36,7 +36,7 @@ extension AppUpdater {
         let localVer = currentVersion
         let makeSession = makeSessionConfiguration
 
-        let fetchJSONManifest: @Sendable (URL) -> Void = { targetURL in
+        let fetchJSONManifest: @MainActor (URL) -> Void = { targetURL in
             let config = makeSession()
             config.timeoutIntervalForRequest = 10
             config.timeoutIntervalForResource = 15
@@ -109,7 +109,9 @@ extension AppUpdater {
                 DispatchQueue.main.async { completion(result) }
                 return
             }
-            fetchJSONManifest(manifestURL)
+            DispatchQueue.main.async {
+                fetchJSONManifest(manifestURL)
+            }
         }
         if box.set(listTask) {
             listTask.resume()

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: '要发布的 tag，例如 v2.3.2.1'
+        description: '要发布的 tag，例如 v2.4.0.2'
         required: true
         type: string
 
@@ -15,17 +15,23 @@ permissions:
   actions: write
   contents: write
 
+concurrency:
+  group: publish-release-${{ github.event.inputs.tag_name || github.ref_name }}
+  cancel-in-progress: true
+
 env:
   ESBUILD_VERSION: '0.28.2'
 
 jobs:
-  create-release:
-    name: Create GitHub Release
+  prepare-release:
+    name: Prepare Release Metadata
     runs-on: ubuntu-latest
     outputs:
       tag_name: ${{ steps.meta.outputs.tag_name }}
       version: ${{ steps.meta.outputs.version }}
       base_version: ${{ steps.meta.outputs.base_version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      target_commit: ${{ steps.meta.outputs.target_commit }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -89,34 +95,12 @@ jobs:
             echo "target_commit=${TARGET_COMMIT}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Create or update GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
-          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
-          TARGET_COMMIT: ${{ steps.meta.outputs.target_commit }}
-        run: |
-          set -euo pipefail
-          if [[ "$IS_PRERELEASE" == "true" ]]; then
-            RELEASE_FLAGS=(--prerelease --latest=false)
-          else
-            RELEASE_FLAGS=(--prerelease=false --latest)
-          fi
-
-          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "TailRemote ${TAG_NAME}" \
-              --notes-file release_notes.md \
-              "${RELEASE_FLAGS[@]}"
-          else
-            gh release create "$TAG_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "TailRemote ${TAG_NAME}" \
-              --target "$TARGET_COMMIT" \
-              --notes-file release_notes.md \
-              "${RELEASE_FLAGS[@]}"
-          fi
+      - name: Stage release notes
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: meta-release-notes
+          path: release_notes.md
+          if-no-files-found: error
 
       - name: Dispatch code mirror sync
         if: github.event_name == 'workflow_dispatch'
@@ -127,13 +111,13 @@ jobs:
 
   build-windows:
     name: Build Windows x64
-    needs: create-release
+    needs: prepare-release
     runs-on: windows-latest
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.create-release.outputs.tag_name }}
+          ref: ${{ needs.prepare-release.outputs.tag_name }}
 
       - name: Cache Mbed TLS (Windows x64)
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -164,7 +148,7 @@ jobs:
       - name: Build and package Windows x64
         shell: pwsh
         run: |
-          ./windows/release.ps1 -Architecture x64 -Version "${{ needs.create-release.outputs.version }}"
+          ./windows/release.ps1 -Architecture x64 -Version "${{ needs.prepare-release.outputs.version }}"
 
       - name: Windows Release GUI smoke & deterministic fuzzer
         shell: pwsh
@@ -172,27 +156,34 @@ jobs:
           $exe = Join-Path $env:LOCALAPPDATA 'TailRemoteBuild\build-x64\Release\TailRemote.exe'
           ./tests/gui/windows_ui_smoke.ps1 -ExePath $exe
 
-      - name: Upload Windows release assets
+      - name: Stage Windows release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pkg-windows-x64
+          path: |
+            dist/TailRemote-${{ needs.prepare-release.outputs.version }}-windows-x64-setup.exe
+            dist/TailRemote-${{ needs.prepare-release.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+
+      - name: Cancel workflow on build failure
+        if: failure()
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
-          VERSION: ${{ needs.create-release.outputs.version }}
         run: |
-          $setup = "dist/TailRemote-$env:VERSION-windows-x64-setup.exe"
-          $zip = "dist/TailRemote-$env:VERSION-windows-x64.zip"
-          if (!(Test-Path -LiteralPath $setup) -or !(Test-Path -LiteralPath $zip)) {
-            throw "Expected Windows artifacts not found in dist/"
-          }
-          gh release upload "$env:TAG_NAME" $setup $zip --repo "$env:GITHUB_REPOSITORY" --clobber
-          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          Write-Error "Windows build failed; cancelling remaining workflow jobs." -ErrorAction Continue
+          try {
+            Invoke-RestMethod -Method Post `
+              -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/cancel" `
+              -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" } | Out-Null
+          } catch {}
 
   build-macos:
     name: Build macOS (${{ matrix.arch }})
-    needs: create-release
+    needs: prepare-release
     runs-on: ${{ matrix.runner }}
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - runner: macos-15-intel
@@ -203,7 +194,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.create-release.outputs.tag_name }}
+          ref: ${{ needs.prepare-release.outputs.tag_name }}
 
       - name: Select newest stable Xcode
         id: xcode
@@ -220,8 +211,8 @@ jobs:
 
       - name: Set macOS bundle version
         run: |
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ needs.create-release.outputs.version }}" macos/Packaging/Info.plist
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ needs.create-release.outputs.version }}" macos/Packaging/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ needs.prepare-release.outputs.version }}" macos/Packaging/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ needs.prepare-release.outputs.version }}" macos/Packaging/Info.plist
 
       - name: Cache Mbed TLS (macOS ${{ matrix.arch }})
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -293,7 +284,7 @@ jobs:
           set -euo pipefail
           APP="macos/.build/TailRemote.app"
           DIST="macos/dist"
-          BASE="TailRemote-${{ needs.create-release.outputs.version }}-${{ matrix.arch }}"
+          BASE="TailRemote-${{ needs.prepare-release.outputs.version }}-${{ matrix.arch }}"
           DMG="$DIST/${BASE}.dmg"
           ZIP="$DIST/${BASE}.zip"
           STAGING="$DIST/.dmg-staging"
@@ -307,37 +298,43 @@ jobs:
           ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
           ls -lh "$DMG" "$ZIP"
 
-      - name: Upload macOS release assets
+      - name: Stage macOS release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pkg-macos-${{ matrix.arch }}
+          path: |
+            macos/dist/TailRemote-${{ needs.prepare-release.outputs.version }}-${{ matrix.arch }}.dmg
+            macos/dist/TailRemote-${{ needs.prepare-release.outputs.version }}-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+      - name: Cancel workflow on build failure
+        if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
-          VERSION: ${{ needs.create-release.outputs.version }}
-          ARCH: ${{ matrix.arch }}
         run: |
-          set -euo pipefail
-          gh release upload "$TAG_NAME" \
-            "macos/dist/TailRemote-${VERSION}-${ARCH}.dmg" \
-            "macos/dist/TailRemote-${VERSION}-${ARCH}.zip" \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
+          echo "::error::macOS (${{ matrix.arch }}) build failed; cancelling remaining workflow jobs."
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel" >/dev/null 2>&1 || true
 
   build-linux-arch:
     name: Build Linux Arch x86_64
-    needs: create-release
+    needs: prepare-release
     runs-on: ubuntu-latest
     container: archlinux:base-devel
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.create-release.outputs.tag_name }}
+          ref: ${{ needs.prepare-release.outputs.tag_name }}
 
       - name: Install Arch build dependencies
         shell: bash
         run: |
           pacman -Syu --noconfirm --needed \
             cmake ninja pkgconf wayland wayland-protocols libpipewire libei x264 wl-clipboard \
-            curl openssl bzip2 tar zstd python nodejs npm git github-cli
+            curl openssl bzip2 tar zstd python nodejs npm git
           npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
           ESBUILD_BIN="/opt/tailremote-esbuild/node_modules/@esbuild/linux-x64/bin/esbuild"
           [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found at $ESBUILD_BIN"; exit 1; }
@@ -349,8 +346,7 @@ jobs:
       - name: Build Arch package
         shell: bash
         env:
-          VERSION: ${{ needs.create-release.outputs.version }}
-          BASE_VERSION: ${{ needs.create-release.outputs.base_version }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
         run: |
           set -euo pipefail
           PKGVER="${VERSION//-/_}"
@@ -367,26 +363,30 @@ jobs:
           cp "$WORK_DIR"/tailremote-*.pkg.tar.zst dist/
           ls -lh dist/
 
-      - name: Upload Linux release assets
+      - name: Stage Linux Arch release assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pkg-linux-arch-x86_64
+          path: dist/tailremote-*.pkg.tar.zst
+          if-no-files-found: error
+
+      - name: Cancel workflow on build failure
+        if: failure()
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          pkgs=(dist/tailremote-*.pkg.tar.zst)
-          if [[ ${#pkgs[@]} -eq 0 ]]; then
-            echo "::error::No Arch package found in dist/"
-            exit 1
-          fi
-          gh release upload "$TAG_NAME" "${pkgs[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "::error::Linux Arch x86_64 build failed; cancelling remaining workflow jobs."
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel" >/dev/null 2>&1 || true
 
   build-linux-deb:
     name: Build Linux .deb (${{ matrix.arch }})
-    needs: create-release
+    needs: prepare-release
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix:
         include:
           - arch: amd64
@@ -400,7 +400,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.create-release.outputs.tag_name }}
+          ref: ${{ needs.prepare-release.outputs.tag_name }}
 
       - name: Install Debian/Ubuntu build dependencies and pinned esbuild
         run: |
@@ -427,7 +427,7 @@ jobs:
           set -euo pipefail
           cmake -S linux -B build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DTAILREMOTE_VERSION="${{ needs.create-release.outputs.version }}"
+            -DTAILREMOTE_VERSION="${{ needs.prepare-release.outputs.version }}"
           cmake --build build-linux --parallel
           ctest --test-dir build-linux --output-on-failure
 
@@ -436,43 +436,59 @@ jobs:
           set -euo pipefail
           ./linux/packaging/deb/build-deb.sh \
             --binary build-linux/tailremote \
-            --version "${{ needs.create-release.outputs.version }}" \
+            --version "${{ needs.prepare-release.outputs.version }}" \
             --arch "${{ matrix.arch }}" \
             --out-dir dist
           ls -lh dist/
 
-      - name: Upload Linux .deb release asset
+      - name: Stage Linux .deb release asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pkg-linux-deb-${{ matrix.arch }}
+          path: dist/tailremote_${{ needs.prepare-release.outputs.version }}_${{ matrix.arch }}.deb
+          if-no-files-found: error
+
+      - name: Cancel workflow on build failure
+        if: failure()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
-          VERSION: ${{ needs.create-release.outputs.version }}
-          ARCH: ${{ matrix.arch }}
         run: |
-          set -euo pipefail
-          DEB="dist/tailremote_${VERSION}_${ARCH}.deb"
-          if [[ ! -f "$DEB" ]]; then
-            echo "::error::Expected Debian package not found at $DEB"
-            exit 1
-          fi
-          gh release upload "$TAG_NAME" "$DEB" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "::error::Linux .deb (${{ matrix.arch }}) build failed; cancelling remaining workflow jobs."
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel" >/dev/null 2>&1 || true
 
-  publish-checksums:
-    name: Publish SHA-256 Checksums
-    needs: [create-release, build-windows, build-macos, build-linux-arch, build-linux-deb]
+  publish-release:
+    name: Publish GitHub Release & Manifests
+    needs: [prepare-release, build-windows, build-macos, build-linux-arch, build-linux-deb]
     runs-on: ubuntu-latest
     steps:
-      - name: Generate and upload SHA256SUMS.txt and update manifests
+      - name: Download release notes
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: meta-release-notes
+          path: release-meta
+
+      - name: Download all platform packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: pkg-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt, update manifests, and publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
-          VERSION: ${{ needs.create-release.outputs.version }}
+          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
+          VERSION: ${{ needs.prepare-release.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
+          TARGET_COMMIT: ${{ needs.prepare-release.outputs.target_commit }}
           REPO: ${{ github.repository }}
           ATOM_OWNER: ${{ vars.ATOMGIT_OWNER || 'FB208' }}
           ATOM_REPO: ${{ vars.ATOMGIT_REPO || 'tailremote' }}
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          gh release download "$TAG_NAME" --repo "$REPO" --dir release-assets --clobber
           rm -f release-assets/SHA256SUMS.txt release-assets/latest-github.json release-assets/latest-atomgit.json
           (
             cd release-assets
@@ -484,7 +500,7 @@ jobs:
             fi
             sha256sum "${files[@]}" > SHA256SUMS.txt
           )
-          NOTES="$(gh release view "$TAG_NAME" --repo "$REPO" --json body --jq '.body' || true)"
+          NOTES="$(cat release-meta/release_notes.md)"
           RELEASE_NOTES="$NOTES" python3 - <<'PY'
           import json, os
 
@@ -548,12 +564,29 @@ jobs:
                   json.dump(data, out, ensure_ascii=False, indent=2)
                   out.write("\n")
           PY
+
           cat release-assets/SHA256SUMS.txt
-          gh release upload "$TAG_NAME" \
-            release-assets/SHA256SUMS.txt \
-            release-assets/latest-github.json \
-            release-assets/latest-atomgit.json \
-            --repo "$REPO" --clobber
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            RELEASE_FLAGS=(--prerelease --latest=false)
+          else
+            RELEASE_FLAGS=(--prerelease=false --latest)
+          fi
+
+          if gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" \
+              --repo "$REPO" \
+              --title "TailRemote ${TAG_NAME}" \
+              --notes-file release-meta/release_notes.md \
+              "${RELEASE_FLAGS[@]}"
+            gh release upload "$TAG_NAME" release-assets/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --repo "$REPO" \
+              --title "TailRemote ${TAG_NAME}" \
+              --target "$TARGET_COMMIT" \
+              --notes-file release-meta/release_notes.md \
+              "${RELEASE_FLAGS[@]}"
+          fi
           {
             echo "### Release Assets (${TAG_NAME})"
             echo '```'
@@ -564,15 +597,15 @@ jobs:
   dispatch-mirror-releases:
     name: Dispatch AtomGit Release sync
     needs:
-      - create-release
-      - publish-checksums
+      - prepare-release
+      - publish-release
     runs-on: ubuntu-latest
     steps:
       - name: Dispatch AtomGit Release sync
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
         run: >-
           gh workflow run sync-releases.yml
           --repo "$GITHUB_REPOSITORY"

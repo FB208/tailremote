@@ -28,10 +28,7 @@ extension HostController {
                 "deviceType": Self.localDeviceType,
                 "viewing": media.hasViewer(address: req.clientIP),
             ]
-            if req.local {
-            status["updateChannel"] = AppUpdater.shared.currentChannel
-        }
-        if !req.direct {
+            if !req.direct {
                 devicePayload["lan"] = WakeOnLAN.activeLANInterfaces().map(\.dictionary)
             }
             return devicePayload
