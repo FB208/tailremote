@@ -2,6 +2,7 @@
 #include "HttpClient.h"
 #include "I18n.h"
 #include "ProtectedFs.h"
+#include "Tailnet.h"
 #include "updater/Updater.h"
 #include "WinFs.h"
 #include <windows.h>
@@ -143,11 +144,14 @@ DriverSpec mergeRemoteDriverManifest(const DriverSpec& pinned, std::string_view 
     return spec;
 }
 
+// 解析虚拟显示器驱动包规范，GitHub 渠道下可选合并远端镜像列表
 DriverSpec resolveDriverSpec() {
     auto spec = pinnedDriverSpec();
-    std::string body;
-    if (httpGetString(updater::kManifestUrl, body, 3000)) {
-        spec = mergeRemoteDriverManifest(spec, body);
+    if (tv::updateChannel() == "github") {
+        std::string body;
+        if (httpGetString(updater::kGitHubManifestUrl, body, 3000)) {
+            spec = mergeRemoteDriverManifest(spec, body);
+        }
     }
     return spec;
 }

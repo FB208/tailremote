@@ -5,33 +5,119 @@ extension AppUpdater {
 
     // MARK: - Networking & Verification
 
+    // 按当前所选渠道（AtomGit 或 GitHub）拉取更新清单并返回可取消闭包
     func fetchManifest(
         completion: @escaping @MainActor (Result<UpdateManifest, Error>) -> Void
-    ) -> URLSessionDataTask {
-        let config = makeSessionConfiguration()
+    ) -> (@Sendable () -> Void) {
+        final class CancelBox: @unchecked Sendable {
+            let lock = NSLock()
+            var task: URLSessionDataTask?
+            var cancelled = false
+            func set(_ next: URLSessionDataTask) -> Bool {
+                lock.withLock {
+                    if cancelled { return false }
+                    task = next
+                    return true
+                }
+            }
+            func cancel() {
+                let active = lock.withLock { () -> URLSessionDataTask? in
+                    cancelled = true
+                    let t = task
+                    task = nil
+                    return t
+                }
+                active?.cancel()
+            }
+        }
+
+        let box = CancelBox()
+        let channel = currentChannel
+        let localVer = currentVersion
+        let makeSession = makeSessionConfiguration
+
+        let fetchJSONManifest: @Sendable (URL) -> Void = { targetURL in
+            let config = makeSession()
+            config.timeoutIntervalForRequest = 10
+            config.timeoutIntervalForResource = 15
+            let session = URLSession(configuration: config)
+            var request = URLRequest(url: targetURL)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let task = session.dataTask(with: request) { data, response, error in
+                let result: Result<UpdateManifest, Error>
+                if let error {
+                    result = .failure(error)
+                } else if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), let data {
+                    result = Result { try UpdateManifest(data: data) }
+                } else {
+                    result = .failure(NSError(domain: "TailRemoteUpdater", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "Update server returned an unexpected response."
+                    ]))
+                }
+                DispatchQueue.main.async {
+                    completion(result)
+                }
+            }
+            if box.set(task) {
+                task.resume()
+            } else {
+                task.cancel()
+            }
+            session.finishTasksAndInvalidate()
+        }
+
+        if channel == "github" {
+            fetchJSONManifest(Self.githubManifestURL)
+            return { box.cancel() }
+        }
+
+        let config = makeSession()
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 15
         let session = URLSession(configuration: config)
-        var request = URLRequest(url: Self.manifestURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        let task = session.dataTask(with: request) { data, response, error in
-            let result: Result<UpdateManifest, Error>
+        var listReq = URLRequest(url: Self.atomGitReleasesURL)
+        listReq.cachePolicy = .reloadIgnoringLocalCacheData
+        let listTask = session.dataTask(with: listReq) { data, response, error in
             if let error {
-                result = .failure(error)
-            } else if let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode), let data {
-                result = Result { try UpdateManifest(data: data) }
-            } else {
-                result = .failure(NSError(domain: "TailRemoteUpdater", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "Update server returned an unexpected response."
-                ]))
+                DispatchQueue.main.async { completion(.failure(error)) }
+                return
             }
-            DispatchQueue.main.async {
-                completion(result)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let data,
+                  let dict = try? JSONObject.decode(data),
+                  let content = dict["content"] as? [[String: Any]] else {
+                DispatchQueue.main.async {
+                    completion(.failure(NSError(domain: "TailRemoteUpdater", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "Update server returned an unexpected response."
+                    ])))
+                }
+                return
             }
+            let latestTag = content.lazy.compactMap { item -> String? in
+                guard let tag = (item["tag_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !tag.isEmpty,
+                      !tag.contains("-"),
+                      tag.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || $0 == 46 || $0 == 95 })
+                else { return nil }
+                return tag
+            }.first
+
+            guard let latestTag, SemVer.isNewer(latestTag, than: localVer),
+                  let manifestURL = URL(string: "https://atomgit.com/FB208/tailremote/releases/download/\(latestTag)/latest-atomgit.json") else {
+                let upToDateData = Data(#"{"version":"0.0.0","platforms":{}}"#.utf8)
+                let result = Result { try UpdateManifest(data: upToDateData) }
+                DispatchQueue.main.async { completion(result) }
+                return
+            }
+            fetchJSONManifest(manifestURL)
         }
-        task.resume()
+        if box.set(listTask) {
+            listTask.resume()
+        } else {
+            listTask.cancel()
+        }
         session.finishTasksAndInvalidate()
-        return task
+        return { box.cancel() }
     }
 
     func downloadWithFallback(

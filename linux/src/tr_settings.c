@@ -285,10 +285,19 @@ static bool parse_share_tab_from_doc(const tr_jv_t *root) {
     return (tab && strcmp(tab, "direct") == 0);
 }
 
+// 从配置 JSON 中读取更新渠道，默认返回 "atomgit"
+static const char *parse_update_channel_from_doc(const tr_jv_t *root) {
+    if (!root) return "atomgit";
+    const char *ch = tr_jv_str(tr_jv_get(root, "updateChannel"), NULL);
+    return (ch && strcmp(ch, "github") == 0) ? "github" : "atomgit";
+}
+
+// 写入完整的 settings.json 状态，保留直连网络、共享页签与更新渠道字段
 static bool write_settings_state_locked(const char *path,
                                         const tr_direct_settings_t *dn,
                                         bool write_direct,
-                                        bool share_tab_direct) {
+                                        bool share_tab_direct,
+                                        const char *update_channel) {
     tr_jb_t jb;
     tr_jb_init(&jb, 256);
     tr_jb_obj_begin(&jb);
@@ -300,6 +309,8 @@ static bool write_settings_state_locked(const char *path,
         tr_jb_obj_end(&jb);
     }
     tr_jb_kv_str(&jb, "shareTab", share_tab_direct ? "direct" : "tailscale");
+    const char *ch = (update_channel && strcmp(update_channel, "github") == 0) ? "github" : "atomgit";
+    tr_jb_kv_str(&jb, "updateChannel", ch);
     tr_jb_obj_end(&jb);
 
     size_t len = 0;
@@ -332,8 +343,9 @@ bool tr_settings_save_direct(const tr_direct_settings_t *cfg) {
     if (lock_fd < 0) return false;
     tr_jv_t *root = read_settings_doc();
     bool share_tab_direct = parse_share_tab_from_doc(root);
+    const char *ch = (strcmp(parse_update_channel_from_doc(root), "github") == 0) ? "github" : "atomgit";
     tr_json_free(root);
-    bool ok = write_settings_state_locked(path, cfg, true, share_tab_direct);
+    bool ok = write_settings_state_locked(path, cfg, true, share_tab_direct, ch);
     tr_settings_lock_release(lock_fd);
     return ok;
 }
@@ -463,8 +475,33 @@ bool tr_settings_save_share_tab_is_direct(bool is_direct) {
     tr_jv_t *root = read_settings_doc();
     tr_direct_settings_t dn;
     parse_direct_from_doc(root, &dn);
+    const char *ch = (strcmp(parse_update_channel_from_doc(root), "github") == 0) ? "github" : "atomgit";
     tr_json_free(root);
-    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, is_direct);
+    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, is_direct, ch);
+    tr_settings_lock_release(lock_fd);
+    return ok;
+}
+
+// 读取持久化的更新渠道配置（"atomgit" 或 "github"）
+void tr_settings_load_update_channel(char *out, size_t cap) {
+    tr_jv_t *root = read_settings_doc();
+    const char *ch = (strcmp(parse_update_channel_from_doc(root), "github") == 0) ? "github" : "atomgit";
+    tr_json_free(root);
+    snprintf(out, cap, "%s", ch);
+}
+
+// 保存更新渠道配置到 settings.json
+bool tr_settings_save_update_channel(const char *channel) {
+    char path[PATH_MAX];
+    if (!tr_settings_path(path, sizeof(path))) return false;
+    int lock_fd = tr_settings_lock_acquire(path);
+    if (lock_fd < 0) return false;
+    tr_jv_t *root = read_settings_doc();
+    tr_direct_settings_t dn;
+    parse_direct_from_doc(root, &dn);
+    bool share_tab_direct = parse_share_tab_from_doc(root);
+    tr_json_free(root);
+    bool ok = write_settings_state_locked(path, &dn, dn.has_enabled, share_tab_direct, channel);
     tr_settings_lock_release(lock_fd);
     return ok;
 }

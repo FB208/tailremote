@@ -118,7 +118,8 @@ final class UpdaterMenuTests: XCTestCase {
                 config.protocolClasses = [StubUpdaterURLProtocol.self]
                 return config
             },
-            executableURLProvider: { execURL }
+            executableURLProvider: { execURL },
+            channelProvider: { "github" }
         )
         delegate = AppDelegate(updater: updater)
     }

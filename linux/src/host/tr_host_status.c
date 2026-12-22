@@ -148,6 +148,12 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_key(&jb, "update");
     write_update_json(&jb, &host->update);
 
+    if (local) {
+        char update_ch[16] = {0};
+        tr_settings_load_update_channel(update_ch, sizeof(update_ch));
+        tr_jb_kv_str(&jb, "updateChannel", update_ch);
+    }
+
     if (local && !host->cfg.direct_mode) {
         bool dn_enabled = (host->direct_http != NULL);
         uint16_t dn_port = host->direct_port ? host->direct_port : TR_DIRECT_DEFAULT_PORT;

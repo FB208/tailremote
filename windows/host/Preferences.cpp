@@ -116,6 +116,14 @@ std::string skippedUpdateVersion() {
         return v.str();
     return {};
 }
+// 读取当前更新渠道配置（"atomgit" 或 "github"，默认 "atomgit"）
+std::string updateChannel() {
+    auto doc = settings::read();
+    if (auto v = doc["updateChannel"]; v.isString() && v.str() == "github")
+        return "github";
+    return "atomgit";
+}
+// 保存本地偏好设置（开机自启、跳过更新版本与更新渠道）
 bool saveSettings(JsonVal settings, std::string* err) {
     if (auto login = settings["launchAtLogin"]; login.isBool()) {
         if (login.boolean()) {
@@ -132,11 +140,24 @@ bool saveSettings(JsonVal settings, std::string* err) {
         markLoginItemConfigured();
     }
     auto skippedVal = settings["skippedUpdateVersion"];
-    if (skippedVal.isString()) {
+    auto channelVal = settings["updateChannel"];
+    if (channelVal.isString()) {
+        auto ch = channelVal.str();
+        if (ch != "atomgit" && ch != "github") {
+            if (err) *err = "Invalid updateChannel (expected 'atomgit' or 'github')";
+            return false;
+        }
+    }
+    if (skippedVal.isString() || channelVal.isString()) {
         if (!settings::update([&](MutJsonVal root) {
-            auto v = skippedVal.str();
-            if (v.empty()) root.erase("skippedUpdateVersion");
-            else root.set("skippedUpdateVersion", v);
+            if (skippedVal.isString()) {
+                auto v = skippedVal.str();
+                if (v.empty()) root.erase("skippedUpdateVersion");
+                else root.set("skippedUpdateVersion", v);
+            }
+            if (channelVal.isString()) {
+                root.set("updateChannel", channelVal.str());
+            }
         }, err)) {
             return false;
         }

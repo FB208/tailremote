@@ -17,7 +17,8 @@
 
 static bool hit_is_interactive(tr_hit_t h) {
     return h.kind != TR_HIT_NONE && h.kind != TR_HIT_HEADER_DRAG &&
-           h.kind != TR_HIT_UPDATE_SHEET_CARD && h.kind != TR_HIT_UPDATE_SHEET_BACKDROP;
+           h.kind != TR_HIT_UPDATE_SHEET_CARD && h.kind != TR_HIT_UPDATE_SHEET_BACKDROP &&
+           h.kind != TR_HIT_SETTINGS_CARD && h.kind != TR_HIT_SETTINGS_BACKDROP;
 }
 
 static bool hit_equal(tr_hit_t a, tr_hit_t b) {

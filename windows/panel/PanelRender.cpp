@@ -441,6 +441,26 @@ void drawRotateIcon(float cx, float cy, COLORREF color) {
     theme.drawingTarget()->DrawLine(endPt, wing2, br.Get(), sw, st.Get());
 }
 
+// 绘制面板标题栏右上角的矢量齿轮设置图标
+void drawGearIcon(float cx, float cy, COLORREF color) {
+    auto br = makeBrush(color);
+    auto st = roundStroke();
+    float sw = std::max(1.2f, pxf(1.3f));
+    float bodyR = pxf(3.8f);
+    float innerR = pxf(1.6f);
+    float toothIn = pxf(3.8f);
+    float toothOut = pxf(5.5f);
+    theme.drawingTarget()->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), bodyR, bodyR), br.Get(), sw);
+    theme.drawingTarget()->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), innerR, innerR), br.Get(), std::max(1.0f, pxf(1.1f)));
+    for (int i = 0; i < 8; ++i) {
+        float ang = float(i) * (3.14159265f * 0.25f);
+        float c = std::cos(ang), s = std::sin(ang);
+        theme.drawingTarget()->DrawLine(D2D1::Point2F(cx + c * toothIn, cy + s * toothIn),
+                                        D2D1::Point2F(cx + c * toothOut, cy + s * toothOut),
+                                        br.Get(), std::max(1.3f, pxf(1.45f)), st.Get());
+    }
+}
+
 void drawUpdateArrowCircle(float cx, float cy, float r, COLORREF circleColor, COLORREF arrowColor) {
     auto cbr = makeBrush(circleColor);
     theme.drawingTarget()->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), cbr.Get());

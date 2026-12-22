@@ -1,6 +1,8 @@
 #include "Updater.h"
 #include "UpdaterInternal.h"
 #include "HttpClient.h"
+#include "I18n.h"
+#include "SettingsStore.h"
 #include "WinFs.h"
 #include <windows.h>
 #include "Json.h"
@@ -54,11 +56,12 @@ bool pathsEquivalent(const std::wstring& a, const std::wstring& b) {
 namespace {
 
 struct SemVer {
-    int major = 0, minor = 0, patch = 0;
+    int major = 0, minor = 0, patch = 0, tweak = 0;
     std::string prerelease;
     bool valid = false;
 };
 
+// 解析三段或四段语义化版本号（如 2.4.0 或 2.4.0.1）
 SemVer parseSemVer(std::string s) {
     SemVer v;
     if (!s.empty() && (s.front() == 'v' || s.front() == 'V')) s.erase(s.begin());
@@ -69,12 +72,13 @@ SemVer parseSemVer(std::string s) {
         v.prerelease = s.substr(dash + 1);
         s.erase(dash);
     }
-    int a = 0, b = 0, c = 0;
-    int count = std::sscanf(s.c_str(), "%d.%d.%d", &a, &b, &c);
+    int a = 0, b = 0, c = 0, d = 0;
+    int count = std::sscanf(s.c_str(), "%d.%d.%d.%d", &a, &b, &c, &d);
     if (count < 2) return v;
     v.major = a;
     v.minor = b;
     v.patch = (count >= 3) ? c : 0;
+    v.tweak = (count >= 4) ? d : 0;
     v.valid = true;
     return v;
 }
@@ -103,6 +107,7 @@ std::string archKeyBase() {
 
 } // namespace
 
+// 读取当前可执行文件版本资源（包含第四段修订号）
 std::string currentVersion() {
     auto self = detail::selfExecutablePath();
     if (!self.empty()) {
@@ -117,7 +122,10 @@ std::string currentVersion() {
                     int major = HIWORD(fi->dwFileVersionMS);
                     int minor = LOWORD(fi->dwFileVersionMS);
                     int patch = HIWORD(fi->dwFileVersionLS);
-                    return std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+                    int tweak = LOWORD(fi->dwFileVersionLS);
+                    std::string ver = std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(patch);
+                    if (tweak > 0) ver += "." + std::to_string(tweak);
+                    return ver;
                 }
             }
         }
@@ -125,6 +133,7 @@ std::string currentVersion() {
     return "1.0.0";
 }
 
+// 比较远端版本号是否高于当前本地版本号（支持四段版本号）
 bool isNewerVersion(const std::string& remote, const std::string& current) {
     auto r = parseSemVer(remote);
     auto c = parseSemVer(current);
@@ -132,6 +141,7 @@ bool isNewerVersion(const std::string& remote, const std::string& current) {
     if (r.major != c.major) return r.major > c.major;
     if (r.minor != c.minor) return r.minor > c.minor;
     if (r.patch != c.patch) return r.patch > c.patch;
+    if (r.tweak != c.tweak) return r.tweak > c.tweak;
     // Stable release > prerelease for same numeric version
     if (r.prerelease.empty() != c.prerelease.empty()) return r.prerelease.empty();
     return r.prerelease > c.prerelease;
@@ -150,14 +160,50 @@ bool isInstalledBuild() {
     return false;
 }
 
+// 按当前配置的更新渠道（AtomGit 或 GitHub）拉取并解析更新清单
 CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
                             const std::string& skippedVersion,
                             const std::wstring& manifestUrlOverride) {
     CheckResult res;
     res.currentVersion = currentVersion();
 
+    std::wstring url = manifestUrlOverride;
+    if (url.empty()) {
+        auto cfg = settings::read();
+        const bool useGitHub = cfg["updateChannel"].isString() && cfg["updateChannel"].str() == "github";
+        if (useGitHub) {
+            url = kGitHubManifestUrl;
+        } else {
+            std::string listBody, listErr;
+            if (!httpGetToString(kAtomGitReleasesApiUrl, listBody, listErr)) {
+                res.error = listErr;
+                return res;
+            }
+            auto listDoc = JsonDoc::parse(listBody);
+            std::string latestTag;
+            listDoc.root()["content"].forEachArray([&](JsonVal item) {
+                if (!latestTag.empty() || !item.isObject()) return;
+                std::string tag = item.str("tag_name");
+                if (tag.empty() || tag.find('-') != std::string::npos) return;
+                for (unsigned char ch : tag) {
+                    if (!(std::isalnum(ch) || ch == '.' || ch == '_')) return;
+                }
+                latestTag = std::move(tag);
+            });
+            if (latestTag.empty()) {
+                res.ok = true;
+                return res;
+            }
+            if (!isNewerVersion(latestTag, res.currentVersion)) {
+                res.ok = true;
+                return res;
+            }
+            url = L"https://atomgit.com/FB208/tailremote/releases/download/" +
+                  i18n::toWide(latestTag) + L"/latest-atomgit.json";
+        }
+    }
+
     std::string body, err;
-    const std::wstring url = manifestUrlOverride.empty() ? std::wstring(kManifestUrl) : manifestUrlOverride;
     if (!httpGetToString(url, body, err)) {
         res.error = err;
         return res;

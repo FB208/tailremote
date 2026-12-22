@@ -525,6 +525,39 @@ void activate(int id) {
         }).detach();
         return;
     }
+    case SettingsBtn: {
+        const bool isGitHub = (model.updateChannel == "github");
+        std::vector<PopupMenuItem> items{
+            {4001, T(tv::i18n::Key::UpdateChannelAtomGit), !isGitHub, false},
+            {4002, T(tv::i18n::Key::UpdateChannelGitHub), isGitHub, false},
+            {0, L"", false, false},
+            {4003, T(tv::i18n::Key::UpdateCheckMenu), false, false},
+        };
+        float maxW = std::max({measureTextWidth(items[0].label, fmtRegular.Get()),
+                               measureTextWidth(items[1].label, fmtRegular.Get()),
+                               measureTextWidth(items[3].label, fmtRegular.Get())});
+        int menuW = std::max<int>(px(164), int(std::ceil(maxW)) + px(50));
+        RECT r = controlScreenRect(SettingsBtn);
+        UINT choice = showPopupMenu(window, r.right - menuW, r.bottom + px(4), items);
+        if (!window || !IsWindow(window))
+            return;
+        if (choice == 4001 || choice == 4002) {
+            std::string nextChannel = (choice == 4002) ? "github" : "atomgit";
+            if (model.updateChannel != nextChannel) {
+                model.updateChannel = nextChannel;
+                HWND owner = window;
+                std::thread([owner, nextChannel] {
+                    auto doc = tv::MutJsonDoc::object();
+                    doc.root().set("updateChannel", nextChannel);
+                    postSettings(doc.dump());
+                    PostMessageW(owner, triggerSilentUpdateCheck, 0, 0);
+                }).detach();
+            }
+        } else if (choice == 4003) {
+            startUpdateCheck(true);
+        }
+        return;
+    }
     case WinMinBtn: {
         ShowWindow(window, SW_MINIMIZE);
         return;

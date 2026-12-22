@@ -214,6 +214,12 @@ typedef enum {
     TR_HIT_HEADER_DRAG,
     TR_HIT_TAB_TAILSCALE,
     TR_HIT_TAB_DIRECT,
+    TR_HIT_SETTINGS_BTN,
+    TR_HIT_SETTINGS_BACKDROP,
+    TR_HIT_SETTINGS_CARD,
+    TR_HIT_SETTINGS_ATOMGIT,
+    TR_HIT_SETTINGS_GITHUB,
+    TR_HIT_SETTINGS_CHECK,
     TR_HIT_CLOSE_BTN,
     TR_HIT_COPY_BTN,
     TR_HIT_AI_FIX,
@@ -252,7 +258,13 @@ typedef struct {
     tr_rect_t seg_track;
     tr_rect_t tab_tailscale;
     tr_rect_t tab_direct;
+    tr_rect_t settings_btn;
     tr_rect_t close_btn;
+
+    tr_rect_t settings_menu_card;
+    tr_rect_t settings_item_atomgit;
+    tr_rect_t settings_item_github;
+    tr_rect_t settings_item_check;
 
     double share_title_y;
     tr_rect_t share_card;
@@ -321,6 +333,8 @@ void tr_panel_draw_text_box(const tr_gfx_t *g, cairo_t *cr, const char *text,
                             const tr_text_style_t *st, tr_rgba_t color);
 void tr_panel_draw_icon_close(const tr_gfx_t *g, cairo_t *cr,
                               double cx, double cy, tr_rgba_t col);
+void tr_panel_draw_icon_gear(const tr_gfx_t *g, cairo_t *cr,
+                             double cx, double cy, tr_rgba_t col);
 void tr_panel_draw_icon_network(const tr_gfx_t *g, cairo_t *cr,
                                 double cx, double cy, tr_rgba_t col);
 void tr_panel_draw_icon_chevron_down(const tr_gfx_t *g, cairo_t *cr,
@@ -376,6 +390,10 @@ void tr_panel_draw_update_sheet(const tr_gfx_t *g, cairo_t *cr,
                                 const tr_layout_t *l, const tr_palette_t *pal,
                                 const tr_panel_state_t *st,
                                 tr_hit_t hovered, tr_hit_t pressed);
+void tr_panel_draw_settings_menu(const tr_gfx_t *g, cairo_t *cr,
+                                 const tr_layout_t *l, const tr_palette_t *pal,
+                                 const tr_panel_state_t *st,
+                                 tr_hit_t hovered, tr_hit_t pressed);
 
 void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,
                      tr_layout_t *l, const tr_palette_t *pal,

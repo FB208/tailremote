@@ -124,6 +124,10 @@ enum class Key {
     TimeHourAgoFmt,
     TimeDayAgoFmt,
 
+    SettingsTooltip,
+    UpdateChannelAtomGit,
+    UpdateChannelGitHub,
+
     // English-only technical errors (non-English tables omit these and fall back to kEn)
     DirectStatusNoInterface,
     DevicesLoadFailed,

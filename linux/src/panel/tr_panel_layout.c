@@ -258,8 +258,23 @@ void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout
 
     if (st && st->server_decorations) {
         l->close_btn = (tr_rect_t){ 0.0, 0.0, 0.0, 0.0 };
+        l->settings_btn = (tr_rect_t){ ox + content_w - m - 26.0, oy + 10.0, 26.0, 26.0 };
     } else {
         l->close_btn = (tr_rect_t){ ox + content_w - m - 26.0, oy + 10.0, 26.0, 26.0 };
+        l->settings_btn = (tr_rect_t){ l->close_btn.x - 30.0, oy + 10.0, 26.0, 26.0 };
+    }
+
+    if (st && st->settings_menu_open) {
+        double mw = 216.0;
+        double mh = 113.0;
+        double mx = l->settings_btn.x + l->settings_btn.w - mw;
+        if (mx < ox + m) mx = ox + m;
+        if (mx + mw > ox + content_w - m) mx = ox + content_w - m - mw;
+        double my = l->settings_btn.y + l->settings_btn.h + 6.0;
+        l->settings_menu_card = (tr_rect_t){ mx, my, mw, mh };
+        l->settings_item_atomgit = (tr_rect_t){ mx + 5.0, my + 5.0, mw - 10.0, 30.0 };
+        l->settings_item_github  = (tr_rect_t){ mx + 5.0, my + 37.0, mw - 10.0, 30.0 };
+        l->settings_item_check   = (tr_rect_t){ mx + 5.0, my + 78.0, mw - 10.0, 30.0 };
     }
 
     /* 2. Share Section */
@@ -434,8 +449,37 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
         return h;
     }
 
+    if (st->settings_menu_open) {
+        if (rect_contains(l->settings_item_atomgit, x, y)) {
+            h.kind = TR_HIT_SETTINGS_ATOMGIT;
+            return h;
+        }
+        if (rect_contains(l->settings_item_github, x, y)) {
+            h.kind = TR_HIT_SETTINGS_GITHUB;
+            return h;
+        }
+        if (rect_contains(l->settings_item_check, x, y)) {
+            h.kind = TR_HIT_SETTINGS_CHECK;
+            return h;
+        }
+        if (rect_contains(l->settings_btn, x, y)) {
+            h.kind = TR_HIT_SETTINGS_BTN;
+            return h;
+        }
+        if (rect_contains(l->settings_menu_card, x, y)) {
+            h.kind = TR_HIT_SETTINGS_CARD;
+            return h;
+        }
+        h.kind = TR_HIT_SETTINGS_BACKDROP;
+        return h;
+    }
+
     if (!st->server_decorations && l->close_btn.w > 0.0 && rect_contains(l->close_btn, x, y)) {
         h.kind = TR_HIT_CLOSE_BTN;
+        return h;
+    }
+    if (rect_contains(l->settings_btn, x, y)) {
+        h.kind = TR_HIT_SETTINGS_BTN;
         return h;
     }
     if (rect_contains(l->tab_tailscale, x, y)) {

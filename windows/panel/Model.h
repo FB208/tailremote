@@ -39,6 +39,7 @@ struct Snapshot {
     std::string language = tv::i18n::detectSystemLanguage();
     std::string deviceType = tv::deviceType();
     std::string skippedUpdateVersion;
+    std::string updateChannel = "atomgit";
     std::string updateState = "idle";
     std::string updateCurrent, updateAvailable, updateNotes;
     double updateProgress = 0.0;
@@ -134,6 +135,7 @@ inline Snapshot fetch(std::optional<bool> setting) {
         return s;
     auto status = statusDoc.root();
     s.skippedUpdateVersion = status.str("skippedUpdateVersion");
+    s.updateChannel = (status.str("updateChannel") == "github") ? "github" : "atomgit";
     s.name = wide(status.str("name"));
     if (auto dt = status.str("deviceType"); !dt.empty()) s.deviceType = std::move(dt);
     s.url = wide(status.str("url"));

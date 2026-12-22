@@ -484,6 +484,9 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
         if (!saveSettings(body, &saveErr)) {
             return replyError(res, saveErr.empty() ? "Could not save settings" : saveErr, 400);
         }
+        if (!test && body["updateChannel"].isString()) {
+            updaterMgr.checkAsync(resolvedLanguage(), skippedUpdateVersion());
+        }
         auto outDoc = MutJsonDoc::object();
         outDoc.root().set("ok", true);
         reply(res, outDoc);

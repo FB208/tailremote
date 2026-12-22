@@ -319,6 +319,51 @@ static void handle_direct_control(tr_host_t *host, tailhttp_conn_t *conn, const 
     free(json);
 }
 
+// 处理本机 POST /api/settings 请求，保存更新渠道并唤醒后台更新检查线程
+static void handle_settings_control(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
+    tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
+    if (!tr_jv_is_obj(body)) {
+        tr_json_free(body);
+        tailhttp_send_error(conn, 400, "Invalid JSON payload.", NULL, false);
+        return;
+    }
+
+    const char *raw_ch = tr_jv_str(tr_jv_get(body, "updateChannel"), NULL);
+    bool check_now = tr_jv_bool(tr_jv_get(body, "checkUpdate"), false);
+    if (raw_ch) {
+        if (strcmp(raw_ch, "atomgit") != 0 && strcmp(raw_ch, "github") != 0) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 400, "updateChannel must be atomgit or github.", NULL, false);
+            return;
+        }
+        if (!tr_settings_save_update_channel(raw_ch)) {
+            tr_json_free(body);
+            tailhttp_send_error(conn, 500, "Failed to persist update channel.", NULL, false);
+            return;
+        }
+        check_now = true;
+    }
+    tr_json_free(body);
+
+    if (check_now) {
+        atomic_store(&host->force_update_check, true);
+        tr_host_wake_reaper(host);
+    }
+
+    char cur_ch[16] = {0};
+    tr_settings_load_update_channel(cur_ch, sizeof(cur_ch));
+    tr_jb_t jb;
+    tr_jb_init(&jb, 96);
+    tr_jb_obj_begin(&jb);
+    tr_jb_kv_bool(&jb, "ok", true);
+    tr_jb_kv_str(&jb, "updateChannel", cur_ch);
+    tr_jb_obj_end(&jb);
+    size_t jlen = 0;
+    char *json = tr_jb_take(&jb, &jlen);
+    tailhttp_send_json(conn, 200, json, jlen, NULL);
+    free(json);
+}
+
 static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
                                 const tailhttp_req_t *req, bool is_direct_req) {
     /* Reject public Tailscale Funnel requests */
@@ -544,6 +589,15 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
             return;
         }
         handle_direct_control(host, conn, req);
+        return;
+    }
+
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/settings") == 0) {
+        if (!local || is_direct_req) {
+            tailhttp_send_error(conn, 403, "Local access required.", NULL, false);
+            return;
+        }
+        handle_settings_control(host, conn, req);
         return;
     }
 

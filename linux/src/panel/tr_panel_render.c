@@ -130,7 +130,20 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
                                tf, selected ? pal->fg : pal->fg_secondary);
     }
 
-    /* Header right: Close button */
+    /* Header right: Settings gear button & Close button */
+    {
+        bool set_hot = (hovered.kind == TR_HIT_SETTINGS_BTN) || st->settings_menu_open;
+        bool set_prs = (pressed.kind == TR_HIT_SETTINGS_BTN);
+        if (set_hot || set_prs) {
+            tr_panel_fill_stroke_rounded_rect(g, cr, l->settings_btn.x, l->settings_btn.y,
+                                              l->settings_btn.w, l->settings_btn.h, 13.0,
+                                              set_prs ? pal->press : pal->hover,
+                                              tr_panel_rgba_make(0, 0, 0, 0), 0.0);
+        }
+        tr_panel_draw_icon_gear(g, cr, l->settings_btn.x + l->settings_btn.w * 0.5,
+                                l->settings_btn.y + l->settings_btn.h * 0.5,
+                                (set_hot || set_prs) ? pal->fg : pal->fg_muted);
+    }
     if (!st->server_decorations && l->close_btn.w > 0.0) {
         bool close_hot = (hovered.kind == TR_HIT_CLOSE_BTN);
         bool close_prs = (pressed.kind == TR_HIT_CLOSE_BTN);
@@ -535,7 +548,10 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scal
         tr_panel_draw_text_box(g, cr, st->toast_text, box_x, box_y, box_w, box_h, &f_toast, pal->bg);
     }
 
-    /* 9. In-panel Update Available modal sheet */
+    /* 9. Settings dropdown menu & In-panel Update Available modal sheet */
+    if (st->settings_menu_open) {
+        tr_panel_draw_settings_menu(g, cr, l, pal, st, hovered, pressed);
+    }
     if (st->update_sheet_open) {
         tr_panel_draw_update_sheet(g, cr, l, pal, st, hovered, pressed);
     }

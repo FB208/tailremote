@@ -28,7 +28,10 @@ extension HostController {
                 "deviceType": Self.localDeviceType,
                 "viewing": media.hasViewer(address: req.clientIP),
             ]
-            if !req.direct {
+            if req.local {
+            status["updateChannel"] = AppUpdater.shared.currentChannel
+        }
+        if !req.direct {
                 devicePayload["lan"] = WakeOnLAN.activeLANInterfaces().map(\.dictionary)
             }
             return devicePayload
@@ -37,6 +40,16 @@ extension HostController {
         case ("POST", "/api/control-state"):
             media.endViewers(address: req.clientIP)
             return ["viewing": false]
+        case ("POST", "/api/settings"):
+            guard req.local else { throw PlatformError("Local access required.", status: 403) }
+            let body = try JSONObject.decode(req.body)
+            if let ch = try JSONObject.optString(body, "updateChannel") {
+                guard ch == "atomgit" || ch == "github" else {
+                    throw PlatformError("Invalid updateChannel (expected 'atomgit' or 'github').", status: 400)
+                }
+                AppUpdater.shared.setUpdateChannel(ch)
+            }
+            return ["ok": true]
         case ("POST", "/api/update/install"):
             guard AppUpdater.shared.installAvailableForRemote() else {
                 throw PlatformError("No update available.", status: 409)
@@ -73,6 +86,9 @@ extension HostController {
             "direct": directStatusPayload(includeToken: req.local),
             "lan": localLANs.map(\.dictionary)
         ]
+        if req.local {
+            status["updateChannel"] = AppUpdater.shared.currentChannel
+        }
         if !req.direct {
             let wakeable = wakeablePeersPayload(localLANs: localLANs)
             if !wakeable.isEmpty { status["wakeablePeers"] = wakeable }

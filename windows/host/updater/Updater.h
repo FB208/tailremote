@@ -7,7 +7,10 @@
 
 namespace tv::updater {
 
-inline constexpr const wchar_t* kManifestUrl = L"https://updates.tailremote.com/latest.json";
+inline constexpr const wchar_t* kGitHubManifestUrl =
+    L"https://github.com/FB208/tailremote/releases/latest/download/latest-github.json";
+inline constexpr const wchar_t* kAtomGitReleasesApiUrl =
+    L"https://web-api.atomgit.com/api/v2/projects/FB208%2Ftailremote/releases?page=1&per_page=10";
 
 struct UpdateInfo {
     std::string version;
@@ -123,7 +126,7 @@ bool isExecutablePayloadPath(const std::wstring& filePath);
 // Verifies WinVerifyTrust signature and publisher pinning for an update binary.
 bool verifyTrustedUpdateBinary(const std::wstring& filePath, const SignerIdentity& installedSelf);
 
-// Checks https://updates.tailremote.com/latest.json for an update.
+// 按所选更新渠道（AtomGit 或 GitHub）检查新版本清单
 CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
                             const std::string& skippedVersion,
                             const std::wstring& manifestUrlOverride = L"");

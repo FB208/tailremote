@@ -1,6 +1,7 @@
 #include "tr_update.h"
 #include "tr_json.h"
 #include "tr_proc.h"
+#include "tr_settings.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -213,10 +214,13 @@ static bool normalize_sha256_hex(const char *raw, char out[65]) {
     return true;
 }
 
+// 校验安装包下载链接是否属于受信任的 GitHub 或 AtomGit Release 源
 static bool is_trusted_pkg_url(const char *url) {
     if (!tr_update_is_safe_url(url)) return false;
-    return strncmp(url, "https://github.com/LewisOrton/tailremote/releases/download/", 59) == 0 ||
-           strncmp(url, "https://dl.tailremote.com/releases/", 35) == 0;
+    static const char kGhPrefix[] = "https://github.com/FB208/tailremote/releases/download/";
+    static const char kAgPrefix[] = "https://atomgit.com/FB208/tailremote/releases/download/";
+    return strncmp(url, kGhPrefix, sizeof(kGhPrefix) - 1) == 0 ||
+           strncmp(url, kAgPrefix, sizeof(kAgPrefix) - 1) == 0;
 }
 
 const char *tr_update_platform_key(void) {
@@ -285,7 +289,7 @@ bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
         snprintf(out->release_url, sizeof(out->release_url), "%s", rel_url);
     } else {
         snprintf(out->release_url, sizeof(out->release_url),
-                 "https://github.com/LewisOrton/tailremote/releases/tag/v%s", norm_ver);
+                 "https://github.com/FB208/tailremote/releases/tag/v%s", norm_ver);
     }
 
     if (tr_jv_is_obj(linux_plat)) {
@@ -338,11 +342,11 @@ bool tr_update_format_command_for_platform(const char *latest_version, const cha
     } else if (is_deb) {
         const char *deb_arch = strcmp(plat, "linux-deb-arm64") == 0 ? "arm64" : "amd64";
         snprintf(url_buf, sizeof(url_buf),
-                 "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote_%s_%s.deb",
+                 "https://github.com/FB208/tailremote/releases/download/v%s/tailremote_%s_%s.deb",
                  norm_ver, norm_ver, deb_arch);
     } else {
         snprintf(url_buf, sizeof(url_buf),
-                 "https://github.com/LewisOrton/tailremote/releases/download/v%s/tailremote-%s-1-x86_64.pkg.tar.zst",
+                 "https://github.com/FB208/tailremote/releases/download/v%s/tailremote-%s-1-x86_64.pkg.tar.zst",
                  norm_ver, norm_ver);
     }
 
@@ -461,20 +465,10 @@ bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url,
     return false;
 }
 
-bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
-                     tr_update_info_t *out) {
-    if (!out || !current_version || !current_version[0]) return false;
-    if (stop_flag && atomic_load(stop_flag)) return false;
-
-    const char *url = getenv("TAILREMOTE_UPDATE_URL");
-    if (!url || !url[0]) {
-        url = TR_UPDATE_DEFAULT_URL;
-    }
+// 通过 curl 拉取指定 JSON 地址内容，支持外部取消标志
+static bool curl_fetch_json(const char *url, const char *ua, const atomic_bool *stop_flag,
+                            char **body_out, size_t *len_out) {
     if (!tr_update_is_safe_url(url)) return false;
-
-    char ua[96];
-    snprintf(ua, sizeof(ua), "TailRemote-Updater/%s", current_version);
-
     const char *argv[] = {
         "curl",
         "-fsSL",
@@ -486,20 +480,97 @@ bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
         "--", url,
         NULL
     };
-
     char *body = NULL;
     size_t body_len = 0;
     int exit_code = -1;
     if (tr_proc_capture_cancellable(argv, 10000, 256 * 1024, false, stop_flag,
-                                    &body, &body_len, &exit_code) != 0) {
+                                    &body, &body_len, &exit_code) != 0 ||
+        exit_code != 0 || !body || body_len == 0) {
         free(body);
         return false;
     }
-    if (exit_code != 0 || !body || body_len == 0) {
+    *body_out = body;
+    *len_out = body_len;
+    return true;
+}
+
+// 按配置的更新渠道（AtomGit 或 GitHub）拉取并解析更新清单
+bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
+                     tr_update_info_t *out) {
+    if (!out || !current_version || !current_version[0]) return false;
+    if (stop_flag && atomic_load(stop_flag)) return false;
+
+    char ua[96];
+    snprintf(ua, sizeof(ua), "TailRemote-Updater/%s", current_version);
+
+    const char *override_url = getenv("TAILREMOTE_UPDATE_URL");
+    if (override_url && override_url[0]) {
+        char *body = NULL;
+        size_t body_len = 0;
+        if (!curl_fetch_json(override_url, ua, stop_flag, &body, &body_len)) return false;
+        bool ok = tr_update_parse_manifest(body, body_len, current_version, out);
         free(body);
+        return ok;
+    }
+
+    char channel[16] = {0};
+    tr_settings_load_update_channel(channel, sizeof(channel));
+    if (strcmp(channel, "github") == 0) {
+        char *body = NULL;
+        size_t body_len = 0;
+        if (!curl_fetch_json(TR_UPDATE_GITHUB_URL, ua, stop_flag, &body, &body_len)) return false;
+        bool ok = tr_update_parse_manifest(body, body_len, current_version, out);
+        free(body);
+        return ok;
+    }
+
+    char *rel_body = NULL;
+    size_t rel_len = 0;
+    if (!curl_fetch_json(TR_UPDATE_ATOMGIT_API_URL, ua, stop_flag, &rel_body, &rel_len)) {
+        return false;
+    }
+    tr_jv_t *rel_root = tr_json_parse(rel_body, rel_len);
+    free(rel_body);
+    if (!tr_jv_is_obj(rel_root)) {
+        tr_json_free(rel_root);
         return false;
     }
 
+    char latest_tag[64] = {0};
+    char norm_ver[64] = {0};
+    const tr_jv_t *content = tr_jv_get(rel_root, "content");
+    if (tr_jv_is_arr(content)) {
+        size_t n = tr_jv_len(content);
+        for (size_t i = 0; i < n; ++i) {
+            const tr_jv_t *item = tr_jv_at(content, i);
+            if (!tr_jv_is_obj(item)) continue;
+            const tr_jv_t *st = tr_jv_get(item, "release_status");
+            if (st && st->type == TR_JV_NUMBER && tr_jv_i64(st, 2) != 2) continue;
+            const char *tag = tr_jv_str(tr_jv_get(item, "tag_name"), NULL);
+            tr_semver_t parsed;
+            if (tag && parse_semver_strict(tag, &parsed, norm_ver, sizeof(norm_ver))) {
+                snprintf(latest_tag, sizeof(latest_tag), "%s", tag);
+                break;
+            }
+        }
+    }
+    tr_json_free(rel_root);
+
+    if (!latest_tag[0] || !tr_update_semver_is_newer(norm_ver, current_version)) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->current, sizeof(out->current), "%s", current_version);
+        if (norm_ver[0]) snprintf(out->latest, sizeof(out->latest), "%s", norm_ver);
+        out->available = false;
+        return true;
+    }
+
+    char manifest_url[320];
+    snprintf(manifest_url, sizeof(manifest_url),
+             "https://atomgit.com/FB208/tailremote/releases/download/%s/latest-atomgit.json",
+             latest_tag);
+    char *body = NULL;
+    size_t body_len = 0;
+    if (!curl_fetch_json(manifest_url, ua, stop_flag, &body, &body_len)) return false;
     bool ok = tr_update_parse_manifest(body, body_len, current_version, out);
     free(body);
     return ok;

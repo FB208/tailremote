@@ -214,6 +214,33 @@ void tr_panel_draw_icon_close(const tr_gfx_t *g, cairo_t *cr,
     g->restore(cr);
 }
 
+// 绘制标题栏设置齿轮矢量图标
+void tr_panel_draw_icon_gear(const tr_gfx_t *g, cairo_t *cr,
+                             double cx, double cy, tr_rgba_t col) {
+    g->save(cr);
+    tr_panel_set_color(g, cr, col);
+    g->set_line_width(cr, 1.35);
+    g->set_line_cap(cr, TR_CAIRO_LINE_CAP_ROUND);
+    double body_r = 4.4;
+    double outer_r = 6.0;
+    double hub_r = 1.85;
+    g->new_sub_path(cr);
+    g->arc(cr, cx, cy, body_r, 0.0, 2.0 * M_PI);
+    g->stroke(cr);
+    g->new_sub_path(cr);
+    g->arc(cr, cx, cy, hub_r, 0.0, 2.0 * M_PI);
+    g->stroke(cr);
+    for (int i = 0; i < 8; ++i) {
+        double ang = (double)i * (M_PI * 0.25);
+        double cs = cos(ang);
+        double sn = sin(ang);
+        g->move_to(cr, cx + cs * (body_r - 0.15), cy + sn * (body_r - 0.15));
+        g->line_to(cr, cx + cs * outer_r, cy + sn * outer_r);
+    }
+    g->stroke(cr);
+    g->restore(cr);
+}
+
 void tr_panel_draw_icon_network(const tr_gfx_t *g, cairo_t *cr,
                                 double cx, double cy, tr_rgba_t col) {
     g->save(cr);
@@ -560,4 +587,50 @@ void tr_panel_draw_share_action_btn(const tr_gfx_t *g, cairo_t *cr, tr_rect_t r,
         f_ai.align = TR_PANGO_ALIGN_CENTER;
         tr_panel_draw_text_box(g, cr, label, r.x + 8.0, r.y, r.w - 16.0, r.h, &f_ai, fg);
     }
+}
+
+// 绘制标题栏右上角弹出的更新渠道与检查更新设置菜单
+void tr_panel_draw_settings_menu(const tr_gfx_t *g, cairo_t *cr,
+                                 const tr_layout_t *l, const tr_palette_t *pal,
+                                 const tr_panel_state_t *st,
+                                 tr_hit_t hovered, tr_hit_t pressed) {
+    const tr_text_style_t f_item = { "Inter, Sans", 12.0, TR_PANGO_WEIGHT_MEDIUM, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+    const tr_text_style_t f_sel  = { "Inter, Sans", 12.0, TR_PANGO_WEIGHT_SEMIBOLD, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
+
+    tr_panel_draw_card(g, cr, l->settings_menu_card, pal);
+
+    bool is_gh = (strcmp(st->update_channel, "github") == 0);
+    struct {
+        tr_rect_t r;
+        tr_hit_kind_t hit;
+        const char *label;
+        bool checked;
+    } items[3] = {
+        { l->settings_item_atomgit, TR_HIT_SETTINGS_ATOMGIT, "Update Channel: AtomGit", !is_gh },
+        { l->settings_item_github,  TR_HIT_SETTINGS_GITHUB,  "Update Channel: GitHub",  is_gh  },
+        { l->settings_item_check,   TR_HIT_SETTINGS_CHECK,   "Check for Updates...",    false  },
+    };
+
+    for (int i = 0; i < 3; ++i) {
+        bool hot = (hovered.kind == items[i].hit);
+        bool prs = (pressed.kind == items[i].hit);
+        if (hot || prs) {
+            tr_panel_fill_stroke_rounded_rect(g, cr, items[i].r.x, items[i].r.y,
+                                              items[i].r.w, items[i].r.h, 8.0,
+                                              prs ? pal->press : pal->hover,
+                                              tr_panel_rgba_make(0, 0, 0, 0), 0.0);
+        }
+        if (items[i].checked) {
+            draw_icon_check(g, cr, items[i].r.x + 13.0, items[i].r.y + items[i].r.h * 0.5, pal->accent_icon);
+        }
+        tr_panel_draw_text_box(g, cr, items[i].label,
+                               items[i].r.x + 26.0, items[i].r.y,
+                               items[i].r.w - 32.0, items[i].r.h,
+                               items[i].checked ? &f_sel : &f_item,
+                               items[i].checked ? pal->fg : (hot ? pal->fg : pal->fg_secondary));
+    }
+
+    tr_panel_draw_hline(g, cr, l->settings_menu_card.x + 10.0,
+                        l->settings_menu_card.x + l->settings_menu_card.w - 10.0,
+                        l->settings_menu_card.y + 72.5, pal->divider);
 }

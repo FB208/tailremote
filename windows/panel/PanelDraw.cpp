@@ -132,6 +132,13 @@ static void drawControl(int id) {
         rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pillL + pxf(13.5f), float(bh) * 0.5f), dotR, dotR),
                            dotBr.Get());
         drawText(text, fmtSemiBold.Get(), pillL + pxf(22.0f), 0.0f, pillW - pxf(28.0f), float(bh), pillFg);
+    } else if (id == SettingsBtn) {
+        if (hot || pressed) {
+            COLORREF fill = pressed ? tint : btnHover;
+            fillRoundRect(pxf(1.0f), pxf(1.0f), float(bw) - pxf(2.0f), float(bh) - pxf(2.0f), pxf(6.0f), fill, fill,
+                          0.0f, 0.0f);
+        }
+        drawGearIcon(float(bw) * 0.5f, float(bh) * 0.5f, hot ? ink : muted);
     } else if (id == WinMinBtn || id == WinCloseBtn) {
         bool isClose = (id == WinCloseBtn);
         if (hot || pressed) {
@@ -621,12 +628,12 @@ void paint() {
         rt->PopAxisAlignedClip();
 
         // Fixed header centered segmented tab track
-        {
-            constexpr float kSegW = 178.0f, kSegH = 26.0f;
-            float segX = float((width - int(kSegW)) / 2);
-            fillRoundRect(pxf(segX), pxf(11.0f), pxf(kSegW), pxf(kSegH), pxf(8.0f), segTrack, line,
-                          highContrast ? 1.0f : darkMode ? 0.35f : 0.0f, 1.0f);
-        }
+        const int btnStep = compact() ? 34 : 38;
+        const int closeX = width - (compact() ? 38 : 44);
+        const int settingsX = closeX - btnStep * 2;
+        const float segX = float(std::min((width - 178) / 2, settingsX - 178 - 6));
+        fillRoundRect(pxf(segX), pxf(11.0f), pxf(178.0f), pxf(26.0f), pxf(8.0f), segTrack, line,
+                      highContrast ? 1.0f : darkMode ? 0.35f : 0.0f, 1.0f);
 
         // Fixed footer divider
         {
@@ -635,9 +642,9 @@ void paint() {
             rt->DrawLine(D2D1::Point2F(0.0f, fy), D2D1::Point2F(pxf(float(width)), fy), dbr.Get(), 1.0f);
         }
 
-        fillRoundRect(pxf(float((width - 178) / 2 + 2) + 88 * tabAnim), pxf(13), pxf(86), pxf(22), pxf(6),
+        fillRoundRect(pxf(segX + 2.0f + 88.0f * tabAnim), pxf(13), pxf(86), pxf(22), pxf(6),
                       segSelected, line, highContrast ? 1.f : darkMode ? .85f : .45f);
-        for (int id : {StatusLabel, TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, FooterVersion, RemoteUnlock, Login})
+        for (int id : {StatusLabel, TabTailscale, TabDirect, SettingsBtn, WinMinBtn, WinCloseBtn, FooterVersion, RemoteUnlock, Login})
             drawControl(id);
         const HRESULT endHr = rt->EndDraw();
         if (SUCCEEDED(endHr)) {

@@ -286,6 +286,7 @@ if(BUILD_TESTING)
   add_executable(test_update_check
     tests/test_update_check.c
     src/host/tr_update.c
+    src/tr_settings.c
     src/tr_json.c
     src/tr_proc.c
     src/util/tr_proc_spawn.c

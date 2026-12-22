@@ -472,7 +472,8 @@ static void *reaper_thread_main(void *arg) {
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t cur_ms = tr_host_now_ms();
-        bool update_soon = (next_update_check_ms <= cur_ms + 2000ULL);
+        bool update_soon = atomic_load(&host->force_update_check) ||
+                           (next_update_check_ms <= cur_ms + 2000ULL);
         if (has_sessions) {
             ts.tv_nsec += 500000000L;
             if (ts.tv_nsec >= 1000000000L) {
@@ -499,7 +500,7 @@ static void *reaper_thread_main(void *arg) {
             ts_needs_recovery = refresh_tailscale_state(host, periodic_check);
             tr_host_sync_direct_mdns(host);
         }
-        if (now >= next_update_check_ms) {
+        if (atomic_exchange(&host->force_update_check, false) || now >= next_update_check_ms) {
             next_update_check_ms = run_update_check(host, tr_host_now_ms());
         }
 

@@ -220,7 +220,7 @@ jobs:
 
       - name: Set macOS bundle version
         run: |
-          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ needs.create-release.outputs.base_version }}" macos/Packaging/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ needs.create-release.outputs.version }}" macos/Packaging/Info.plist
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${{ needs.create-release.outputs.version }}" macos/Packaging/Info.plist
 
       - name: Cache Mbed TLS (macOS ${{ matrix.arch }})
@@ -359,7 +359,7 @@ jobs:
           mkdir -p "$WORK_DIR" dist
           cp linux/packaging/arch/PKGBUILD linux/packaging/arch/tailremote.install "$WORK_DIR/"
           sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" "$WORK_DIR/PKGBUILD"
-          sed -i "s/-DTAILREMOTE_VERSION=\"\${pkgver}\"/-DTAILREMOTE_VERSION=\"${BASE_VERSION}\"/" "$WORK_DIR/PKGBUILD"
+          sed -i "s/-DTAILREMOTE_VERSION=\"\${pkgver}\"/-DTAILREMOTE_VERSION=\"${VERSION}\"/" "$WORK_DIR/PKGBUILD"
           chown -R builder:builder "$WORK_DIR"
           chmod -R a+rX "$PWD"
           echo 'COMPRESSZST=(zstd -c -T0 -19 -)' >> /etc/makepkg.conf
@@ -427,7 +427,7 @@ jobs:
           set -euo pipefail
           cmake -S linux -B build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DTAILREMOTE_VERSION="${{ needs.create-release.outputs.base_version }}"
+            -DTAILREMOTE_VERSION="${{ needs.create-release.outputs.version }}"
           cmake --build build-linux --parallel
           ctest --test-dir build-linux --output-on-failure
 
@@ -461,16 +461,19 @@ jobs:
     needs: [create-release, build-windows, build-macos, build-linux-arch, build-linux-deb]
     runs-on: ubuntu-latest
     steps:
-      - name: Generate and upload SHA256SUMS.txt
+      - name: Generate and upload SHA256SUMS.txt and update manifests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+          VERSION: ${{ needs.create-release.outputs.version }}
           REPO: ${{ github.repository }}
+          ATOM_OWNER: ${{ vars.ATOMGIT_OWNER || 'FB208' }}
+          ATOM_REPO: ${{ vars.ATOMGIT_REPO || 'tailremote' }}
         run: |
           set -euo pipefail
           mkdir -p release-assets
           gh release download "$TAG_NAME" --repo "$REPO" --dir release-assets --clobber
-          rm -f release-assets/SHA256SUMS.txt
+          rm -f release-assets/SHA256SUMS.txt release-assets/latest-github.json release-assets/latest-atomgit.json
           (
             cd release-assets
             shopt -s nullglob
@@ -481,8 +484,76 @@ jobs:
             fi
             sha256sum "${files[@]}" > SHA256SUMS.txt
           )
+          NOTES="$(gh release view "$TAG_NAME" --repo "$REPO" --json body --jq '.body' || true)"
+          RELEASE_NOTES="$NOTES" python3 - <<'PY'
+          import json, os
+
+          tag = os.environ["TAG_NAME"]
+          ver = os.environ["VERSION"]
+          repo = os.environ["REPO"]
+          atom_owner = os.environ["ATOM_OWNER"]
+          atom_repo = os.environ["ATOM_REPO"]
+          notes = os.environ.get("RELEASE_NOTES", "").strip()
+          pkgver = ver.replace("-", "_")
+
+          sums = {}
+          with open("release-assets/SHA256SUMS.txt", "r", encoding="utf-8") as f:
+              for line in f:
+                  parts = line.strip().split(None, 1)
+                  if len(parts) == 2:
+                      sums[parts[1].lstrip("*")] = parts[0].lower()
+
+          expected = {
+              "windows-x64-setup": f"TailRemote-{ver}-windows-x64-setup.exe",
+              "windows-x64": f"TailRemote-{ver}-windows-x64.zip",
+              "macos-arm64": f"TailRemote-{ver}-arm64.zip",
+              "macos-x86_64": f"TailRemote-{ver}-x86_64.zip",
+              "linux-arch-x86_64": f"tailremote-{pkgver}-1-x86_64.pkg.tar.zst",
+              "linux-deb-amd64": f"tailremote_{ver}_amd64.deb",
+              "linux-deb-arm64": f"tailremote_{ver}_arm64.deb",
+          }
+          missing = [fname for fname in expected.values() if fname not in sums]
+          if missing:
+              raise SystemExit(f"Missing expected assets in SHA256SUMS.txt: {missing}")
+
+          def build_manifest(base_dl: str, release_url: str) -> dict:
+              platforms = {}
+              for plat_key, fname in expected.items():
+                  platforms[plat_key] = {
+                      "version": ver,
+                      "urls": [f"{base_dl}/{fname}"],
+                      "sha256": sums[fname],
+                  }
+              return {
+                  "version": ver,
+                  "notes": notes,
+                  "releaseUrl": release_url,
+                  "platforms": platforms,
+              }
+
+          gh_manifest = build_manifest(
+              f"https://github.com/{repo}/releases/download/{tag}",
+              f"https://github.com/{repo}/releases/tag/{tag}",
+          )
+          atom_manifest = build_manifest(
+              f"https://atomgit.com/{atom_owner}/{atom_repo}/releases/download/{tag}",
+              f"https://atomgit.com/{atom_owner}/{atom_repo}/releases/tag/{tag}",
+          )
+
+          for path, data in (
+              ("release-assets/latest-github.json", gh_manifest),
+              ("release-assets/latest-atomgit.json", atom_manifest),
+          ):
+              with open(path, "w", encoding="utf-8") as out:
+                  json.dump(data, out, ensure_ascii=False, indent=2)
+                  out.write("\n")
+          PY
           cat release-assets/SHA256SUMS.txt
-          gh release upload "$TAG_NAME" release-assets/SHA256SUMS.txt --repo "$REPO" --clobber
+          gh release upload "$TAG_NAME" \
+            release-assets/SHA256SUMS.txt \
+            release-assets/latest-github.json \
+            release-assets/latest-atomgit.json \
+            --repo "$REPO" --clobber
           {
             echo "### Release Assets (${TAG_NAME})"
             echo '```'

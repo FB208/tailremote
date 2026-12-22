@@ -112,6 +112,9 @@ extension AppLanguage {
     time.minAgo
     time.hourAgo
     time.dayAgo
+    settings.tooltip
+    settings.channelAtomGit
+    settings.channelGitHub
     """
 
     private static let rawTables: [(String, String)] = [
@@ -186,6 +189,9 @@ extension AppLanguage {
         {n}m ago
         {n}h ago
         {n}d ago
+        Settings
+        Update Channel: AtomGit
+        Update Channel: GitHub
         """),
         ("zh-Hans", """
         TailRemote · 仅本地
@@ -258,6 +264,9 @@ extension AppLanguage {
         {n} 分钟前
         {n} 小时前
         {n} 天前
+        设置
+        更新渠道：AtomGit
+        更新渠道：GitHub
         """),
         ("zh-Hant", """
         TailRemote · 僅本機
@@ -330,6 +339,9 @@ extension AppLanguage {
         {n} 分鐘前
         {n} 小時前
         {n} 天前
+        設定
+        更新管道：AtomGit
+        更新管道：GitHub
         """),
         ("ja", """
         TailRemote · ローカル
@@ -402,6 +414,9 @@ extension AppLanguage {
         {n}分前
         {n}時間前
         {n}日前
+        設定
+        更新チャネル: AtomGit
+        更新チャネル: GitHub
         """),
         ("ko", """
         TailRemote · 로컬
@@ -474,6 +489,9 @@ extension AppLanguage {
         {n}분 전
         {n}시간 전
         {n}일 전
+        설정
+        업데이트 채널: AtomGit
+        업데이트 채널: GitHub
         """),
         ("de", """
         TailRemote · Lokal
@@ -546,6 +564,9 @@ extension AppLanguage {
         vor {n} Min.
         vor {n} Std.
         vor {n} T.
+        Einstellungen
+        Update-Kanal: AtomGit
+        Update-Kanal: GitHub
         """),
         ("fr", """
         TailRemote · Local
@@ -618,6 +639,9 @@ extension AppLanguage {
         il y a {n} min
         il y a {n} h
         il y a {n} j
+        Paramètres
+        Canal de mise à jour : AtomGit
+        Canal de mise à jour : GitHub
         """),
         ("es", """
         TailRemote · Local
@@ -690,6 +714,9 @@ extension AppLanguage {
         hace {n} min
         hace {n} h
         hace {n} d
+        Ajustes
+        Canal de actualización: AtomGit
+        Canal de actualización: GitHub
         """),
         ("pt", """
         TailRemote · Local
@@ -762,6 +789,9 @@ extension AppLanguage {
         há {n} min
         há {n} h
         há {n} d
+        Configurações
+        Canal de atualização: AtomGit
+        Canal de atualização: GitHub
         """),
     ]
 }

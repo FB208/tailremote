@@ -72,6 +72,7 @@ enum ID {
     TsOpenConsole = 31,
     TsCopyAiBtn = 32,
     DirCopyAiBtn = 33,
+    SettingsBtn = 34,
     StatusLabel, SectionLabel, HostLabel, HintLabel, DirectTitle, DirectSubtitle, NoInterface,
     PeersTitle, EmptyLabel, FirstPeer
 };
@@ -170,6 +171,7 @@ void drawCheckIcon(float cx, float cy, COLORREF color);
 void drawArrowUpRight(float cx, float cy, COLORREF color);
 void drawCheckbox(float x, float y, float size, bool checked, bool hot, bool enabled);
 void drawRotateIcon(float cx, float cy, COLORREF color);
+void drawGearIcon(float cx, float cy, COLORREF color);
 void drawUpdateArrowCircle(float cx, float cy, float r, COLORREF circleColor, COLORREF arrowColor);
 void drawUpdateProgressRing(float cx, float cy, float r, bool determinate, float progress, float spinDeg,
                             COLORREF trackColor, COLORREF arcColor);

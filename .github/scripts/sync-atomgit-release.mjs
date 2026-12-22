@@ -11,6 +11,7 @@ const ASSET_CONTENT_TYPES = {
   '.dmg': 'application/x-apple-diskimage',
   '.deb': 'application/vnd.debian.binary-package',
   '.zst': 'application/zstd',
+  '.json': 'application/json; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
   '.yml': 'application/yaml',
   '.yaml': 'application/yaml',

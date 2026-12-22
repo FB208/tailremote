@@ -188,18 +188,24 @@ void layout() {
     height = std::max(380, MulDiv(r.bottom, 9600, dpi * textScale));
     scrollY = std::clamp(scrollY, 0, maxContentScroll());
 
-    // Fixed header: Left status | Center segmented Tailscale/LAN tabs | Right minimize & close
+    // Fixed header: Left status | Center segmented Tailscale/LAN tabs | Right settings, minimize & close
     constexpr int kSegW = 178, kSegH = 26;
     constexpr int statusX = 16;
-    int segX = (width - kSegW) / 2;
+    const int btnW = compact() ? 32 : 36;
+    const int btnStep = compact() ? 34 : 38;
+    const int closeX = width - (compact() ? 38 : 44);
+    const int minX = closeX - btnStep;
+    const int settingsX = minX - btnStep;
+    int segX = std::min((width - kSegW) / 2, settingsX - kSegW - 6);
     float stateTw = measureTextWidth(controls[StatusLabel].text, fmtSemiBold.Get()) / (float(dpi * textScale) / 9600.0f);
-    int maxStateW = std::max(68, segX - statusX - 10);
+    int maxStateW = std::max(68, segX - statusX - 8);
     int statePillW = std::clamp(int(std::ceil(stateTw)) + 34, 68, std::min(compact() ? 104 : 124, maxStateW));
     put(StatusLabel, statusX, 12, statePillW, 25);
     put(TabTailscale, segX + 2, 13, 86, kSegH - 4);
     put(TabDirect, segX + 90, 13, 86, kSegH - 4);
-    put(WinMinBtn, width - 82, 8, 36, 32);
-    put(WinCloseBtn, width - 44, 8, 36, 32);
+    put(SettingsBtn, settingsX, 8, btnW, 32);
+    put(WinMinBtn, minX, 8, btnW, 32);
+    put(WinCloseBtn, closeX, 8, btnW, 32);
 
     // Scrollable middle content (Share This PC + My Devices)
     putScrollable(SectionLabel, 22, 54, width - 44, 20);
@@ -264,7 +270,7 @@ void layout() {
     put(RemoteUnlock, unlockX, height - 35, unlockW, 24);
     put(Login, loginX, height - 35, loginW, 24);
 
-    for (int id : {RemoteUnlock, DirPortPill, DirResetBtn, FooterVersion}) {
+    for (int id : {RemoteUnlock, DirPortPill, DirResetBtn, FooterVersion, SettingsBtn}) {
         TOOLINFOW tool{sizeof tool};
         tool.hwnd = window;
         tool.uId = id;
@@ -347,6 +353,7 @@ void render(bool forceLayout) {
         updateTooltipText(RemoteUnlock, T(tv::i18n::Key::RemoteUnlockTooltip));
         updateTooltipText(DirPortPill, T(tv::i18n::Key::DirectPortTooltip));
         updateTooltipText(DirResetBtn, T(tv::i18n::Key::DirectRotateTooltip));
+        updateTooltipText(SettingsBtn, T(tv::i18n::Key::SettingsTooltip));
         needLayout = true;
     }
 

@@ -562,6 +562,25 @@ static void action_peer_copy_url(tr_wl_panel_t *p, int idx) {
     }
 }
 
+// 切换更新渠道并同步给本机守护进程
+static void action_select_update_channel(tr_wl_panel_t *p, const char *channel) {
+    p->state.settings_menu_open = false;
+    snprintf(p->state.update_channel, sizeof(p->state.update_channel), "%s", channel);
+    if (p->cfg.fuzz_steps == 0) {
+        (void)tr_settings_save_update_channel(channel);
+        if (p->state.host_running && p->state.host_port > 0) {
+            char payload[48];
+            snprintf(payload, sizeof(payload), "{\"updateChannel\":\"%s\"}", channel);
+            (void)tr_panel_post_local_settings(p->state.host_port, payload);
+            tr_panel_invalidate_refresh(p);
+        }
+    }
+    tr_panel_relayout(p);
+    tr_panel_show_toast(p, strcmp(channel, "github") == 0
+                               ? "Update channel: GitHub"
+                               : "Update channel: AtomGit", 1800);
+}
+
 void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
     if (p->state.port_editing && hit.kind != TR_HIT_DIRECT_PORT) {
         p->state.port_editing = false;
@@ -569,6 +588,36 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
         p->dirty = true;
     }
     switch (hit.kind) {
+    case TR_HIT_SETTINGS_BTN:
+        p->state.settings_menu_open = !p->state.settings_menu_open;
+        tr_panel_relayout(p);
+        break;
+    case TR_HIT_SETTINGS_BACKDROP:
+        if (p->state.settings_menu_open) {
+            p->state.settings_menu_open = false;
+            tr_panel_relayout(p);
+        }
+        break;
+    case TR_HIT_SETTINGS_ATOMGIT:
+        action_select_update_channel(p, "atomgit");
+        break;
+    case TR_HIT_SETTINGS_GITHUB:
+        action_select_update_channel(p, "github");
+        break;
+    case TR_HIT_SETTINGS_CHECK:
+        p->state.settings_menu_open = false;
+        if (p->state.update_available && p->state.update_latest[0]) {
+            p->state.update_sheet_open = true;
+            tr_panel_relayout(p);
+        } else {
+            if (p->cfg.fuzz_steps == 0 && p->state.host_running && p->state.host_port > 0) {
+                (void)tr_panel_post_local_settings(p->state.host_port, "{\"checkUpdate\":true}");
+                tr_panel_invalidate_refresh(p);
+            }
+            tr_panel_relayout(p);
+            tr_panel_show_toast(p, "Checking for updates...", 1800);
+        }
+        break;
     case TR_HIT_CLOSE_BTN:
         p->running = false;
         break;

@@ -451,6 +451,22 @@ enum SettingsStore {
         }
     }
 
+    // 读取当前更新渠道配置（"atomgit" 或 "github"，默认 "atomgit"）
+    static func loadUpdateChannel(from url: URL = defaultURL) -> String {
+        if let raw = readDictionary(from: url)["updateChannel"] as? String, raw == "github" {
+            return "github"
+        }
+        return "atomgit"
+    }
+
+    // 保存更新渠道配置至 settings.json
+    static func saveUpdateChannel(_ channel: String, to url: URL = defaultURL) {
+        let normalized = (channel == "github") ? "github" : "atomgit"
+        try? update(at: url) { root in
+            root["updateChannel"] = normalized
+        }
+    }
+
     static func update(at url: URL = defaultURL, _ mutate: (inout [String: Any]) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }

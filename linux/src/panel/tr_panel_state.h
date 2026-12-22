@@ -91,9 +91,11 @@ typedef struct {
     bool qr_valid;
     char qr_url[300];
 
-    /* In-app update notification */
+    /* In-app update notification & settings menu */
     bool update_available;
     bool update_sheet_open;
+    bool settings_menu_open;
+    char update_channel[16];
     char update_latest[64];
     char update_notes[512];
     char update_release_url[320];
@@ -117,6 +119,7 @@ bool tr_panel_local_http_request(uint16_t port, const char *method, const char *
                                  int *http_status_out);
 bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_state_t *st,
                                 char *err_out, size_t err_cap);
+bool tr_panel_post_local_settings(uint16_t port, const char *json_body);
 void tr_panel_init_state_defaults(tr_panel_state_t *st);
 void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode);
 void tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *src);

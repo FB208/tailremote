@@ -139,6 +139,9 @@ constexpr char kEnBlob[] =
     "{n}m ago\0"
     "{n}h ago\0"
     "{n}d ago\0"
+    "Settings\0"
+    "Update Channel: AtomGit\0"
+    "Update Channel: GitHub\0"
     "Enabled, but no active network connection was found.\0"
     "Could not load devices. Press F5 to try again.\0"
     "The clipboard is busy. Please try again.\0"
@@ -239,7 +242,10 @@ constexpr char kZhHansBlob[] =
     "刚刚\0"
     "{n} 分钟前\0"
     "{n} 小时前\0"
-    "{n} 天前\0";
+    "{n} 天前\0"
+    "设置\0"
+    "更新渠道：AtomGit\0"
+    "更新渠道：GitHub\0";
 
 constexpr char kZhHantBlob[] =
     "TailRemote\0"
@@ -327,7 +333,10 @@ constexpr char kZhHantBlob[] =
     "剛剛\0"
     "{n} 分鐘前\0"
     "{n} 小時前\0"
-    "{n} 天前\0";
+    "{n} 天前\0"
+    "設定\0"
+    "更新管道：AtomGit\0"
+    "更新管道：GitHub\0";
 
 constexpr char kJaBlob[] =
     "TailRemote\0"
@@ -415,7 +424,10 @@ constexpr char kJaBlob[] =
     "たった今\0"
     "{n}分前\0"
     "{n}時間前\0"
-    "{n}日前\0";
+    "{n}日前\0"
+    "設定\0"
+    "更新チャネル: AtomGit\0"
+    "更新チャネル: GitHub\0";
 
 constexpr char kKoBlob[] =
     "TailRemote\0"
@@ -503,7 +515,10 @@ constexpr char kKoBlob[] =
     "방금 전\0"
     "{n}분 전\0"
     "{n}시간 전\0"
-    "{n}일 전\0";
+    "{n}일 전\0"
+    "설정\0"
+    "업데이트 채널: AtomGit\0"
+    "업데이트 채널: GitHub\0";
 
 constexpr char kDeBlob[] =
     "TailRemote\0"
@@ -591,7 +606,10 @@ constexpr char kDeBlob[] =
     "gerade eben\0"
     "vor {n} Min.\0"
     "vor {n} Std.\0"
-    "vor {n} T.\0";
+    "vor {n} T.\0"
+    "Einstellungen\0"
+    "Update-Kanal: AtomGit\0"
+    "Update-Kanal: GitHub\0";
 
 constexpr char kFrBlob[] =
     "TailRemote\0"
@@ -679,7 +697,10 @@ constexpr char kFrBlob[] =
     "à l’instant\0"
     "il y a {n} min\0"
     "il y a {n} h\0"
-    "il y a {n} j\0";
+    "il y a {n} j\0"
+    "Paramètres\0"
+    "Canal de mise à jour : AtomGit\0"
+    "Canal de mise à jour : GitHub\0";
 
 constexpr char kEsBlob[] =
     "TailRemote\0"
@@ -767,7 +788,10 @@ constexpr char kEsBlob[] =
     "ahora mismo\0"
     "hace {n} min\0"
     "hace {n} h\0"
-    "hace {n} d\0";
+    "hace {n} d\0"
+    "Ajustes\0"
+    "Canal de actualización: AtomGit\0"
+    "Canal de actualización: GitHub\0";
 
 constexpr char kPtBlob[] =
     "TailRemote\0"
@@ -855,7 +879,10 @@ constexpr char kPtBlob[] =
     "agora\0"
     "há {n} min\0"
     "há {n} h\0"
-    "há {n} d\0";
+    "há {n} d\0"
+    "Configurações\0"
+    "Canal de atualização: AtomGit\0"
+    "Canal de atualização: GitHub\0";
 
 struct LocaleBlob {
     const char* data;

@@ -6,7 +6,9 @@ final class AppUpdater {
     static let shared = AppUpdater()
     static let didChangeNotification = Notification.Name("TailRemoteAppUpdaterDidChange")
 
-    static let manifestURL = URL(string: "https://updates.tailremote.com/latest.json")!
+    static let githubManifestURL = URL(string: "https://github.com/FB208/tailremote/releases/latest/download/latest-github.json")!
+    static let atomGitReleasesURL = URL(string: "https://web-api.atomgit.com/api/v2/projects/FB208%2Ftailremote/releases?page=1&per_page=10")!
+    static var manifestURL: URL { githubManifestURL }
 
     enum State: Equatable {
         case idle
@@ -27,16 +29,38 @@ final class AppUpdater {
     var onStateChanged: (([String: Any]) -> Void)?
     private(set) var lastAvailableRelease: UpdateRelease?
     let makeSessionConfiguration: () -> URLSessionConfiguration
+    let channelProvider: @Sendable () -> String
     private let executableURLProvider: @Sendable () -> URL?
     private let cachedInitialVersion: String?
 
     init(
         makeSessionConfiguration: @escaping () -> URLSessionConfiguration = { .ephemeral },
-        executableURLProvider: @escaping @Sendable () -> URL? = { InstalledAppBundle.currentProcessExecutableURL() }
+        executableURLProvider: @escaping @Sendable () -> URL? = { InstalledAppBundle.currentProcessExecutableURL() },
+        channelProvider: @escaping @Sendable () -> String = { SettingsStore.loadUpdateChannel() }
     ) {
         self.makeSessionConfiguration = makeSessionConfiguration
         self.executableURLProvider = executableURLProvider
+        self.channelProvider = channelProvider
         self.cachedInitialVersion = InstalledAppBundle.resolve(executableURL: executableURLProvider())?.version
+    }
+
+    var currentChannel: String {
+        channelProvider() == "github" ? "github" : "atomgit"
+    }
+
+    // 切换更新渠道并立即重新触发一次静默更新检查
+    func setUpdateChannel(_ channel: String) {
+        let normalized = (channel == "github") ? "github" : "atomgit"
+        SettingsStore.saveUpdateChannel(normalized)
+        lastCheckedAt = .distantPast
+        switch state {
+        case .downloading, .verifying, .installing:
+            break
+        default:
+            lastAvailableRelease = nil
+            state = .idle
+            checkForUpdates(manual: false)
+        }
     }
 
     func remoteStatusPayload() -> [String: Any] {
@@ -246,7 +270,7 @@ final class AppUpdater {
         }
         lastCheckedAt = Date()
         state = .checking
-        let task = fetchManifest { [weak self] result in
+        let cancelFetch = fetchManifest { [weak self] result in
             guard let self, self.operationID == opID else { return }
             self.activeCancel = nil
             switch result {
@@ -263,7 +287,7 @@ final class AppUpdater {
                 NSLog("TailRemote update retry failed: %@", error.localizedDescription)
             }
         }
-        activeCancel = { task.cancel() }
+        activeCancel = cancelFetch
     }
 
     static func supportsArm64XzOTA(osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> Bool {
@@ -428,7 +452,7 @@ final class AppUpdater {
             summary: summary,
             context: context,
             rawError: rawError,
-            status: "currentVersion=\(currentVersion), manifestURL=\(Self.manifestURL.absoluteString)"
+            status: "currentVersion=\(currentVersion), channel=\(currentChannel)"
         )
     }
 }

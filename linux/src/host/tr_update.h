@@ -8,7 +8,9 @@
 extern "C" {
 #endif
 
-#define TR_UPDATE_DEFAULT_URL "https://updates.tailremote.com/latest.json"
+#define TR_UPDATE_GITHUB_URL "https://github.com/FB208/tailremote/releases/latest/download/latest-github.json"
+#define TR_UPDATE_ATOMGIT_API_URL "https://web-api.atomgit.com/api/v2/projects/FB208%2Ftailremote/releases?page=1&per_page=10"
+#define TR_UPDATE_DEFAULT_URL TR_UPDATE_GITHUB_URL
 
 typedef struct {
     bool available;

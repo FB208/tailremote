@@ -20,6 +20,7 @@ final class HubViewController: NSViewController {
     let statusPill = ThemedView(pill: true)
     private let statusDot = HubTheme.makeDot(size: 7, color: .systemGreen)
     let statusLabel = HubTheme.makeLabel("", size: 12, weight: .semibold)
+    let settingsButton = NSButton()
 
     // Scroll & body
     private let scrollView = NSScrollView()
@@ -112,8 +113,19 @@ final class HubViewController: NSViewController {
         statusPill.addSubview(statusStack)
         statusStack.pinEdges(to: statusPill, horizontal: 10, vertical: 5)
 
+        // Settings gear button
+        settingsButton.translatesAutoresizingMaskIntoConstraints = false
+        settingsButton.isBordered = false
+        settingsButton.bezelStyle = .regularSquare
+        settingsButton.imagePosition = .imageOnly
+        settingsButton.image = HubTheme.symbolImage("gearshape", size: 13.5, weight: .medium)
+        settingsButton.contentTintColor = .secondaryLabelColor
+        settingsButton.target = self
+        settingsButton.action = #selector(openSettingsMenu(_:))
+
         titlebarBar.addSubview(titlebarTabsContainer)
         titlebarBar.addSubview(statusPill)
+        titlebarBar.addSubview(settingsButton)
 
         NSLayoutConstraint.activate([
             titlebarContainer.topAnchor.constraint(equalTo: rootView.topAnchor),
@@ -129,8 +141,13 @@ final class HubViewController: NSViewController {
             titlebarTabsContainer.centerXAnchor.constraint(equalTo: titlebarBar.centerXAnchor),
             titlebarTabsContainer.centerYAnchor.constraint(equalTo: titlebarBar.centerYAnchor),
 
-            statusPill.leadingAnchor.constraint(greaterThanOrEqualTo: titlebarTabsContainer.trailingAnchor, constant: 8),
-            statusPill.trailingAnchor.constraint(equalTo: titlebarBar.trailingAnchor, constant: -13),
+            settingsButton.trailingAnchor.constraint(equalTo: titlebarBar.trailingAnchor, constant: -11),
+            settingsButton.centerYAnchor.constraint(equalTo: titlebarBar.centerYAnchor),
+            settingsButton.widthAnchor.constraint(equalToConstant: 24),
+            settingsButton.heightAnchor.constraint(equalToConstant: 24),
+
+            statusPill.leadingAnchor.constraint(greaterThanOrEqualTo: titlebarTabsContainer.trailingAnchor, constant: 6),
+            statusPill.trailingAnchor.constraint(equalTo: settingsButton.leadingAnchor, constant: -5),
             statusPill.centerYAnchor.constraint(equalTo: titlebarBar.centerYAnchor)
         ])
 
@@ -292,6 +309,8 @@ final class HubViewController: NSViewController {
         statusLabel.textColor = ready ? .labelColor : .systemOrange
         statusDot.style = .fill(statusColor)
         statusPill.style = .fill(statusColor, alpha: 0.11)
+        settingsButton.toolTip = lang.t("settings.tooltip")
+        settingsButton.setAccessibilityLabel(lang.t("settings.tooltip"))
 
         // Share section
         shareTitleLabel.stringValue = lang.t("share.title")
@@ -581,5 +600,57 @@ final class HubViewController: NSViewController {
         let desired = sender.state == .on
         render(model.makeState(), force: true)
         model.setLaunchAtLogin(desired)
+    }
+
+    // 弹出标题栏设置菜单，支持切换 AtomGit / GitHub 更新渠道与手动检查更新
+    @objc private func openSettingsMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        let isGitHub = (model.updater.currentChannel == "github")
+
+        let atomItem = NSMenuItem(
+            title: AppLanguage.t("settings.channelAtomGit"),
+            action: #selector(selectAtomGitChannel),
+            keyEquivalent: ""
+        )
+        atomItem.target = self
+        atomItem.state = isGitHub ? .off : .on
+        menu.addItem(atomItem)
+
+        let ghItem = NSMenuItem(
+            title: AppLanguage.t("settings.channelGitHub"),
+            action: #selector(selectGitHubChannel),
+            keyEquivalent: ""
+        )
+        ghItem.target = self
+        ghItem.state = isGitHub ? .on : .off
+        menu.addItem(ghItem)
+
+        menu.addItem(.separator())
+
+        let checkItem = NSMenuItem(
+            title: AppLanguage.t("menu.checkUpdates"),
+            action: #selector(checkUpdatesFromSettings),
+            keyEquivalent: ""
+        )
+        checkItem.target = self
+        menu.addItem(checkItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func selectAtomGitChannel() {
+        model.updater.setUpdateChannel("atomgit")
+    }
+
+    @objc private func selectGitHubChannel() {
+        model.updater.setUpdateChannel("github")
+    }
+
+    @objc private func checkUpdatesFromSettings() {
+        if case .available(let release) = model.updater.state {
+            model.updater.presentAvailableUpdate(release)
+        } else {
+            model.updater.checkForUpdates(manual: true)
+        }
     }
 }

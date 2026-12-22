@@ -443,6 +443,11 @@ static bool fetch_local_status_port(uint16_t port, tr_panel_state_t *st) {
         st->update_sha256[0] = '\0';
     }
 
+    const char *uch = tr_jv_str(tr_jv_get(root, "updateChannel"), NULL);
+    if (uch && (strcmp(uch, "atomgit") == 0 || strcmp(uch, "github") == 0)) {
+        snprintf(st->update_channel, sizeof(st->update_channel), "%s", uch);
+    }
+
     const tr_jv_t *disps = tr_jv_get(root, "displays");
     if (tr_jv_is_arr(disps)) {
         st->display_count = (int)tr_jv_len(disps);
@@ -488,6 +493,16 @@ bool tr_panel_post_local_direct(uint16_t port, const char *json_body, tr_panel_s
     return true;
 }
 
+// 向本机守护进程 POST /api/settings 同步更新渠道或触发立即检查更新
+bool tr_panel_post_local_settings(uint16_t port, const char *json_body) {
+    if (port == 0) return false;
+    char buf[1024];
+    int status = 0;
+    return tr_panel_local_http_request(port, "POST", "/api/settings", json_body, 1500,
+                                       buf, sizeof(buf), NULL, NULL, &status) &&
+           status == 200;
+}
+
 static void populate_mock_peers(tr_panel_state_t *st) {
     st->peer_count = 3;
     memset(st->peers, 0, 3 * sizeof(tr_panel_peer_t));
@@ -522,6 +537,9 @@ void tr_panel_init_state_defaults(tr_panel_state_t *st) {
     if (!st->version[0]) {
         snprintf(st->version, sizeof(st->version), "%s", TAILREMOTE_VERSION);
     }
+    if (!st->update_channel[0]) {
+        tr_settings_load_update_channel(st->update_channel, sizeof(st->update_channel));
+    }
     if (st->direct_port == 0) {
         st->direct_port = 7444;
     }
@@ -538,6 +556,9 @@ void tr_panel_init_state_defaults(tr_panel_state_t *st) {
 void tr_panel_refresh_live_state(tr_panel_state_t *st, uint16_t host_port, bool fuzz_mode) {
     if (!st->version[0]) {
         snprintf(st->version, sizeof(st->version), "%s", TAILREMOTE_VERSION);
+    }
+    if (!st->update_channel[0]) {
+        tr_settings_load_update_channel(st->update_channel, sizeof(st->update_channel));
     }
     if (st->direct_port == 0) {
         st->direct_port = 7444;
@@ -614,6 +635,9 @@ void tr_panel_merge_live_state(tr_panel_state_t *dst, const tr_panel_state_t *sr
 
         dst->update_available = src->update_available;
         if (!src->update_available) dst->update_sheet_open = false;
+        if (src->update_channel[0]) {
+            snprintf(dst->update_channel, sizeof(dst->update_channel), "%s", src->update_channel);
+        }
         snprintf(dst->update_latest, sizeof(dst->update_latest), "%s", src->update_latest);
         snprintf(dst->update_notes, sizeof(dst->update_notes), "%s", src->update_notes);
         snprintf(dst->update_release_url, sizeof(dst->update_release_url), "%s", src->update_release_url);
@@ -649,6 +673,7 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
     st->display_count = 1;
     st->launch_at_login = true;
 
+    snprintf(st->update_channel, sizeof(st->update_channel), "atomgit");
     const char *preview_upd = getenv("TAILREMOTE_PREVIEW_UPDATE");
     if (preview_upd && preview_upd[0]) {
         st->update_available = true;
@@ -656,7 +681,7 @@ void tr_panel_populate_preview_state(tr_panel_state_t *st) {
         snprintf(st->update_notes, sizeof(st->update_notes),
                  "Native Wayland fractional scaling, PipeWire portal capture, and panel visual polish.");
         snprintf(st->update_release_url, sizeof(st->update_release_url),
-                 "https://github.com/LewisOrton/tailremote/releases/tag/v%s", preview_upd);
+                 "https://github.com/FB208/tailremote/releases/tag/v%s", preview_upd);
     }
 
     st->share_tab = TR_TAB_TAILSCALE;
