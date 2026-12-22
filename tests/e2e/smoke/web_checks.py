@@ -44,7 +44,7 @@ def run_display_panel_scroll_check(
     })
     cdp.evaluate(
         """(async () => {
-          localStorage.setItem('tailremote.display.scroll-1', JSON.stringify({
+          localStorage.setItem('tailremote.prefs', JSON.stringify({
             codec: 'auto', bitrate: 12000000, fps: 60, view: 'actual',
           }));
           window.__scrollCheckStatusDone = 0;
@@ -165,7 +165,7 @@ def run_display_panel_scroll_check(
                 for (const t of window.__scrollCheckStream.getTracks()) t.stop();
                 delete window.__scrollCheckStream;
               }
-              localStorage.removeItem('tailremote.display.scroll-1');
+              localStorage.removeItem('tailremote.prefs');
             })()""",
             session_id,
         )

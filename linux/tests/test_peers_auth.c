@@ -85,6 +85,10 @@ void tr_host_handle_clipboard(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_r
     (void)h; (void)r;
     tailhttp_send_error(c, 404, "stub", NULL, false);
 }
+void tr_host_handle_clipboard_image(tr_host_t *h, tailhttp_conn_t *c) {
+    (void)h;
+    tailhttp_send_error(c, 404, "stub", NULL, false);
+}
 void tr_host_handle_upload(tr_host_t *h, tailhttp_conn_t *c, const tailhttp_req_t *r) {
     (void)h; (void)r;
     tailhttp_send_error(c, 404, "stub", NULL, false);
