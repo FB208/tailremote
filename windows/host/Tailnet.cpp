@@ -50,6 +50,10 @@ std::wstring resolveTailscaleExe() {
 }
 } // namespace
 
+bool isTailscaleInstalled() {
+    return !resolveTailscaleExe().empty();
+}
+
 std::wstring executableDirectory() {
     std::wstring path(32768, L'\0');
     auto n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
@@ -177,7 +181,8 @@ TailnetResult readTailnet() {
         if (name.ends_with('.')) name.pop_back();
         TailnetPeer peer;
         peer.id = node.str("ID");
-        peer.name = node.str("HostName", name);
+        peer.hostName = node.str("HostName");
+        peer.name = resolvePeerDisplayName(peer.hostName, name);
         peer.dns = name;
         peer.os = node.str("OS");
         peer.curAddr = node.str("CurAddr");

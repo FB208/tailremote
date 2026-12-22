@@ -42,8 +42,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private weak var openMenu: NSMenu?
     var mainWindow: MainWindowController?
     private var recent: [String: String] {
-        get { UserDefaults.standard.dictionary(forKey: "RecentDesktopNames") as? [String: String] ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: "RecentDesktopNames") }
+        get {
+            if let existing = UserDefaults.standard.dictionary(forKey: "RecentDesktopHostNames") as? [String: String] {
+                return existing
+            }
+            if let legacy = UserDefaults.standard.dictionary(forKey: "RecentDesktopNames") as? [String: String] {
+                let migrated = Dictionary(uniqueKeysWithValues: legacy.keys.map { ($0, "") })
+                UserDefaults.standard.set(migrated, forKey: "RecentDesktopHostNames")
+                return migrated
+            }
+            return [:]
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "RecentDesktopHostNames") }
     }
 
     static func makeMainMenu(target: AnyObject? = nil) -> NSMenu {
@@ -95,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             } catch {
                 NSLog("TailRemote login item: %@", error.localizedDescription)
             }
+            PlatformStatusCache.shared.invalidate()
         }
 
         let resources = Bundle.main.resourceURL!.appendingPathComponent("Web")
@@ -618,14 +629,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         presentError(CocoaError(.fileNoSuchFile))
                         return
                     }
-                    let peerName = self.peers.first { $0.id == id }?.name ?? fallbackTitle
+                    let matchedPeer = self.peers.first { $0.id == id }
+                    let peerName = matchedPeer?.name ?? fallbackTitle
                     self.openViewerURL(url, peerName: peerName) { [weak self] openResult in
                         guard let self else { return }
                         guard openResult.opened else {
                             self.openingPeerIDs.removeAll { $0 == id }
                             return
                         }
-                        self.recent[id] = peerName
+                        self.recent[id] = matchedPeer?.hostName ?? ""
                         self.hubModel?.setPeerViewing(id: id, viewing: true)
                         let cooldown: TimeInterval = openResult.focusedExisting ? 0.5 : 3.0
                         DispatchQueue.main.asyncAfter(deadline: .now() + cooldown) { [weak self] in

@@ -232,10 +232,6 @@ void tr_panel_cleanup_wake(tr_wl_panel_t *p) {
         pthread_mutex_destroy(&p->wake_mu);
         p->wake_mu_init = false;
     }
-    if (p->wake_evfd >= 0) {
-        close(p->wake_evfd);
-        p->wake_evfd = -1;
-    }
 }
 
 void tr_panel_action_peer_click(tr_wl_panel_t *p, int idx) {

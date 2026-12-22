@@ -114,8 +114,9 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
         self.dataChannel = dc
 
         let offer = try await peer.offer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
+        let stereoOffer = RTCSessionDescription(type: offer.type, sdp: Self.withOpusStereo(offer.sdp))
         lock.withLock { _gatheringComplete = false }
-        try await peer.setLocalDescription(offer)
+        try await peer.setLocalDescription(stereoOffer)
         await waitForGathering(timeoutSeconds: 3.0)
         guard let localSDP = peer.localDescription?.sdp else {
             throw NSError(domain: "BlackBoxReceiverPeer", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing local offer SDP"])
@@ -130,11 +131,31 @@ final class BlackBoxReceiverPeer: NSObject, RTCPeerConnectionDelegate, RTCDataCh
             _audioTransceiver = peer.addTransceiver(of: .audio, init: audioInit)
         }
         let offer = try await peer.offer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
-        try await peer.setLocalDescription(offer)
+        let stereoOffer = RTCSessionDescription(type: offer.type, sdp: Self.withOpusStereo(offer.sdp))
+        try await peer.setLocalDescription(stereoOffer)
         guard let localSDP = peer.localDescription?.sdp else {
             throw NSError(domain: "BlackBoxReceiverPeer", code: 4, userInfo: [NSLocalizedDescriptionKey: "Missing renegotiation offer SDP"])
         }
         return localSDP
+    }
+
+    private static func withOpusStereo(_ sdp: String) -> String {
+        let lines = sdp.components(separatedBy: "\r\n")
+        var opusPT: String?
+        for line in lines where line.hasPrefix("a=rtpmap:") && line.lowercased().contains("opus/48000/2") {
+            opusPT = String(line.dropFirst("a=rtpmap:".count).prefix { $0 != " " })
+            break
+        }
+        guard let pt = opusPT else { return sdp }
+        let fmtpPrefix = "a=fmtp:\(pt) "
+        var updated = false
+        let mapped = lines.map { line -> String in
+            guard line.hasPrefix(fmtpPrefix) else { return line }
+            updated = true
+            return line.contains("stereo=") ? line : "\(line);stereo=1"
+        }
+        if updated { return mapped.joined(separator: "\r\n") }
+        return sdp
     }
 
     func applyAnswer(_ sdp: String) async throws {

@@ -336,7 +336,7 @@ jobs:
         shell: bash
         run: |
           pacman -Syu --noconfirm --needed \
-            cmake ninja pkgconf wayland wayland-protocols libpipewire wl-clipboard \
+            cmake ninja pkgconf wayland wayland-protocols libpipewire libei x264 wl-clipboard \
             curl openssl bzip2 tar zstd python nodejs npm git github-cli
           npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
           ESBUILD_BIN="/opt/tailremote-esbuild/node_modules/@esbuild/linux-x64/bin/esbuild"
@@ -382,9 +382,83 @@ jobs:
           fi
           gh release upload "$TAG_NAME" "${pkgs[@]}" --repo "$GITHUB_REPOSITORY" --clobber
 
+  build-linux-deb:
+    name: Build Linux .deb (${{ matrix.arch }})
+    needs: create-release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            esbuild_pkg: linux-x64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            esbuild_pkg: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.create-release.outputs.tag_name }}
+
+      - name: Install Debian/Ubuntu build dependencies and pinned esbuild
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libwayland-dev wayland-protocols libpipewire-0.3-dev \
+            libssl-dev libsystemd-dev libei-dev libx264-dev libopenh264-7 \
+            libxkbcommon0 python3 dpkg-dev binutils
+          ESBUILD_DIR="$RUNNER_TEMP/esbuild"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${{ matrix.esbuild_pkg }}/bin/esbuild"
+          if [[ ! -x "$ESBUILD_BIN" ]]; then
+            ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
+          fi
+          [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found in $ESBUILD_DIR"; exit 1; }
+          ACTUAL_VER="$("$ESBUILD_BIN" --version)"
+          [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
+          echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+
+      - name: Build and test Linux host
+        run: |
+          set -euo pipefail
+          cmake -S linux -B build-linux -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DTAILREMOTE_VERSION="${{ needs.create-release.outputs.base_version }}"
+          cmake --build build-linux --parallel
+          ctest --test-dir build-linux --output-on-failure
+
+      - name: Build Debian package
+        run: |
+          set -euo pipefail
+          ./linux/packaging/deb/build-deb.sh \
+            --binary build-linux/tailremote \
+            --version "${{ needs.create-release.outputs.version }}" \
+            --arch "${{ matrix.arch }}" \
+            --out-dir dist
+          ls -lh dist/
+
+      - name: Upload Linux .deb release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.create-release.outputs.tag_name }}
+          VERSION: ${{ needs.create-release.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          DEB="dist/tailremote_${VERSION}_${ARCH}.deb"
+          if [[ ! -f "$DEB" ]]; then
+            echo "::error::Expected Debian package not found at $DEB"
+            exit 1
+          fi
+          gh release upload "$TAG_NAME" "$DEB" --repo "$GITHUB_REPOSITORY" --clobber
+
   publish-checksums:
     name: Publish SHA-256 Checksums
-    needs: [create-release, build-windows, build-macos, build-linux-arch]
+    needs: [create-release, build-windows, build-macos, build-linux-arch, build-linux-deb]
     runs-on: ubuntu-latest
     steps:
       - name: Generate and upload SHA256SUMS.txt
@@ -400,7 +474,7 @@ jobs:
           (
             cd release-assets
             shopt -s nullglob
-            files=(TailRemote-* tailremote-*.pkg.tar.zst)
+            files=(TailRemote-* tailremote-*.pkg.tar.zst tailremote_*.deb)
             if [[ ${#files[@]} -eq 0 ]]; then
               echo "::error::No release assets found to checksum."
               exit 1

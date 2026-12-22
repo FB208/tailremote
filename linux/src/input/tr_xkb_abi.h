@@ -14,9 +14,11 @@ struct xkb_keymap;
 struct xkb_state;
 
 typedef uint32_t xkb_keycode_t;
+typedef uint32_t xkb_keysym_t;
 typedef uint32_t xkb_mod_index_t;
 typedef uint32_t xkb_mod_mask_t;
 typedef uint32_t xkb_layout_index_t;
+typedef uint32_t xkb_level_index_t;
 
 enum {
     TR_XKB_CONTEXT_NO_FLAGS        = 0,
@@ -50,6 +52,17 @@ typedef void (*PFN_xkb_keymap_unref)(struct xkb_keymap *keymap);
 typedef xkb_layout_index_t (*PFN_xkb_keymap_num_layouts)(struct xkb_keymap *keymap);
 typedef xkb_mod_index_t (*PFN_xkb_keymap_mod_get_index)(
     struct xkb_keymap *keymap, const char *name);
+typedef xkb_keycode_t (*PFN_xkb_keymap_min_keycode)(struct xkb_keymap *keymap);
+typedef xkb_keycode_t (*PFN_xkb_keymap_max_keycode)(struct xkb_keymap *keymap);
+typedef xkb_level_index_t (*PFN_xkb_keymap_num_levels_for_key)(
+    struct xkb_keymap *keymap, xkb_keycode_t key, xkb_layout_index_t layout);
+typedef int (*PFN_xkb_keymap_key_get_syms_by_level)(
+    struct xkb_keymap *keymap, xkb_keycode_t key, xkb_layout_index_t layout,
+    xkb_level_index_t level, const xkb_keysym_t **syms_out);
+typedef size_t (*PFN_xkb_keymap_key_get_mods_for_level)(
+    struct xkb_keymap *keymap, xkb_keycode_t key, xkb_layout_index_t layout,
+    xkb_level_index_t level, xkb_mod_mask_t *masks_out, size_t masks_size);
+typedef uint32_t (*PFN_xkb_keysym_to_utf32)(xkb_keysym_t keysym);
 
 typedef struct xkb_state *(*PFN_xkb_state_new)(struct xkb_keymap *keymap);
 typedef void (*PFN_xkb_state_unref)(struct xkb_state *state);
@@ -67,3 +80,5 @@ typedef xkb_mod_mask_t (*PFN_xkb_state_serialize_mods)(
     struct xkb_state *state, int components);
 typedef xkb_layout_index_t (*PFN_xkb_state_serialize_layout)(
     struct xkb_state *state, int components);
+typedef uint32_t (*PFN_xkb_state_key_get_utf32)(
+    struct xkb_state *state, xkb_keycode_t key);

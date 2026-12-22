@@ -1,6 +1,5 @@
 #include "tr_transfer_internal.h"
 #include "tr_input.h"
-#include "tr_json.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -167,9 +166,10 @@ bool tr_transfer_clipboard_get_image(tr_transfer_t *t, uint8_t **out_data, size_
     return true;
 }
 
-/* 轮询 Wayland 剪贴板变更并返回待推送给前端的 JSON 消息（clipboard-text / clipboard-image） */
-char *tr_transfer_poll_clipboard(tr_transfer_t *t) {
-    if (!t) return NULL;
+/* 轮询 Wayland 剪贴板变更并编码为 DataChannel 二进制控制帧（0x12 文本 / 0x17 图片） */
+uint8_t *tr_transfer_poll_clipboard(tr_transfer_t *t, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    if (!t || !out_len) return NULL;
     char mime[128] = {0};
     uint8_t *data = NULL;
     size_t len = 0;
@@ -200,24 +200,34 @@ char *tr_transfer_poll_clipboard(tr_transfer_t *t) {
         t->last_png = data;
         t->last_png_len = len;
         pthread_mutex_unlock(&t->mu);
-        return strdup("{\"type\":\"clipboard-image\"}");
+        uint8_t *frame = (uint8_t *)malloc(1);
+        if (!frame) return NULL;
+        frame[0] = 0x17u;
+        *out_len = 1;
+        return frame;
     }
     pthread_mutex_unlock(&t->mu);
 
     if (strncmp(mime, "text/", 5) == 0 && len <= 2 * 1024 * 1024) {
-        tr_jb_t jb;
-        tr_jb_init(&jb, len <= 65536 ? (len + 64) : 64);
-        tr_jb_obj_begin(&jb);
-        tr_jb_kv_str(&jb, "type", "clipboard-text");
-        if (len <= 65536) {
-            tr_jb_key(&jb, "text");
-            tr_jb_strn(&jb, (const char *)data, len);
-        } else {
-            tr_jb_kv_bool(&jb, "fetch", true);
+        size_t payload_len = (len <= 65536) ? len : 0;
+        uint8_t *frame = (uint8_t *)malloc(6 + payload_len);
+        if (!frame) {
+            free(data);
+            return NULL;
         }
-        tr_jb_obj_end(&jb);
+        frame[0] = 0x12u;
+        frame[1] = (len <= 65536) ? 0u : 1u;
+        uint32_t ulen = (uint32_t)payload_len;
+        frame[2] = (uint8_t)(ulen & 0xFFu);
+        frame[3] = (uint8_t)((ulen >> 8) & 0xFFu);
+        frame[4] = (uint8_t)((ulen >> 16) & 0xFFu);
+        frame[5] = (uint8_t)((ulen >> 24) & 0xFFu);
+        if (payload_len > 0) {
+            memcpy(frame + 6, data, payload_len);
+        }
         free(data);
-        return tr_jb_take(&jb, NULL);
+        *out_len = 6 + payload_len;
+        return frame;
     }
 
     free(data);

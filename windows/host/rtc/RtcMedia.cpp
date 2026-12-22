@@ -117,12 +117,15 @@ VideoPipeline::VideoPipeline(Display display,
 
             SoftwareBridgeRecoveryState bridgeRecovery{};
             auto applyBridgeRecoveryPolicy = [&](Desktop& d) {
+                const uint64_t nowMs = GetTickCount64();
                 if (bridgeRecovery.probedPid != 0 && d.isSoftwareCapture()) {
-                    recordSoftwareBridgeRecoveryFailure(bridgeRecovery);
+                    recordSoftwareBridgeRecoveryFailure(bridgeRecovery, nowMs);
                 }
+                const uint32_t suppressedPid = softwareBridgeSuppressedPid(bridgeRecovery, nowMs);
                 d.setSoftwareBridgeRecoveryPolicy(
                     softwareBridgeProbeIntervalMs(bridgeRecovery),
-                    softwareBridgeSuppressedPid(bridgeRecovery));
+                    suppressedPid,
+                    suppressedPid != 0u ? bridgeRecovery.suppressedUntilMs : 0u);
             };
             auto attachEncoderCallback = [&](Encoder& enc, std::atomic_uint64_t& packetCount) {
                 enc.setPacketCallback([stats, &onPacket, &packetCount](const EncodedPacket& p) {

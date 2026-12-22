@@ -14,6 +14,7 @@ typedef struct {
     int preview_scale;              /* HiDPI scale for preview PNG (default: 2) */
     uint64_t fuzz_seed;             /* Deterministic PRNG seed for UI fuzz mode */
     int fuzz_steps;                 /* Number of UI fuzz actions (0 = interactive) */
+    bool preview_update_sheet;      /* Open the in-panel update notes sheet on launch */
 } tr_panel_config_t;
 
 /*

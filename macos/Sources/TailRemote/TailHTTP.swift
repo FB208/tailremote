@@ -132,6 +132,10 @@ enum HTTPFileIO {
     static func run<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
         try await runErased { try operation() } as! T
     }
+
+    static func async(_ operation: @escaping @Sendable () -> Void) {
+        queue.async(execute: operation)
+    }
 }
 
 struct HTTPFileBody: Sendable {

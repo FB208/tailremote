@@ -320,8 +320,7 @@ ID3D11Texture2D* Desktop::tonemapToBgra(ID3D11Texture2D* texture, const D3D11_TE
     if (!fullscreenVs_ || !tonemapPs_ || !colorParamsCb_ || !compositedRtv_) {
         return nullptr;
     }
-    ComPtr<ID3D11ShaderResourceView> directSrv;
-    ID3D11ShaderResourceView* srv = resolveSourceSrv(texture, srcDesc, directSrv, nullptr);
+    ID3D11ShaderResourceView* srv = resolveSourceSrv(texture, srcDesc, nullptr);
     if (!srv) return nullptr;
     const DXGI_FORMAT viewFormat = resolveSrvFormat(srcDesc.Format);
     const ColorParams params{resolveColorMode(viewFormat, hdr_), sdrWhiteScale_,
@@ -352,11 +351,14 @@ ID3D11Texture2D* Desktop::tonemapToBgra(ID3D11Texture2D* texture, const D3D11_TE
 }
 
 ID3D11ShaderResourceView* Desktop::resolveSourceSrv(ID3D11Texture2D* texture,
-    const D3D11_TEXTURE2D_DESC& srcDesc, ComPtr<ID3D11ShaderResourceView>& directSrv, std::string* err) {
+    const D3D11_TEXTURE2D_DESC& srcDesc, std::string* err) {
     if (texture == composited_.Get() && compositedSrv_) {
         return compositedSrv_.Get();
     }
     const DXGI_FORMAT viewFormat = resolveSrvFormat(srcDesc.Format);
+    if (texture == cachedSrcTex_.Get() && viewFormat == cachedSrcFormat_ && cachedSrcSrv_) {
+        return cachedSrcSrv_.Get();
+    }
     if ((srcDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0) {
         D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         const D3D11_SHADER_RESOURCE_VIEW_DESC* descPtr = nullptr;
@@ -366,8 +368,12 @@ ID3D11ShaderResourceView* Desktop::resolveSourceSrv(ID3D11Texture2D* texture,
             srvDesc.Texture2D.MipLevels = 1;
             descPtr = &srvDesc;
         }
-        if (SUCCEEDED(device_->CreateShaderResourceView(texture, descPtr, &directSrv))) {
-            return directSrv.Get();
+        ComPtr<ID3D11ShaderResourceView> srv;
+        if (SUCCEEDED(device_->CreateShaderResourceView(texture, descPtr, &srv))) {
+            cachedSrcTex_ = texture;
+            cachedSrcFormat_ = viewFormat;
+            cachedSrcSrv_ = std::move(srv);
+            return cachedSrcSrv_.Get();
         }
     }
     bool recreate = !srvScratch_ || !srvScratchView_;
@@ -401,8 +407,7 @@ bool Desktop::convertWithShader(ID3D11Texture2D* texture, std::string* err) {
     D3D11_TEXTURE2D_DESC srcDesc{};
     texture->GetDesc(&srcDesc);
 
-    ComPtr<ID3D11ShaderResourceView> directSrv;
-    ID3D11ShaderResourceView* srv = resolveSourceSrv(texture, srcDesc, directSrv, err);
+    ID3D11ShaderResourceView* srv = resolveSourceSrv(texture, srcDesc, err);
     if (!srv) return false;
 
     const DXGI_FORMAT viewFormat = resolveSrvFormat(srcDesc.Format);

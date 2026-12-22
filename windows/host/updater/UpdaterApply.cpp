@@ -135,8 +135,8 @@ void waitForPid(DWORD pid, DWORD timeoutMs) {
 
 void waitForTargetDirProcesses(const std::wstring& targetDir, DWORD timeoutMs) {
     const DWORD selfPid = GetCurrentProcessId();
-    const DWORD deadline = GetTickCount() + timeoutMs;
-    while (GetTickCount() < deadline) {
+    const ULONGLONG start = GetTickCount64();
+    while (GetTickCount64() - start < timeoutMs) {
         bool anyRunning = false;
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {

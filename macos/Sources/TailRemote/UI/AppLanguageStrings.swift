@@ -34,7 +34,7 @@ extension AppLanguage {
         "alert.remoteUnlockFailed": "Could not update Remote Unlock",
         "alert.launchAtLoginSummary": "macOS could not update the login item for TailRemote.",
         "alert.remoteUnlockSummary": "macOS could not update the Remote Unlock background service.",
-        "alert.loginItemRequiresApproval": "Allow TailRemote in System Settings → General → Login Items, then try again.",
+        "alert.loginItemRequiresApproval": "Enable TailRemote under Allow in the Background (or Background App Activity) in System Settings → General → Login Items & Extensions, then try again.",
         "ai.directFailed": "Direct network couldn’t start on this port.",
         "ai.tailscaleFailed": "Tailscale connection hit an unexpected issue.",
         "tailscale.tunRequired": "Tailscale requires TUN mode (userspace unsupported).",
@@ -155,9 +155,9 @@ extension AppLanguage {
         1024-65535 (excluding 7443 and 17581)
         Enter a port between 1024 and 65535 (not 7443 or 17581).
         My Devices
-        Looking for your other Macs…
+        Looking for your other devices…
         No other devices yet
-        Open TailRemote on another Mac to connect in one click, or scan the QR code above from your phone.
+        Open TailRemote on another computer to connect in one click, or scan the QR code above from your phone.
         Controlling this Mac
         Online
         Offline
@@ -373,7 +373,7 @@ extension AppLanguage {
         マイデバイス
         他のデバイスを検索中…
         他のデバイスはありません
-        別の Mac で TailRemote を開いてワンクリックで接続するか、スマホで上の QR コードを読み取ってください。
+        別のコンピューターで TailRemote を開いてワンクリックで接続するか、スマホで上の QR コードを読み取ってください。
         この Mac を操作中
         オンライン
         オフライン
@@ -443,9 +443,9 @@ extension AppLanguage {
         1024-65535 (7443, 17581 제외)
         1024~65535 사이의 포트를 입력하세요 (7443, 17581 제외).
         내 기기
-        다른 Mac 검색 중…
+        다른 기기 검색 중…
         다른 기기가 아직 없습니다
-        다른 Mac에서 TailRemote를 열어 원클릭으로 연결하거나 위 QR 코드를 스캔하세요.
+        다른 컴퓨터에서 TailRemote를 열어 원클릭으로 연결하거나 위 QR 코드를 스캔하세요.
         이 Mac 제어 중
         온라인
         오프라인
@@ -515,9 +515,9 @@ extension AppLanguage {
         1024-65535 (ohne 7443 und 17581)
         Gib einen Port zwischen 1024 und 65535 ein (nicht 7443 oder 17581).
         Meine Geräte
-        Suche nach anderen Macs…
+        Suche nach anderen Geräten…
         Noch keine anderen Geräte
-        Öffne TailRemote auf einem anderen Mac oder scanne oben den QR-Code.
+        Öffne TailRemote auf einem anderen Computer oder scanne oben den QR-Code.
         Steuert diesen Mac
         Online
         Offline
@@ -587,9 +587,9 @@ extension AppLanguage {
         1024-65535 (hors 7443 et 17581)
         Saisissez un port entre 1024 et 65535 (hors 7443 et 17581).
         Mes appareils
-        Recherche d’autres Mac…
+        Recherche d’autres appareils…
         Aucun autre appareil
-        Ouvrez TailRemote sur un autre Mac ou scannez le QR code ci-dessus.
+        Ouvrez TailRemote sur un autre ordinateur ou scannez le QR code ci-dessus.
         Contrôle ce Mac
         En ligne
         Hors ligne
@@ -659,9 +659,9 @@ extension AppLanguage {
         1024-65535 (excepto 7443 y 17581)
         Introduce un puerto entre 1024 y 65535 (excepto 7443 y 17581).
         Mis dispositivos
-        Buscando otros Mac…
+        Buscando otros dispositivos…
         Aún no hay otros dispositivos
-        Abre TailRemote en otro Mac o escanea el código QR de arriba con tu teléfono.
+        Abre TailRemote en otro equipo o escanea el código QR de arriba con tu teléfono.
         Controlando este Mac
         En línea
         Sin conexión
@@ -731,9 +731,9 @@ extension AppLanguage {
         1024-65535 (exceto 7443 e 17581)
         Digite uma porta entre 1024 e 65535 (exceto 7443 e 17581).
         Meus dispositivos
-        Procurando seus outros Macs…
+        Procurando outros dispositivos…
         Ainda não há outros dispositivos
-        Abra o TailRemote em outro Mac para conectar com um clique, ou escaneie o código QR acima.
+        Abra o TailRemote em outro computador para conectar com um clique, ou escaneie o código QR acima.
         Controlando este Mac
         Online
         Offline

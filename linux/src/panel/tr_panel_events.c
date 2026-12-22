@@ -1,5 +1,10 @@
 #include "tr_panel_internal.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
+#ifdef TAILREMOTE_HAS_FRACTIONAL_SCALE
+#include "fractional-scale-v1-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#endif
 
 #include <math.h>
 #include <string.h>
@@ -10,42 +15,48 @@
 #define BTN_LEFT 0x110
 #endif
 
-/* Linux evdev keycodes (for wl_keyboard.key) */
-#define TR_KEY_ESC       1
-#define TR_KEY_1         2
-#define TR_KEY_9         10
-#define TR_KEY_0         11
-#define TR_KEY_BACKSPACE 14
-#define TR_KEY_Q         16
-#define TR_KEY_R         19
-#define TR_KEY_ENTER     28
-#define TR_KEY_C         46
-#define TR_KEY_F5        63
-#define TR_KEY_KP7       71
-#define TR_KEY_KP8       72
-#define TR_KEY_KP9       73
-#define TR_KEY_KP4       75
-#define TR_KEY_KP5       76
-#define TR_KEY_KP6       77
-#define TR_KEY_KP1       79
-#define TR_KEY_KP2       80
-#define TR_KEY_KP3       81
-#define TR_KEY_KP0       82
-#define TR_KEY_KPENTER   96
-
 static bool hit_is_interactive(tr_hit_t h) {
-    return h.kind != TR_HIT_NONE && h.kind != TR_HIT_HEADER_DRAG;
+    return h.kind != TR_HIT_NONE && h.kind != TR_HIT_HEADER_DRAG &&
+           h.kind != TR_HIT_UPDATE_SHEET_CARD && h.kind != TR_HIT_UPDATE_SHEET_BACKDROP;
 }
 
 static bool hit_equal(tr_hit_t a, tr_hit_t b) {
     return a.kind == b.kind && a.peer_index == b.peer_index;
 }
 
+static int desired_cursor_scale(const tr_wl_panel_t *p) {
+    int s = (p->scale_120 > 0) ? (int)((p->scale_120 + 119U) / 120U) : p->scale;
+    if (s < 1) s = 1;
+    if (s > 4) s = 4;
+    return s;
+}
+
+int tr_panel_cursor_applied_scale(uint32_t img_w, uint32_t img_h, int desired_scale) {
+    if (desired_scale <= 1 || img_w == 0 || img_h == 0) return 1;
+    if (desired_scale > 4) desired_scale = 4;
+    if ((img_w % (uint32_t)desired_scale) == 0 && (img_h % (uint32_t)desired_scale) == 0) {
+        return desired_scale;
+    }
+    return 1;
+}
+
 static void update_cursor_shape(tr_wl_panel_t *p, bool pointer_hand) {
-    if (!p->pointer || !p->gfx.has_wlcursor || !p->cursor_theme || !p->cursor_surface) {
+    if (!p->pointer || !p->gfx.has_wlcursor || !p->cursor_surface) {
         return;
     }
-    if (p->cursor_is_pointer == pointer_hand) {
+    int cs = desired_cursor_scale(p);
+    bool scale_changed = false;
+    if ((!p->cursor_theme || p->cursor_scale != cs) && p->shm) {
+        struct wl_cursor_theme *next = p->gfx.wl_cursor_theme_load(NULL, 24 * cs, p->shm);
+        if (next) {
+            if (p->cursor_theme) p->gfx.wl_cursor_theme_destroy(p->cursor_theme);
+            p->cursor_theme = next;
+            p->cursor_scale = cs;
+            scale_changed = true;
+        }
+    }
+    if (!p->cursor_theme) return;
+    if (!scale_changed && p->cursor_is_pointer == pointer_hand) {
         return;
     }
     p->cursor_is_pointer = pointer_hand;
@@ -63,11 +74,133 @@ static void update_cursor_shape(tr_wl_panel_t *p, bool pointer_hand) {
     struct wl_buffer *buf = p->gfx.wl_cursor_image_get_buffer(img);
     if (!buf) return;
 
+    int active_cs = tr_panel_cursor_applied_scale(img->width, img->height,
+                                                  p->cursor_scale > 0 ? p->cursor_scale : 1);
+    wl_surface_set_buffer_scale(p->cursor_surface, active_cs);
     wl_pointer_set_cursor(p->pointer, p->pointer_enter_serial, p->cursor_surface,
-                          (int32_t)img->hotspot_x, (int32_t)img->hotspot_y);
+                          (int32_t)img->hotspot_x / active_cs,
+                          (int32_t)img->hotspot_y / active_cs);
     wl_surface_attach(p->cursor_surface, buf, 0, 0);
-    wl_surface_damage(p->cursor_surface, 0, 0, (int32_t)img->width, (int32_t)img->height);
+    wl_surface_damage(p->cursor_surface, 0, 0,
+                      (int32_t)(img->width / (uint32_t)active_cs),
+                      (int32_t)(img->height / (uint32_t)active_cs));
     wl_surface_commit(p->cursor_surface);
+}
+
+void tr_panel_compute_buffer_size(int logical_w, int logical_h,
+                                  int int_scale, uint32_t scale_120,
+                                  bool has_viewport,
+                                  int *out_phys_w, int *out_phys_h,
+                                  double *out_sx, double *out_sy,
+                                  bool *out_use_viewport) {
+    if (logical_w < 1) logical_w = 1;
+    if (logical_h < 1) logical_h = 1;
+    if (int_scale < 1) int_scale = 1;
+    if (int_scale > 4) int_scale = 4;
+
+    if (scale_120 > 0 && has_viewport) {
+        uint32_t s120 = scale_120 > 480U ? 480U : scale_120;
+        int pw = (int)(((uint64_t)logical_w * (uint64_t)s120 + 60ULL) / 120ULL);
+        int ph = (int)(((uint64_t)logical_h * (uint64_t)s120 + 60ULL) / 120ULL);
+        if (pw < 1) pw = 1;
+        if (ph < 1) ph = 1;
+        if (out_phys_w) *out_phys_w = pw;
+        if (out_phys_h) *out_phys_h = ph;
+        if (out_sx) *out_sx = (double)pw / (double)logical_w;
+        if (out_sy) *out_sy = (double)ph / (double)logical_h;
+        if (out_use_viewport) *out_use_viewport = true;
+        return;
+    }
+
+    int pw = logical_w * int_scale;
+    int ph = logical_h * int_scale;
+    if (out_phys_w) *out_phys_w = pw;
+    if (out_phys_h) *out_phys_h = ph;
+    if (out_sx) *out_sx = (double)int_scale;
+    if (out_sy) *out_sy = (double)int_scale;
+    if (out_use_viewport) *out_use_viewport = false;
+}
+
+#ifdef TAILREMOTE_HAS_FRACTIONAL_SCALE
+static void on_fractional_preferred_scale(void *data,
+                                          struct wp_fractional_scale_v1 *fs,
+                                          uint32_t scale) {
+    (void)fs;
+    tr_wl_panel_t *p = (tr_wl_panel_t *)data;
+    if (scale == 0) return;
+    if (scale > 480U) scale = 480U;
+    if (p->scale_120 != scale) {
+        p->scale_120 = scale;
+        p->dirty = true;
+        if (p->ptr_inside) {
+            update_cursor_shape(p, hit_is_interactive(p->hovered));
+        }
+    }
+}
+
+static const struct wp_fractional_scale_v1_listener g_fractional_scale_listener = {
+    .preferred_scale = on_fractional_preferred_scale,
+};
+#endif
+
+void tr_panel_fractional_attach(tr_wl_panel_t *p) {
+#ifdef TAILREMOTE_HAS_FRACTIONAL_SCALE
+    if (!p || !p->surface || !p->fractional_scale_mgr || !p->viewporter) return;
+    p->viewport = wp_viewporter_get_viewport(p->viewporter, p->surface);
+    p->fractional_scale = wp_fractional_scale_manager_v1_get_fractional_scale(
+        p->fractional_scale_mgr, p->surface);
+    if (p->viewport && p->fractional_scale) {
+        wp_fractional_scale_v1_add_listener(p->fractional_scale, &g_fractional_scale_listener, p);
+    } else {
+        tr_panel_fractional_detach(p);
+    }
+#else
+    (void)p;
+#endif
+}
+
+void tr_panel_fractional_detach(tr_wl_panel_t *p) {
+    if (!p) return;
+#ifdef TAILREMOTE_HAS_FRACTIONAL_SCALE
+    if (p->fractional_scale) {
+        wp_fractional_scale_v1_destroy(p->fractional_scale);
+        p->fractional_scale = NULL;
+    }
+    if (p->viewport) {
+        wp_viewport_destroy(p->viewport);
+        p->viewport = NULL;
+    }
+#endif
+    p->scale_120 = 0;
+}
+
+void tr_panel_fractional_disconnect(tr_wl_panel_t *p) {
+    if (!p) return;
+#ifdef TAILREMOTE_HAS_FRACTIONAL_SCALE
+    if (p->fractional_scale_mgr) {
+        wp_fractional_scale_manager_v1_destroy(p->fractional_scale_mgr);
+        p->fractional_scale_mgr = NULL;
+    }
+    if (p->viewporter) {
+        wp_viewporter_destroy(p->viewporter);
+        p->viewporter = NULL;
+    }
+#endif
+}
+
+void tr_panel_apply_surface_scale(tr_wl_panel_t *p, bool use_viewport) {
+    if (!p || !p->surface) return;
+#ifdef TAILREMOTE_HAS_FRACTIONAL_SCALE
+    if (use_viewport && p->viewport) {
+        int pad = p->state.shadow_pad;
+        wl_surface_set_buffer_scale(p->surface, 1);
+        wp_viewport_set_destination(p->viewport, p->width + 2 * pad, p->height + 2 * pad);
+        return;
+    }
+#else
+    (void)use_viewport;
+#endif
+    wl_surface_set_buffer_scale(p->surface, p->scale);
 }
 
 static void on_xdg_wm_base_ping(void *data, struct xdg_wm_base *wm_base, uint32_t serial) {
@@ -82,6 +215,22 @@ static const struct xdg_wm_base_listener g_wm_base_listener = {
 static void on_xdg_surface_configure(void *data, struct xdg_surface *surface, uint32_t serial) {
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
     xdg_surface_ack_configure(surface, serial);
+    if (p->has_pending_decoration_mode) {
+        bool ssd = (p->pending_decoration_mode == ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+        p->has_pending_decoration_mode = false;
+        if (p->state.server_decorations != ssd) {
+            p->state.server_decorations = ssd;
+            if (ssd) {
+                if (p->hovered.kind == TR_HIT_CLOSE_BTN || p->hovered.kind == TR_HIT_HEADER_DRAG) {
+                    p->hovered = (tr_hit_t){ TR_HIT_NONE, -1 };
+                }
+                if (p->pressed.kind == TR_HIT_CLOSE_BTN || p->pressed.kind == TR_HIT_HEADER_DRAG) {
+                    p->pressed = (tr_hit_t){ TR_HIT_NONE, -1 };
+                }
+            }
+            tr_panel_relayout(p);
+        }
+    }
     p->configured = true;
     p->dirty = true;
 }
@@ -90,17 +239,69 @@ const struct xdg_surface_listener tr_panel_xdg_surface_listener = {
     .configure = on_xdg_surface_configure,
 };
 
+void tr_panel_sync_size_limits(tr_wl_panel_t *p) {
+    if (!p) return;
+    int pw = TR_PANEL_DEFAULT_W, ph = TR_PANEL_DEFAULT_H;
+    tr_panel_preferred_size(&p->state, &pw, &ph);
+    if (pw == p->pref_w && ph == p->pref_h) return;
+    p->pref_w = pw;
+    p->pref_h = ph;
+    if (p->xdg_toplevel) {
+        xdg_toplevel_set_min_size(p->xdg_toplevel, pw, ph);
+        xdg_toplevel_set_max_size(p->xdg_toplevel, pw, ph);
+    }
+    if (!p->compositor_sized) {
+        p->width = pw;
+        p->height = ph;
+    }
+}
+
+static bool toplevel_states_constrained(struct wl_array *states) {
+    if (!states) return false;
+    uint32_t *s;
+    wl_array_for_each(s, states) {
+        switch (*s) {
+        case XDG_TOPLEVEL_STATE_MAXIMIZED:
+        case XDG_TOPLEVEL_STATE_FULLSCREEN:
+        case XDG_TOPLEVEL_STATE_TILED_LEFT:
+        case XDG_TOPLEVEL_STATE_TILED_RIGHT:
+        case XDG_TOPLEVEL_STATE_TILED_TOP:
+        case XDG_TOPLEVEL_STATE_TILED_BOTTOM:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
+}
+
 static void on_xdg_toplevel_configure(void *data, struct xdg_toplevel *toplevel,
                                       int32_t width, int32_t height, struct wl_array *states) {
     (void)toplevel;
-    (void)states;
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
-    if (width > 0 && height > 0) {
-        int nw = (width < TR_PANEL_MIN_W) ? TR_PANEL_MIN_W : (width > TR_PANEL_MAX_W ? TR_PANEL_MAX_W : width);
-        int nh = (height < TR_PANEL_MIN_H) ? TR_PANEL_MIN_H : height;
-        if (nw != p->width || nh != p->height) {
+    bool was_cs = p->compositor_sized;
+    if (width > 0 || height > 0) {
+        int nw = p->width;
+        int nh = p->height;
+        if (width > 0) {
+            nw = (width < TR_PANEL_MIN_W) ? TR_PANEL_MIN_W : (width > 4096 ? 4096 : width);
+        }
+        if (height > 0) {
+            nh = (height < TR_PANEL_MIN_H) ? TR_PANEL_MIN_H : (height > 4096 ? 4096 : height);
+        }
+        p->compositor_sized = toplevel_states_constrained(states) ||
+                              (width > TR_PANEL_MAX_W || height > TR_PANEL_MAX_H);
+        if (nw != p->width || nh != p->height || p->compositor_sized != was_cs) {
             p->width = nw;
             p->height = nh;
+            tr_panel_relayout(p);
+        }
+    } else {
+        p->compositor_sized = false;
+        if (p->pref_w > 0 && p->pref_h > 0 &&
+            (p->width != p->pref_w || p->height != p->pref_h || was_cs)) {
+            p->width = p->pref_w;
+            p->height = p->pref_h;
             tr_panel_relayout(p);
         }
     }
@@ -117,21 +318,28 @@ const struct xdg_toplevel_listener tr_panel_xdg_toplevel_listener = {
     .close = on_xdg_toplevel_close,
 };
 
-static void on_output_geometry(void *data, struct wl_output *output, int32_t x, int32_t y,
-                               int32_t pw, int32_t ph, int32_t subpixel,
-                               const char *make, const char *model, int32_t transform) {
-    (void)data; (void)output; (void)x; (void)y; (void)pw; (void)ph;
-    (void)subpixel; (void)make; (void)model; (void)transform;
+static void on_toplevel_decoration_configure(void *data,
+                                             struct zxdg_toplevel_decoration_v1 *decoration,
+                                             uint32_t mode) {
+    (void)decoration;
+    tr_wl_panel_t *p = (tr_wl_panel_t *)data;
+    p->pending_decoration_mode = mode;
+    p->has_pending_decoration_mode = true;
 }
 
-static void on_output_mode(void *data, struct wl_output *output, uint32_t flags,
-                           int32_t w, int32_t h, int32_t refresh) {
-    (void)data; (void)output; (void)flags; (void)w; (void)h; (void)refresh;
-}
+const struct zxdg_toplevel_decoration_v1_listener tr_panel_decoration_listener = {
+    .configure = on_toplevel_decoration_configure,
+};
 
-static void on_output_done(void *data, struct wl_output *output) {
-    (void)data; (void)output;
+static void on_output_geometry(void *d, struct wl_output *o, int32_t x, int32_t y,
+                               int32_t pw, int32_t ph, int32_t sub,
+                               const char *mk, const char *md, int32_t tr) {
+    (void)d; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)sub; (void)mk; (void)md; (void)tr;
 }
+static void on_output_mode(void *d, struct wl_output *o, uint32_t f, int32_t w, int32_t h, int32_t r) {
+    (void)d; (void)o; (void)f; (void)w; (void)h; (void)r;
+}
+static void on_output_done(void *d, struct wl_output *o) { (void)d; (void)o; }
 
 static void on_output_scale(void *data, struct wl_output *output, int32_t factor) {
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
@@ -185,8 +393,8 @@ static void on_pointer_enter(void *data, struct wl_pointer *pointer, uint32_t se
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
     p->pointer_enter_serial = serial;
     p->ptr_inside = true;
-    p->ptr_x = wl_fixed_to_double(sx);
-    p->ptr_y = wl_fixed_to_double(sy);
+    p->ptr_x = wl_fixed_to_double(sx) - (double)p->state.shadow_pad;
+    p->ptr_y = wl_fixed_to_double(sy) - (double)p->state.shadow_pad;
     p->hovered = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
     p->cursor_is_pointer = !hit_is_interactive(p->hovered); /* force update */
     update_cursor_shape(p, hit_is_interactive(p->hovered));
@@ -207,8 +415,8 @@ static void on_pointer_motion(void *data, struct wl_pointer *pointer, uint32_t t
                               wl_fixed_t sx, wl_fixed_t sy) {
     (void)pointer; (void)time;
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
-    p->ptr_x = wl_fixed_to_double(sx);
-    p->ptr_y = wl_fixed_to_double(sy);
+    p->ptr_x = wl_fixed_to_double(sx) - (double)p->state.shadow_pad;
+    p->ptr_y = wl_fixed_to_double(sy) - (double)p->state.shadow_pad;
     tr_hit_t nh = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
     if (!hit_equal(nh, p->hovered)) {
         p->hovered = nh;
@@ -259,21 +467,10 @@ static void on_pointer_axis(void *data, struct wl_pointer *pointer, uint32_t tim
     }
 }
 
-static void on_pointer_frame(void *data, struct wl_pointer *pointer) {
-    (void)data; (void)pointer;
-}
-
-static void on_pointer_axis_source(void *data, struct wl_pointer *pointer, uint32_t src) {
-    (void)data; (void)pointer; (void)src;
-}
-
-static void on_pointer_axis_stop(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis) {
-    (void)data; (void)pointer; (void)time; (void)axis;
-}
-
-static void on_pointer_axis_discrete(void *data, struct wl_pointer *pointer, uint32_t axis, int32_t disc) {
-    (void)data; (void)pointer; (void)axis; (void)disc;
-}
+static void on_pointer_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void on_pointer_axis_source(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
+static void on_pointer_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
+static void on_pointer_axis_discrete(void *d, struct wl_pointer *p, uint32_t a, int32_t v) { (void)d; (void)p; (void)a; (void)v; }
 
 static const struct wl_pointer_listener g_pointer_listener = {
     .enter = on_pointer_enter,
@@ -365,7 +562,12 @@ static void on_keyboard_key(void *data, struct wl_keyboard *kbd, uint32_t serial
     bool ctrl_or_super = (p->kbd_mods & (0x04U | 0x40U)) != 0;
 
     if (key == TR_KEY_ESC) {
-        p->running = false;
+        if (p->state.update_sheet_open) {
+            p->state.update_sheet_open = false;
+            tr_panel_relayout(p);
+        } else {
+            p->running = false;
+        }
     } else if (key == TR_KEY_C && ctrl_or_super) {
         if (p->state.share_tab == TR_TAB_DIRECT) {
             tr_panel_action_copy_direct_url(p);
@@ -439,6 +641,17 @@ static void on_registry_global(void *data, struct wl_registry *reg, uint32_t nam
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
         p->wm_base = (struct xdg_wm_base *)wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
         xdg_wm_base_add_listener(p->wm_base, &g_wm_base_listener, p);
+    } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !p->decoration_mgr) {
+        p->decoration_mgr = (struct zxdg_decoration_manager_v1 *)wl_registry_bind(
+            reg, name, &zxdg_decoration_manager_v1_interface, 1);
+#ifdef TAILREMOTE_HAS_FRACTIONAL_SCALE
+    } else if (strcmp(iface, wp_fractional_scale_manager_v1_interface.name) == 0 && !p->fractional_scale_mgr) {
+        p->fractional_scale_mgr = (struct wp_fractional_scale_manager_v1 *)wl_registry_bind(
+            reg, name, &wp_fractional_scale_manager_v1_interface, 1);
+    } else if (strcmp(iface, wp_viewporter_interface.name) == 0 && !p->viewporter) {
+        p->viewporter = (struct wp_viewporter *)wl_registry_bind(
+            reg, name, &wp_viewporter_interface, 1);
+#endif
     } else if (strcmp(iface, wl_seat_interface.name) == 0 && !p->seat) {
         uint32_t v = (version < 5) ? version : 5;
         p->seat = (struct wl_seat *)wl_registry_bind(reg, name, &wl_seat_interface, v);
@@ -463,92 +676,23 @@ const struct wl_registry_listener tr_panel_registry_listener = {
     .global_remove = on_registry_remove,
 };
 
-static uint64_t fuzz_next(uint64_t *s) {
-    uint64_t x = *s ? *s : 0x9e3779b97f4a7c15ULL;
-    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
-    return (*s = x) * 0x2545F4914F6CDD1DULL;
+void tr_panel_inject_pointer_motion(tr_wl_panel_t *p, double sx, double sy) {
+    on_pointer_motion(p, p->pointer, 0, wl_fixed_from_double(sx), wl_fixed_from_double(sy));
 }
 
-static void fuzz_click_rect(tr_wl_panel_t *p, tr_rect_t r) {
-    if (r.w <= 0.0 || r.h <= 0.0) return;
-    on_pointer_motion(p, p->pointer, 0, wl_fixed_from_double(r.x + r.w * 0.5),
-                      wl_fixed_from_double(r.y + r.h * 0.5));
-    on_pointer_button(p, p->pointer, 0, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-    on_pointer_button(p, p->pointer, 0, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
+void tr_panel_inject_pointer_button(tr_wl_panel_t *p, bool pressed) {
+    on_pointer_button(p, p->pointer, 0, 0, BTN_LEFT,
+                      pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);
 }
 
-void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
-    uint64_t r = fuzz_next(rng);
-    switch (r % 10U) {
-    case 0:
-        on_pointer_motion(p, p->pointer, 0,
-                          wl_fixed_from_double((double)(fuzz_next(rng) % (uint64_t)(p->width > 0 ? p->width : 1))),
-                          wl_fixed_from_double((double)(fuzz_next(rng) % (uint64_t)(p->height > 0 ? p->height : 1))));
-        break;
-    case 1:
-        on_pointer_motion(p, p->pointer, 0,
-                          wl_fixed_from_double(p->layout.close_btn.x + p->layout.close_btn.w * 0.5),
-                          wl_fixed_from_double(p->layout.close_btn.y + p->layout.close_btn.h * 0.5));
-        on_pointer_button(p, p->pointer, 0, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED);
-        on_pointer_motion(p, p->pointer, 0, 0, 0);
-        on_pointer_button(p, p->pointer, 0, 0, BTN_LEFT, WL_POINTER_BUTTON_STATE_RELEASED);
-        break;
-    case 2: fuzz_click_rect(p, (r & 16U) ? p->layout.tab_direct : p->layout.tab_tailscale); break;
-    case 3:
-        if (p->state.share_tab != TR_TAB_DIRECT) fuzz_click_rect(p, p->layout.tab_direct);
-        fuzz_click_rect(p, p->layout.direct_toggle);
-        break;
-    case 4: {
-        if (p->state.share_tab != TR_TAB_DIRECT) fuzz_click_rect(p, p->layout.tab_direct);
-        if (!p->state.direct_enabled) fuzz_click_rect(p, p->layout.direct_toggle);
-        if (p->state.direct_enabled) {
-            tr_rect_t t[5] = { p->layout.direct_copy, p->layout.direct_qr,
-                               p->layout.direct_rotate, p->layout.direct_addr,
-                               p->layout.direct_port_pill };
-            uint64_t pick = fuzz_next(rng) % 5U;
-            fuzz_click_rect(p, t[pick]);
-            if (pick == 4U && p->state.port_editing) {
-                on_keyboard_key(p, p->keyboard, 0, 0, TR_KEY_BACKSPACE, WL_KEYBOARD_KEY_STATE_PRESSED);
-                on_keyboard_key(p, p->keyboard, 0, 0, TR_KEY_1 + (uint32_t)(fuzz_next(rng) % 8U), WL_KEYBOARD_KEY_STATE_PRESSED);
-                on_keyboard_key(p, p->keyboard, 0, 0, (r & 32U) ? TR_KEY_ENTER : TR_KEY_ESC, WL_KEYBOARD_KEY_STATE_PRESSED);
-            }
-        }
-        break;
-    }
-    case 5:
-        if (p->state.share_tab != TR_TAB_TAILSCALE) fuzz_click_rect(p, p->layout.tab_tailscale);
-        fuzz_click_rect(p, (r & 16U) ? p->layout.copy_btn : p->layout.qr_badge);
-        break;
-    case 6:
-        on_pointer_axis(p, p->pointer, 0, WL_POINTER_AXIS_VERTICAL_SCROLL,
-                        wl_fixed_from_double(((r & 16U) ? 1.0 : -1.0) * (double)(12 + (fuzz_next(rng) % 48U))));
-        break;
-    case 7:
-        if (p->state.peer_count > 0) {
-            tr_rect_t row = tr_panel_peer_row_rect(&p->layout, (size_t)(fuzz_next(rng) % p->state.peer_count), p->scroll_y);
-            if (row.y >= p->layout.peers_card.y && row.y + row.h <= p->layout.peers_card.y + p->layout.peers_card.h) {
-                tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
-                fuzz_click_rect(p, (r & 16U) ? tr_panel_peer_name_hit_rect(&row, &btn) : btn);
-            }
-        }
-        break;
-    case 8:
-        fuzz_click_rect(p, (r & 16U) ? p->layout.footer_version : p->layout.launch_login_hit);
-        break;
-    default: {
-        uint64_t sub = fuzz_next(rng) % 3U;
-        if (sub == 0) {
-            on_xdg_toplevel_configure(p, p->xdg_toplevel,
-                TR_PANEL_MIN_W + (int)(fuzz_next(rng) % (uint64_t)(TR_PANEL_MAX_W - TR_PANEL_MIN_W + 1)),
-                TR_PANEL_MIN_H + (int)(fuzz_next(rng) % (uint64_t)(TR_PANEL_MAX_H - TR_PANEL_MIN_H + 1)), NULL);
-        } else if (sub == 1) {
-            p->kbd_mods = 0x04U;
-            on_keyboard_key(p, p->keyboard, 0, 0, TR_KEY_C, WL_KEYBOARD_KEY_STATE_PRESSED);
-            p->kbd_mods = 0;
-        } else {
-            on_keyboard_key(p, p->keyboard, 0, 0, TR_KEY_F5, WL_KEYBOARD_KEY_STATE_PRESSED);
-        }
-        break;
-    }
-    }
+void tr_panel_inject_pointer_axis(tr_wl_panel_t *p, double delta) {
+    on_pointer_axis(p, p->pointer, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(delta));
+}
+
+void tr_panel_inject_keyboard_key(tr_wl_panel_t *p, uint32_t key) {
+    on_keyboard_key(p, p->keyboard, 0, 0, key, WL_KEYBOARD_KEY_STATE_PRESSED);
+}
+
+void tr_panel_inject_toplevel_configure(tr_wl_panel_t *p, int32_t width, int32_t height) {
+    on_xdg_toplevel_configure(p, p->xdg_toplevel, width, height, NULL);
 }

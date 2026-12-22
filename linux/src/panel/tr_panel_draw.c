@@ -48,12 +48,14 @@ void tr_panel_fill_stroke_rounded_rect(const tr_gfx_t *g, cairo_t *cr,
 }
 
 static void draw_card_shadow(const tr_gfx_t *g, cairo_t *cr,
-                             tr_rect_t r, double radius, tr_rgba_t shadow) {
+                             tr_rect_t r, double radius, const tr_palette_t *pal) {
+    tr_rgba_t shadow = pal->shadow;
     if (shadow.a <= 0.001) return;
-    for (int i = 3; i >= 1; --i) {
-        double spread = (double)i * 1.6;
-        double oy = (double)i * 1.0;
-        double a = shadow.a * (0.18 / (double)i);
+    int layers = pal->is_light ? 4 : 3;
+    for (int i = layers; i >= 1; --i) {
+        double spread = (double)i * (pal->is_light ? 1.8 : 1.6);
+        double oy = (double)i * (pal->is_light ? 1.2 : 1.0);
+        double a = shadow.a * ((pal->is_light ? 0.24 : 0.18) / (double)i);
         tr_panel_path_rounded_rect(g, cr, r.x - spread * 0.35, r.y + oy,
                                    r.w + spread * 0.7, r.h + spread * 0.35, radius + spread * 0.25);
         tr_panel_set_color(g, cr, tr_panel_rgba_with_alpha(shadow, a));
@@ -62,9 +64,23 @@ static void draw_card_shadow(const tr_gfx_t *g, cairo_t *cr,
 }
 
 void tr_panel_draw_card(const tr_gfx_t *g, cairo_t *cr, tr_rect_t r, const tr_palette_t *pal) {
-    draw_card_shadow(g, cr, r, (double)TR_CARD_RADIUS, pal->shadow);
-    tr_panel_fill_stroke_rounded_rect(g, cr, r.x, r.y, r.w, r.h, (double)TR_CARD_RADIUS,
-                                      pal->surface, pal->border, 1.0);
+    draw_card_shadow(g, cr, r, (double)TR_CARD_RADIUS, pal);
+    tr_rgba_t top_c = pal->is_light
+                          ? tr_panel_rgba_make(1.0, 1.0, 1.0, 1.0)
+                          : tr_panel_rgba_make(fmin(1.0, pal->surface.r + 0.018),
+                                               fmin(1.0, pal->surface.g + 0.018),
+                                               fmin(1.0, pal->surface.b + 0.022),
+                                               pal->surface.a);
+    tr_rgba_t bot_c = pal->is_light
+                          ? tr_panel_rgba_make(pal->surface.r * 0.992,
+                                               pal->surface.g * 0.994,
+                                               pal->surface.b * 0.998,
+                                               pal->surface.a)
+                          : pal->surface;
+    tr_panel_fill_vgrad_rounded_rect(g, cr, r.x, r.y, r.w, r.h, (double)TR_CARD_RADIUS,
+                                     top_c, bot_c, pal->border, 1.0);
+    tr_panel_draw_top_specular(g, cr, r.x, r.y, r.w, r.h, (double)TR_CARD_RADIUS,
+                               tr_panel_rgba_make(1.0, 1.0, 1.0, pal->is_light ? 0.85 : 0.08));
 }
 
 void tr_panel_draw_hline(const tr_gfx_t *g, cairo_t *cr,
@@ -144,11 +160,11 @@ void tr_panel_draw_text_box(const tr_gfx_t *g, cairo_t *cr, const char *text,
 
         int pw = 0, ph = 0;
         g->pango_layout_get_pixel_size(layout, &pw, &ph);
-        double ty = y + (h - (double)ph) * 0.5;
+        double ty = floor(y + (h - (double)ph) * 0.5 + 0.5);
 
         g->save(cr);
         tr_panel_set_color(g, cr, color);
-        g->move_to(cr, x, ty);
+        g->move_to(cr, floor(x + 0.5), ty);
         g->pango_cairo_show_layout(cr, layout);
         g->restore(cr);
 
@@ -171,9 +187,9 @@ void tr_panel_draw_text_box(const tr_gfx_t *g, cairo_t *cr, const char *text,
         } else if (st->align == TR_PANGO_ALIGN_RIGHT) {
             tx = x + w - ext.x_advance;
         }
-        double ty = y + (h + st->size_px * 0.72) * 0.5;
+        double ty = floor(y + (h + st->size_px * 0.72) * 0.5 + 0.5);
         tr_panel_set_color(g, cr, color);
-        g->move_to(cr, tx, ty);
+        g->move_to(cr, floor(tx + 0.5), ty);
         g->show_text(cr, text);
         g->restore(cr);
     }
@@ -434,17 +450,22 @@ static void path_one_corner_rect(const tr_gfx_t *g, cairo_t *cr,
 void tr_panel_draw_qr_badge(const tr_gfx_t *g, cairo_t *cr, tr_rect_t badge,
                             const uint8_t qr_buf[MINIQR_BUF_LEN], bool qr_valid,
                             bool hovered, const tr_palette_t *pal) {
-    tr_rgba_t badge_bg = tr_panel_rgba_make(1.0, 1.0, 1.0, 1.0);
-    tr_rgba_t badge_border = hovered ? pal->accent
-                                     : (pal->is_light ? pal->border : tr_panel_rgba_make(1.0, 1.0, 1.0, 0.12));
-    tr_panel_fill_stroke_rounded_rect(g, cr, badge.x, badge.y, badge.w, badge.h, 8.0,
-                                      badge_bg, badge_border, hovered ? 1.5 : 1.0);
+    if (!pal->is_light) {
+        tr_rgba_t badge_bg = tr_panel_rgba_make(1.0, 1.0, 1.0, 1.0);
+        tr_rgba_t badge_border = hovered ? pal->accent : tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0);
+        tr_panel_fill_stroke_rounded_rect(g, cr, badge.x, badge.y, badge.w, badge.h, 8.0,
+                                          badge_bg, badge_border, hovered ? 1.5 : 0.0);
+    } else if (hovered) {
+        tr_panel_fill_stroke_rounded_rect(g, cr, badge.x - 2.0, badge.y - 2.0,
+                                          badge.w + 4.0, badge.h + 4.0, 8.0,
+                                          tr_panel_rgba_make(0.0, 0.0, 0.0, 0.0), pal->accent, 1.5);
+    }
 
     if (!qr_valid) return;
     int n = miniqr_getSize(qr_buf);
     if (n < 21) return;
 
-    double inset = 5.0;
+    double inset = pal->is_light ? 0.0 : 4.0;
     double avail = badge.w - inset * 2.0;
     double m = avail / (double)n;
     double qx = badge.x + inset;
@@ -524,7 +545,7 @@ void tr_panel_draw_share_action_btn(const tr_gfx_t *g, cairo_t *cr, tr_rect_t r,
                  : hot    ? pal->accent_hover
                           : pal->accent;
     tr_rgba_t fg = copied ? tr_panel_pick_wcag_button_fg(pal->emerald) : pal->accent_fg;
-    tr_panel_fill_stroke_rounded_rect(g, cr, r.x, r.y, r.w, r.h, 8.0, bg, tr_panel_rgba_make(0, 0, 0, 0), 0.0);
+    tr_panel_draw_primary_btn_chrome(g, cr, r, 8.0, bg, pal);
     const char *label = ready ? (copied ? "Copied" : "Copy Link")
                       : (has_ai_cli ? "Fix with AI" : "Copy Prompt for AI");
     if (ready) {

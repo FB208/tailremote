@@ -6,12 +6,14 @@
 #include "Json.h"
 #include <algorithm>
 #include <cctype>
+#include <condition_variable>
 #include <cstdio>
 #include <cwchar>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <vector>
 
 namespace tv::updater {
 namespace detail {
@@ -252,7 +254,9 @@ CheckResult checkForUpdates(const std::string& resolvedLang, bool manual,
 
 struct RemoteManager::Impl {
     mutable std::mutex mutex;
+    std::condition_variable callbackCv;
     StateCallback onStateChanged;
+    int activeCallbacks = 0;
     RemoteSnapshot state;
     std::optional<UpdateInfo> lastAvailable;
     bool checking = false;
@@ -262,22 +266,54 @@ struct RemoteManager::Impl {
         state.current = currentVersion();
     }
 
-    void notify(const RemoteSnapshot& snap, const StateCallback& cb) const {
-        if (cb) cb(snap);
+    void notify(const RemoteSnapshot& snap) {
+        StateCallback cb;
+        {
+            std::lock_guard lock(mutex);
+            if (!onStateChanged) return;
+            cb = onStateChanged;
+            ++activeCallbacks;
+        }
+        auto& active = activeNotifyStack();
+        active.push_back(this);
+        struct Guard {
+            Impl* self;
+            ~Guard() {
+                auto& s = activeNotifyStack();
+                for (auto it = s.rbegin(); it != s.rend(); ++it) {
+                    if (*it == self) {
+                        s.erase(std::next(it).base());
+                        break;
+                    }
+                }
+                std::lock_guard lock(self->mutex);
+                --self->activeCallbacks;
+                self->callbackCv.notify_all();
+            }
+        } guard{this};
+        cb(snap);
+    }
+
+    static std::vector<const Impl*>& activeNotifyStack() {
+        thread_local std::vector<const Impl*> stack;
+        return stack;
     }
 };
 
 RemoteManager::RemoteManager() : impl_(std::make_shared<Impl>()) {}
 RemoteManager::~RemoteManager() {
-    if (impl_) {
-        std::lock_guard lock(impl_->mutex);
-        impl_->onStateChanged = nullptr;
-    }
+    if (impl_) setOnStateChanged(nullptr);
 }
 
 void RemoteManager::setOnStateChanged(StateCallback cb) {
-    std::lock_guard lock(impl_->mutex);
+    std::unique_lock lock(impl_->mutex);
     impl_->onStateChanged = std::move(cb);
+    if (!impl_->onStateChanged) {
+        for (const Impl* p : Impl::activeNotifyStack()) {
+            if (p == impl_.get()) return;
+        }
+        impl_->callbackCv.wait(lock, [&] { return impl_->activeCallbacks == 0; });
+    }
 }
 
 RemoteSnapshot RemoteManager::snapshot() const {
@@ -315,7 +351,6 @@ void RemoteManager::checkAsync(const std::string& resolvedLang, const std::strin
         auto impl = weak.lock();
         if (!impl) return;
         RemoteSnapshot snap;
-        StateCallback cb;
         bool changed = false;
         {
             std::lock_guard lock(impl->mutex);
@@ -347,9 +382,8 @@ void RemoteManager::checkAsync(const std::string& resolvedLang, const std::strin
                 changed = true;
             }
             snap = impl->state;
-            cb = impl->onStateChanged;
         }
-        if (changed) impl->notify(snap, cb);
+        if (changed) impl->notify(snap);
     }).detach();
 }
 
@@ -361,7 +395,6 @@ CheckResult RemoteManager::checkNow(const std::string& resolvedLang, bool manual
     }
     auto res = checkForUpdates(resolvedLang, manual, skippedVersion);
     RemoteSnapshot snap;
-    StateCallback cb;
     bool changed = false;
     {
         std::lock_guard lock(impl_->mutex);
@@ -391,9 +424,8 @@ CheckResult RemoteManager::checkNow(const std::string& resolvedLang, bool manual
             }
         }
         snap = impl_->state;
-        cb = impl_->onStateChanged;
     }
-    if (changed) impl_->notify(snap, cb);
+    if (changed) impl_->notify(snap);
     return res;
 }
 
@@ -430,7 +462,6 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
 
     UpdateInfo release;
     RemoteSnapshot snap;
-    StateCallback cb;
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->state.phase == RemotePhase::Downloading ||
@@ -449,9 +480,8 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
         impl_->state.progress = 0.0;
         impl_->state.error.clear();
         snap = impl_->state;
-        cb = impl_->onStateChanged;
     }
-    impl_->notify(snap, cb);
+    impl_->notify(snap);
 
     std::weak_ptr<Impl> weak = impl_;
     std::thread([weak, release, relaunchPanel, panelPid] {
@@ -459,16 +489,14 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
             auto impl = weak.lock();
             if (!impl) return;
             RemoteSnapshot s;
-            StateCallback callback;
             {
                 std::lock_guard lock(impl->mutex);
                 impl->state.phase = phase;
                 impl->state.progress = progress;
                 impl->state.error = err;
                 s = impl->state;
-                callback = impl->onStateChanged;
             }
-            impl->notify(s, callback);
+            impl->notify(s);
         };
 
         auto res = downloadAndApplyUpdate(
@@ -490,15 +518,13 @@ bool RemoteManager::installAvailable(bool relaunchPanel,
                 auto impl = weak.lock();
                 if (!impl) return;
                 RemoteSnapshot s;
-                StateCallback callback;
                 {
                     std::lock_guard lock(impl->mutex);
                     if (impl->state.phase != RemotePhase::Downloading) return;
                     impl->state.progress = std::clamp(progress, 0.0, 1.0);
                     s = impl->state;
-                    callback = impl->onStateChanged;
                 }
-                impl->notify(s, callback);
+                impl->notify(s);
             });
 
         if (!res.ok) {

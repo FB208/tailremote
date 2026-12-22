@@ -9,12 +9,8 @@ on:
       - 'scripts/minify-web.py'
       - 'scripts/minify_web_assets.py'
       - 'tests/*.test.mjs'
-      - 'tests/clipboard-harness.mjs'
-      - 'tests/input-harness.mjs'
       - 'tests/web_smoke.py'
-      - 'tests/e2e/smoke/cdp.py'
-      - 'tests/e2e/smoke/web_harness.py'
-      - 'tests/e2e/smoke/__init__.py'
+      - 'tests/e2e/smoke/*'
       - 'tests/linux/test_tailhttp_contract.py'
       - 'tests/macos/test_release_contract.py'
       - 'tailrtc/**'
@@ -100,7 +96,7 @@ jobs:
                 linux=true
                 macos=true
                 ;;
-              tests/*.test.mjs|tests/clipboard-harness.mjs|tests/input-harness.mjs|tests/web_smoke.py|tests/e2e/smoke/*)
+              tests/*.test.mjs|tests/web_smoke.py|tests/e2e/smoke/*)
                 web=true
                 ;;
               tailrtc/*)
@@ -189,8 +185,8 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            cmake ninja pkgconf wayland wayland-protocols libpipewire \
-            curl openssl bzip2 tar python
+            cmake ninja pkgconf wayland wayland-protocols libpipewire libei \
+            curl openssl bzip2 tar python x264 openh264
 
       - name: Build and test Linux host
         run: |
@@ -208,9 +204,53 @@ jobs:
             -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-linux-asan --parallel --target \
-            test_proc test_tailhttp_guards test_wol test_capture_fit test_input_keymap test_input_xkb test_transfer_pacer test_update_check test_panel_browser test_local_auth test_serve_error_log test_tailscale test_tailscale_proxy_peer test_transfer_sanitize test_vaapi_hevc_geom test_vdisp_lifecycle
+            tailremote test_proc test_tailhttp_guards test_wol test_input_xkb test_update_check test_local_auth test_serve_error_log test_tailscale test_tailscale_proxy_peer test_transfer_sanitize test_vaapi_hevc_geom test_encoder_sw test_portal_pipewire test_sway_displays test_peers_auth test_mdns
           ctest --test-dir build-linux-asan --output-on-failure \
-            -R "^(test_proc|test_tailhttp_guards|test_wol|test_capture_fit|test_input_keymap|test_input_xkb|test_transfer_pacer|test_update_check|test_panel_browser|test_local_auth|test_serve_error_log|test_tailscale|test_tailscale_proxy_peer|test_transfer_sanitize|test_vaapi_hevc_geom|test_vdisp_lifecycle)$"
+            -R "^(test_proc|test_tailhttp_guards|test_wol|test_input_xkb|test_update_check|test_local_auth|test_serve_error_log|test_tailscale|test_tailscale_proxy_peer|test_transfer_sanitize|test_vaapi_hevc_geom|test_encoder_sw|test_portal_pipewire|test_sway_displays|test_peers_auth|test_mdns)$"
+
+  build-linux-deb:
+    name: Linux Host Build, Tests & .deb (${{ matrix.arch }})
+    needs: changes
+    if: needs.changes.outputs.linux == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Debian/Ubuntu build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libwayland-dev wayland-protocols libpipewire-0.3-dev \
+            libssl-dev libsystemd-dev libei-dev libx264-dev libopenh264-7 \
+            libxkbcommon0 python3 dpkg-dev binutils
+
+      - name: Build and test Linux host
+        run: |
+          cmake -S linux -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux --parallel
+          ctest --test-dir build-linux --output-on-failure
+
+      - name: Package and verify .deb
+        run: |
+          ldd build-linux/tailremote
+          ./linux/packaging/deb/build-deb.sh \
+            --binary build-linux/tailremote \
+            --version 0.0.0-ci \
+            --arch "${{ matrix.arch }}" \
+            --out-dir dist
+          DEB="dist/tailremote_0.0.0-ci_${{ matrix.arch }}.deb"
+          dpkg-deb --info "$DEB"
+          dpkg-deb --contents "$DEB"
 
   macos-tests:
     name: macOS HostHTTPServerTests

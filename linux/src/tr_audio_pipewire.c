@@ -1,5 +1,6 @@
 #include "tr_audio.h"
 #include "TailOpus.h"
+#include "tailrtc.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -19,7 +20,7 @@ enum {
     TR_AUDIO_CHANNELS    = 2,
     TR_AUDIO_FRAME_SIZE  = 960, /* 20 ms at 48 kHz */
     TR_AUDIO_BITRATE_BPS = 128000,
-    TR_AUDIO_MAX_PACKET  = 1500,
+    TR_AUDIO_MAX_PACKET  = TAILRTC_AUDIO_MAX_PAYLOAD,
 };
 
 struct tr_audio {

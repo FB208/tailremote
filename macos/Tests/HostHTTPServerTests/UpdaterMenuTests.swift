@@ -477,4 +477,63 @@ final class UpdaterMenuTests: XCTestCase {
         delegate.menuNeedsUpdate(menu)
         XCTAssertFalse(menu.items.contains { $0.title == AppLanguage.t("menu.checkUpdates") || $0.title.contains(version) })
     }
+
+    func testArm64XzOTASelectedOnMacOS14PlusAndFallsBackToZipOnMacOS13() throws {
+        let zipURL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64.zip"
+        let zipSha = String(repeating: "a", count: 64)
+        let xzURL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64.tar.xz"
+        let xzSha = String(repeating: "b", count: 64)
+        let xzArm64URL = "https://updates.tailremote.com/downloads/TailRemote-2.4.0-arm64-bcj.tar.xz"
+        let xzArm64Sha = String(repeating: "c", count: 64)
+
+        let arm64OnlyPayload: [String: Any] = [
+            "version": "2.4.0",
+            "notes": "Test release notes",
+            "platforms": [
+                "macos": [
+                    "version": "2.4.0",
+                    "url": zipURL,
+                    "sha256": zipSha,
+                    "xzArm64Url": xzArm64URL,
+                    "xzArm64Sha256": xzArm64Sha,
+                ],
+            ],
+        ]
+        let arm64Manifest = try UpdateManifest(data: JSONSerialization.data(withJSONObject: arm64OnlyPayload))
+        let installed = try XCTUnwrap(InstalledAppBundle.resolve(executableURL: defaultExecutableURL))
+
+        let macOS13 = OperatingSystemVersion(majorVersion: 13, minorVersion: 6, patchVersion: 9)
+        let macOS14 = OperatingSystemVersion(majorVersion: 14, minorVersion: 0, patchVersion: 0)
+        let macOS15 = OperatingSystemVersion(majorVersion: 15, minorVersion: 2, patchVersion: 0)
+
+        XCTAssertFalse(AppUpdater.supportsArm64XzOTA(osVersion: macOS13))
+        XCTAssertTrue(AppUpdater.supportsArm64XzOTA(osVersion: macOS14))
+        XCTAssertTrue(AppUpdater.supportsArm64XzOTA(osVersion: macOS15))
+
+        let release13 = try XCTUnwrap(updater.release(from: arm64Manifest, installed: installed, osVersion: macOS13))
+        XCTAssertEqual(release13.urls.map(\.absoluteString), [zipURL])
+        XCTAssertEqual(release13.sha256, zipSha)
+
+        let release14 = try XCTUnwrap(updater.release(from: arm64Manifest, installed: installed, osVersion: macOS14))
+        XCTAssertEqual(release14.urls.map(\.absoluteString), [xzArm64URL])
+        XCTAssertEqual(release14.sha256, xzArm64Sha)
+
+        let legacyXzPayload: [String: Any] = [
+            "version": "2.4.0",
+            "notes": "Test release notes",
+            "platforms": [
+                "macos": [
+                    "version": "2.4.0",
+                    "url": zipURL,
+                    "sha256": zipSha,
+                    "xzUrl": xzURL,
+                    "xzSha256": xzSha,
+                ],
+            ],
+        ]
+        let legacyManifest = try UpdateManifest(data: JSONSerialization.data(withJSONObject: legacyXzPayload))
+        let legacy13 = try XCTUnwrap(updater.release(from: legacyManifest, installed: installed, osVersion: macOS13))
+        XCTAssertEqual(legacy13.urls.map(\.absoluteString), [xzURL])
+        XCTAssertEqual(legacy13.sha256, xzSha)
+    }
 }

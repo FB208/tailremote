@@ -13,6 +13,9 @@
 
 namespace tv {
 Desktop::~Desktop() {
+    cachedSrcSrv_.Reset();
+    cachedSrcTex_.Reset();
+    cachedSrcFormat_ = DXGI_FORMAT_UNKNOWN;
     releaseSoftwareGdi();
 }
 

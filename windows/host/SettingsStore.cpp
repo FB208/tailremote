@@ -343,24 +343,7 @@ JsonDoc read() {
     return JsonDoc::parse("{}");
 }
 
-bool update(const std::function<void(MutJsonVal)>& mutate, std::string* err) {
-    std::lock_guard lock(gSettingsMutex);
-    auto path = resolveSettingsPath();
-    if (path.empty()) {
-        if (err) *err = "Could not resolve settings directory";
-        return false;
-    }
-    auto parent = fs::parentPath(path);
-    if (isPathReparsePoint(parent) || isPathReparsePoint(path)) {
-        if (err) *err = "Invalid settings path";
-        return false;
-    }
-    if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path)) {
-        if (err) *err = "Could not secure settings directory";
-        return false;
-    }
-    auto doc = MutJsonDoc::parseObjectOrEmpty(readSettingsBytes(path));
-    mutate(doc.root());
+bool writeAtomicNoReparse(const std::wstring& path, std::string_view payload, const char* label, std::string* err) {
     std::wstring tmp;
     HANDLE f = INVALID_HANDLE_VALUE;
     static std::atomic<uint64_t> tmpSeq{0};
@@ -380,7 +363,7 @@ bool update(const std::function<void(MutJsonVal)>& mutate, std::string* err) {
         if (GetLastError() != ERROR_FILE_EXISTS) break;
     }
     if (f == INVALID_HANDLE_VALUE) {
-        if (err) *err = "Could not write settings file";
+        if (err) *err = std::string("Could not create temporary ") + label;
         return false;
     }
     {
@@ -389,11 +372,9 @@ bool update(const std::function<void(MutJsonVal)>& mutate, std::string* err) {
             (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
             CloseHandle(f);
             fs::removePath(tmp);
-            if (err) *err = "Invalid temporary settings file";
+            if (err) *err = std::string("Invalid temporary ") + label;
             return false;
         }
-        std::string payload = doc.dump(true);
-        payload.push_back('\n');
         size_t done = 0;
         bool ok = true;
         while (done < payload.size()) {
@@ -411,18 +392,44 @@ bool update(const std::function<void(MutJsonVal)>& mutate, std::string* err) {
         CloseHandle(f);
         if (!ok) {
             fs::removePath(tmp);
-            if (err) *err = "Could not flush settings file";
+            if (err) *err = std::string("Could not write ") + label;
             return false;
         }
     }
     if (isPathReparsePoint(path)) {
         fs::removePath(tmp);
-        if (err) *err = "Invalid settings path";
+        if (err) *err = std::string("Invalid ") + label + " path";
         return false;
     }
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         fs::removePath(tmp);
-        if (err) *err = "Could not replace settings file";
+        if (err) *err = std::string("Could not replace ") + label;
+        return false;
+    }
+    return true;
+}
+
+bool update(const std::function<void(MutJsonVal)>& mutate, std::string* err) {
+    std::lock_guard lock(gSettingsMutex);
+    auto path = resolveSettingsPath();
+    if (path.empty()) {
+        if (err) *err = "Could not resolve settings directory";
+        return false;
+    }
+    auto parent = fs::parentPath(path);
+    if (isPathReparsePoint(parent) || isPathReparsePoint(path)) {
+        if (err) *err = "Invalid settings path";
+        return false;
+    }
+    if (!createPrivateDirectory(parent) || !ensurePrivateMachineDirAcl(parent, path)) {
+        if (err) *err = "Could not secure settings directory";
+        return false;
+    }
+    auto doc = MutJsonDoc::parseObjectOrEmpty(readSettingsBytes(path));
+    mutate(doc.root());
+    std::string payload = doc.dump(true);
+    payload.push_back('\n');
+    if (!writeAtomicNoReparse(path, payload, "settings file", err)) {
         return false;
     }
     if (!securePathHandle(path, false)) {
@@ -493,66 +500,9 @@ bool writeLocalKey(std::string_view key, const std::wstring& pathOverride, std::
         }
     }
 
-    std::wstring tmp;
-    HANDLE f = INVALID_HANDLE_VALUE;
-    static std::atomic<uint64_t> keyTmpSeq{0};
-    for (int attempt = 0; attempt < 8; ++attempt) {
-        const uint64_t seq = keyTmpSeq.fetch_add(1, std::memory_order_relaxed);
-        tmp = path + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
-              std::to_wstring(GetCurrentThreadId()) + L"." + std::to_wstring(seq) + L".tmp";
-        f = CreateFileW(
-            tmp.c_str(),
-            GENERIC_WRITE,
-            0,
-            nullptr,
-            CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            nullptr);
-        if (f != INVALID_HANDLE_VALUE) break;
-        if (GetLastError() != ERROR_FILE_EXISTS) break;
-    }
-    if (f == INVALID_HANDLE_VALUE) {
-        if (err) *err = "Could not create temporary local key file";
-        return false;
-    }
-    {
-        BY_HANDLE_FILE_INFORMATION info{};
-        if (!GetFileInformationByHandle(f, &info) ||
-            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
-            CloseHandle(f);
-            fs::removePath(tmp);
-            if (err) *err = "Invalid temporary local key file";
-            return false;
-        }
-        std::string payload(key);
-        payload.push_back('\n');
-        size_t done = 0;
-        bool ok = true;
-        while (done < payload.size()) {
-            DWORD written = 0;
-            DWORD want = static_cast<DWORD>(payload.size() - done);
-            if (!WriteFile(f, payload.data() + done, want, &written, nullptr) || written == 0) {
-                ok = false;
-                break;
-            }
-            done += written;
-        }
-        if (ok) FlushFileBuffers(f);
-        CloseHandle(f);
-        if (!ok) {
-            fs::removePath(tmp);
-            if (err) *err = "Could not write local key file";
-            return false;
-        }
-    }
-    if (isPathReparsePoint(path)) {
-        fs::removePath(tmp);
-        if (err) *err = "Invalid local key path";
-        return false;
-    }
-    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        fs::removePath(tmp);
-        if (err) *err = "Could not replace local key file";
+    std::string payload(key);
+    payload.push_back('\n');
+    if (!writeAtomicNoReparse(path, payload, "local key file", err)) {
         return false;
     }
     if (useDefaultDir && !securePathHandle(path, false, true)) {

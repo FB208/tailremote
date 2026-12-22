@@ -1,6 +1,7 @@
 #pragma once
 #include "Model.h"
 #include "I18n.h"
+#include "RenderTargetPolicy.h"
 #include "updater/Updater.h"
 #include "VirtualDisplay.h"
 #include <windowsx.h>
@@ -91,6 +92,7 @@ struct ThemeState {
     ComPtr<ID2D1Factory> d2dFactory;
     ComPtr<ID2D1DCRenderTarget> d2dRT;
     ComPtr<ID2D1HwndRenderTarget> hwndRT;
+    PanelRenderTargetPolicy renderTargetPolicy{};
     ID2D1RenderTarget *drawingTarget() const {
         return drawingPanel ? static_cast<ID2D1RenderTarget *>(hwndRT.Get()) : d2dRT.Get();
     }

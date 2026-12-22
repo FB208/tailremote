@@ -2,6 +2,7 @@
 
 #include "tr_omarchy.h"
 #include "tr_panel_state.h"
+#include "tr_panel_theme.h"
 
 struct wl_shm;
 
@@ -43,6 +44,7 @@ enum {
     TR_PANGO_ALIGN_LEFT = 0,
     TR_PANGO_ALIGN_CENTER = 1,
     TR_PANGO_ALIGN_RIGHT = 2,
+    TR_PANGO_WRAP_WORD_CHAR = 2,
 };
 
 struct wl_cursor_theme;
@@ -83,6 +85,10 @@ typedef struct {
     void (*translate)(cairo_t *cr, double tx, double ty);
     void (*set_source_rgba)(cairo_t *cr, double r, double g, double b, double a);
     void (*set_source_rgb)(cairo_t *cr, double r, double g, double b);
+    cairo_pattern_t *(*pattern_create_linear)(double x0, double y0, double x1, double y1);
+    void (*pattern_add_color_stop_rgba)(cairo_pattern_t *pat, double offset, double r, double g, double b, double a);
+    void (*set_source)(cairo_t *cr, cairo_pattern_t *source);
+    void (*pattern_destroy)(cairo_pattern_t *pat);
     void (*set_line_width)(cairo_t *cr, double width);
     void (*set_line_cap)(cairo_t *cr, int cap);
     void (*set_line_join)(cairo_t *cr, int join);
@@ -115,6 +121,7 @@ typedef struct {
     void (*pango_layout_set_font_description)(PangoLayout *layout, const PangoFontDescription *desc);
     void (*pango_layout_set_text)(PangoLayout *layout, const char *text, int length);
     void (*pango_layout_set_width)(PangoLayout *layout, int width);
+    void (*pango_layout_set_wrap)(PangoLayout *layout, int wrap);
     void (*pango_layout_set_ellipsize)(PangoLayout *layout, int ellipsize);
     void (*pango_layout_set_alignment)(PangoLayout *layout, int alignment);
     void (*pango_layout_set_single_paragraph_mode)(PangoLayout *layout, int setting);
@@ -182,6 +189,7 @@ enum {
     TR_PANEL_DEFAULT_H = 532,
     TR_PANEL_MIN_H     = 448,
     TR_PANEL_MAX_H     = 680,
+    TR_SHADOW_PAD      = 34,
     TR_OUTER_MARGIN    = 18,
     TR_CARD_RADIUS     = 14,
     TR_CARD_PAD        = 16,
@@ -222,6 +230,10 @@ typedef enum {
     TR_HIT_PEER_ACTION, /* peer_index >= 0 */
     TR_HIT_PEER_NAME,   /* peer_index >= 0 */
     TR_HIT_PEER_ROW,    /* peer_index >= 0 */
+    TR_HIT_UPDATE_SHEET_BACKDROP,
+    TR_HIT_UPDATE_SHEET_CARD,
+    TR_HIT_UPDATE_SHEET_NOW,
+    TR_HIT_UPDATE_SHEET_LATER,
 } tr_hit_kind_t;
 
 typedef struct {
@@ -232,6 +244,10 @@ typedef struct {
 typedef struct {
     int width;
     int height;
+    double content_x;
+    double content_y;
+    double content_w;
+    double content_h;
     tr_rect_t header;
     tr_rect_t seg_track;
     tr_rect_t tab_tailscale;
@@ -258,6 +274,10 @@ typedef struct {
     tr_rect_t footer_version;
     tr_rect_t launch_login_hit;
     tr_rect_t launch_login_box;
+
+    tr_rect_t update_sheet_card;
+    tr_rect_t update_sheet_now_btn;
+    tr_rect_t update_sheet_later_btn;
 } tr_layout_t;
 
 typedef struct {
@@ -272,6 +292,8 @@ tr_rgba_t tr_panel_rgba_make(double r, double g, double b, double a);
 tr_rgba_t tr_panel_rgba_with_alpha(tr_rgba_t c, double a);
 tr_rgba_t tr_panel_pick_wcag_button_fg(tr_rgba_t button_bg);
 void tr_panel_build_palette(const tr_omarchy_theme_t *theme, tr_palette_t *p);
+int tr_panel_compute_shadow_pad(bool compositor_sized, bool server_decorations, bool is_omarchy_hypr);
+void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h);
 void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout_t *l);
 tr_rect_t tr_panel_peer_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
 tr_rect_t tr_panel_peer_action_btn_rect(const tr_rect_t *row);
@@ -330,8 +352,32 @@ void tr_panel_draw_share_action_btn(const tr_gfx_t *g, cairo_t *cr, tr_rect_t r,
                                     const tr_text_style_t *f_btn, const tr_palette_t *pal,
                                     bool ready, bool copied, bool has_ai_cli,
                                     bool hot, bool prs);
+void tr_panel_draw_window_shadow(const tr_gfx_t *g, cairo_t *cr,
+                                 double x, double y, double w, double h,
+                                 double radius, const tr_palette_t *pal);
+void tr_panel_fill_vgrad_rounded_rect(const tr_gfx_t *g, cairo_t *cr,
+                                      double x, double y, double w, double h, double r,
+                                      tr_rgba_t top, tr_rgba_t bot,
+                                      tr_rgba_t stroke, double stroke_w);
+void tr_panel_draw_top_specular(const tr_gfx_t *g, cairo_t *cr,
+                                double x, double y, double w, double h,
+                                double r, tr_rgba_t col);
+void tr_panel_draw_primary_btn_chrome(const tr_gfx_t *g, cairo_t *cr,
+                                      tr_rect_t r, double radius,
+                                      tr_rgba_t base_bg, const tr_palette_t *pal);
+void tr_panel_draw_seg_control_bg(const tr_gfx_t *g, cairo_t *cr,
+                                  tr_rect_t track, const tr_palette_t *pal);
+void tr_panel_draw_seg_active_pill(const tr_gfx_t *g, cairo_t *cr,
+                                   tr_rect_t pill, const tr_palette_t *pal);
+void tr_panel_draw_icon_update_arrow(const tr_gfx_t *g, cairo_t *cr,
+                                     double cx, double cy, double r,
+                                     tr_rgba_t circle_col, tr_rgba_t arrow_col);
+void tr_panel_draw_update_sheet(const tr_gfx_t *g, cairo_t *cr,
+                                const tr_layout_t *l, const tr_palette_t *pal,
+                                const tr_panel_state_t *st,
+                                tr_hit_t hovered, tr_hit_t pressed);
 
-void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
+void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,
                      tr_layout_t *l, const tr_palette_t *pal,
                      const tr_panel_state_t *st, double scroll_y,
                      tr_hit_t hovered, tr_hit_t pressed, int64_t now_ms);

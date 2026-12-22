@@ -15,6 +15,18 @@
 #include <mbedtls/md.h>
 #endif
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
+
+static void test_sleep_ms(unsigned ms)
+{
+#if defined(_WIN32)
+    Sleep(ms);
+#else
+    usleep(ms * 1000u);
+#endif
+}
 
 static void test_aes128_ctr(const uint8_t key[16],
                             const uint8_t iv_in[16],
@@ -251,6 +263,157 @@ static void test_fragmented_client_hello(int coalesced)
 
     tailrtc_dtls_destroy(client);
     tailrtc_dtls_destroy(server);
+}
+
+static int build_rtp_packet(uint8_t *buf, uint32_t ssrc, uint16_t seq, uint32_t ts,
+                            uint8_t csrc_count, int with_ext, const uint8_t *payload, size_t payload_len);
+
+static void test_dtls_dropped_flight_retransmit(void)
+{
+    tailrtc_dtls_t *client = tailrtc_dtls_create();
+    tailrtc_dtls_t *server = tailrtc_dtls_create();
+    CHECK(client != NULL && server != NULL);
+
+    pipe_q_t c_to_s, s_to_c;
+    memset(&c_to_s, 0, sizeof(c_to_s));
+    memset(&s_to_c, 0, sizeof(s_to_c));
+
+    CHECK(tailrtc_dtls_start(client, 0, tailrtc_dtls_fingerprint(server), q_push, &c_to_s) == 0);
+    CHECK(tailrtc_dtls_start(server, 1, tailrtc_dtls_fingerprint(client), q_push, &s_to_c) == 0);
+
+    tailrtc_srtp_keys_t client_keys, server_keys;
+    memset(&client_keys, 0, sizeof(client_keys));
+    memset(&server_keys, 0, sizeof(server_keys));
+
+    /* Emit and drop the first client flight */
+    CHECK(tailrtc_dtls_tick(client, &client_keys) >= 0);
+    CHECK(c_to_s.head > 0);
+    c_to_s.tail = c_to_s.head;
+
+    /* Pump tailrtc_dtls_tick() past the retransmit timer until client retransmits */
+    uint64_t deadline = tailrtc_now_ms() + 4000ULL;
+    while (tailrtc_now_ms() < deadline && c_to_s.tail == c_to_s.head) {
+        test_sleep_ms(20u);
+        int trc = tailrtc_dtls_tick(client, &client_keys);
+        CHECK(trc >= 0);
+    }
+    CHECK(c_to_s.tail < c_to_s.head);
+
+    int client_done = 0, server_done = 0;
+    deadline = tailrtc_now_ms() + 4000ULL;
+    while (tailrtc_now_ms() < deadline && !(client_done && server_done)) {
+        int progressed = 0;
+        while (c_to_s.tail < c_to_s.head) {
+            int idx = c_to_s.tail++ % 32;
+            int r = tailrtc_dtls_feed_packet(server, c_to_s.pkts[idx], c_to_s.lens[idx], &server_keys);
+            CHECK(r >= 0);
+            if (r == 1) server_done = 1;
+            progressed = 1;
+        }
+        while (s_to_c.tail < s_to_c.head) {
+            int idx = s_to_c.tail++ % 32;
+            int r = tailrtc_dtls_feed_packet(client, s_to_c.pkts[idx], s_to_c.lens[idx], &client_keys);
+            CHECK(r >= 0);
+            if (r == 1) client_done = 1;
+            progressed = 1;
+        }
+        if (!client_done) {
+            int r = tailrtc_dtls_tick(client, &client_keys);
+            CHECK(r >= 0);
+            if (r == 1) client_done = 1;
+        }
+        if (!server_done) {
+            int r = tailrtc_dtls_tick(server, &server_keys);
+            CHECK(r >= 0);
+            if (r == 1) server_done = 1;
+        }
+        if (!progressed && !(client_done && server_done)) {
+            test_sleep_ms(10u);
+        }
+    }
+
+    CHECK(client_done == 1 && server_done == 1);
+    CHECK(tailrtc_dtls_is_connected(client) == 1 && tailrtc_dtls_is_connected(server) == 1);
+    CHECK(client_keys.local_key_len == 30 && server_keys.remote_key_len == 30);
+    CHECK(memcmp(client_keys.local_key, server_keys.remote_key, 30) == 0);
+    CHECK(memcmp(server_keys.local_key, client_keys.remote_key, 30) == 0);
+
+    tailrtc_srtp_t *s_tx = tailrtc_srtp_create(&server_keys);
+    tailrtc_srtp_t *c_rx = tailrtc_srtp_create(&client_keys);
+    CHECK(s_tx != NULL && c_rx != NULL);
+
+    uint8_t rtp[128];
+    const uint8_t pay[] = "dtls-retransmit-srtp";
+    int rtp_len = build_rtp_packet(rtp, 0x55667788u, 7u, 90000u, 0, 0, pay, sizeof(pay));
+    CHECK(tailrtc_srtp_protect_rtp(s_tx, rtp, &rtp_len, (int)sizeof(rtp)) == 0);
+    CHECK(tailrtc_srtp_unprotect_rtp(c_rx, rtp, &rtp_len) == 0);
+    CHECK(rtp_len == 12 + (int)sizeof(pay) && memcmp(rtp + 12, pay, sizeof(pay)) == 0);
+
+    uint8_t rtcp[64];
+    memset(rtcp, 0, sizeof(rtcp));
+    rtcp[0] = 0x80u; rtcp[1] = 200u; rtcp[3] = 6u;
+    rtcp[4] = 0x55u; rtcp[5] = 0x66u; rtcp[6] = 0x77u; rtcp[7] = 0x88u;
+    int rtcp_len = 28;
+    CHECK(tailrtc_srtp_protect_rtcp(s_tx, rtcp, &rtcp_len, (int)sizeof(rtcp)) == 0);
+    CHECK(tailrtc_srtp_unprotect_rtcp(c_rx, rtcp, &rtcp_len) == 0);
+    CHECK(rtcp_len == 28 && rtcp[1] == 200u);
+
+    tailrtc_srtp_destroy(s_tx);
+    tailrtc_srtp_destroy(c_rx);
+    tailrtc_dtls_destroy(client);
+    tailrtc_dtls_destroy(server);
+}
+
+static void test_aes128_ctr_chunked_unaligned_4096(void)
+{
+    uint8_t key[16], iv[16], plain[4096], out_single[4096], out_chunked[4096], out_dec[4096];
+    for (size_t i = 0; i < 16u; i++) {
+        key[i] = (uint8_t)(0x11u * (i + 1u));
+        iv[i] = (uint8_t)(0xA0u + i);
+    }
+    for (size_t i = 0; i < sizeof(plain); i++) {
+        plain[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+    }
+    const size_t chunks[3] = {7u, 1600u, 2489u};
+    CHECK(chunks[0] + chunks[1] + chunks[2] == sizeof(plain));
+
+    test_aes128_ctr(key, iv, plain, out_single, sizeof(plain));
+
+#if defined(TAILRTC_CRYPTO_OPENSSL)
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    CHECK(ctx != NULL);
+    CHECK(EVP_EncryptInit_ex2(ctx, EVP_aes_128_ctr(), key, iv, NULL) == 1);
+    size_t off = 0;
+    for (int i = 0; i < 3; i++) {
+        int outl = 0;
+        CHECK(EVP_EncryptUpdate(ctx, out_chunked + off, &outl, plain + off, (int)chunks[i]) == 1);
+        CHECK(outl == (int)chunks[i]);
+        off += chunks[i];
+    }
+    EVP_CIPHER_CTX_free(ctx);
+#else
+    mbedtls_aes_context aes;
+    mbedtls_aes_init(&aes);
+    CHECK(mbedtls_aes_setkey_enc(&aes, key, 128) == 0);
+    uint8_t iv_s[16], iv_c[16], sb_s[16] = {0}, sb_c[16] = {0};
+    memcpy(iv_s, iv, sizeof(iv_s));
+    memcpy(iv_c, iv, sizeof(iv_c));
+    size_t nc_s = 0, nc_c = 0;
+    CHECK(mbedtls_aes_crypt_ctr(&aes, sizeof(plain), &nc_s, iv_s, sb_s, plain, out_single) == 0);
+    size_t off = 0;
+    for (int i = 0; i < 3; i++) {
+        CHECK(mbedtls_aes_crypt_ctr(&aes, chunks[i], &nc_c, iv_c, sb_c,
+                                    plain + off, out_chunked + off) == 0);
+        off += chunks[i];
+    }
+    CHECK(nc_c == nc_s && nc_c == 0u);
+    CHECK(memcmp(iv_c, iv_s, sizeof(iv_s)) == 0);
+    mbedtls_aes_free(&aes);
+#endif
+
+    CHECK(memcmp(out_single, out_chunked, sizeof(plain)) == 0);
+    test_aes128_ctr(key, iv, out_chunked, out_dec, sizeof(plain));
+    CHECK(memcmp(out_dec, plain, sizeof(plain)) == 0);
 }
 
 static int build_rtp_packet(uint8_t *buf,
@@ -851,8 +1014,14 @@ int main(void)
     /* 6. RFC 3711 SRTP/SRTCP comprehensive edge cases */
     test_srtp_rfc3711_edge_cases(&server_keys, &client_keys);
 
+    /* 7. Dropped DTLS flight timeout retransmission + SRTP round-trip */
+    test_dtls_dropped_flight_retransmit();
+
+    /* 8. 4,096-byte chunked unaligned AES-CTR across batch boundary */
+    test_aes128_ctr_chunked_unaligned_4096();
+
 #if !defined(TAILRTC_CRYPTO_OPENSSL)
-    /* 7. P-256 keypair lifetime beyond 32 generated keypairs */
+    /* 9. P-256 keypair lifetime beyond 32 generated keypairs */
     test_p256_keypair_lifetime_beyond_32();
 #endif
 

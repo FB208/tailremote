@@ -10,6 +10,9 @@ struct UpdateManifest: Sendable {
         let xzUrls: [String]?
         let xzUrl: String?
         let xzSha256: String?
+        let xzArm64Urls: [String]?
+        let xzArm64Url: String?
+        let xzArm64Sha256: String?
 
         init?(dictionary dict: [String: Any]) {
             guard let sha256 = dict["sha256"] as? String else { return nil }
@@ -22,6 +25,10 @@ struct UpdateManifest: Sendable {
             self.xzUrl = (dict["xzUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawXzSha = (dict["xzSha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             self.xzSha256 = rawXzSha?.isEmpty == false ? rawXzSha : nil
+            self.xzArm64Urls = dict["xzArm64Urls"] as? [String]
+            self.xzArm64Url = (dict["xzArm64Url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawXzArm64Sha = (dict["xzArm64Sha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.xzArm64Sha256 = rawXzArm64Sha?.isEmpty == false ? rawXzArm64Sha : nil
         }
 
         var resolvedURLs: [URL] {
@@ -32,6 +39,22 @@ struct UpdateManifest: Sendable {
         var resolvedXzURLs: [URL] {
             let raw = (xzUrls?.isEmpty == false ? xzUrls! : (xzUrl.flatMap { $0.isEmpty ? nil : [$0] } ?? []))
             return raw.compactMap { URL(string: $0) }
+        }
+
+        var resolvedXzArm64URLs: [URL] {
+            let raw = (xzArm64Urls?.isEmpty == false ? xzArm64Urls! : (xzArm64Url.flatMap { $0.isEmpty ? nil : [$0] } ?? []))
+            return raw.compactMap { URL(string: $0) }
+        }
+
+        func preferredDownload(supportsArm64Xz: Bool) -> (urls: [URL], sha256: String)? {
+            if supportsArm64Xz, !resolvedXzArm64URLs.isEmpty, let sha = xzArm64Sha256 {
+                return (resolvedXzArm64URLs, sha.lowercased())
+            }
+            if !resolvedXzURLs.isEmpty, let sha = xzSha256 {
+                return (resolvedXzURLs, sha.lowercased())
+            }
+            guard !resolvedURLs.isEmpty else { return nil }
+            return (resolvedURLs, sha256.lowercased())
         }
     }
 

@@ -6,12 +6,15 @@
 #include "updater/Updater.h"
 #include "TailHTTP.h"
 #include "SmallContainers.h"
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace tv::host_detail {
 using Req = http::Request;
@@ -32,6 +35,7 @@ struct HostState {
     std::string localKey;
     std::wstring web;
     std::mutex mutex;
+    std::mutex displayModeMutex;
     Tailnet net;
     DirectConfig directCfg;
     std::string directError;
@@ -47,10 +51,39 @@ struct HostState {
     bool restorePending = false;
     std::optional<std::chrono::steady_clock::time_point> idleSince;
     std::function<bool(const Req&)> local;
+    std::function<bool(int, int)> tailscaleProxyVerifier;
     std::function<std::vector<Display>()> available;
 
     explicit HostState(std::wstring transferDir = {}) : transfer(std::move(transferDir)) {}
 };
+struct ProgressiveDiscovery {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool running = false;
+    bool finished = false;
+    std::vector<TailnetPeer> partial;
+    std::thread worker;
+};
+struct PeerNetworkInfo {
+    std::string peerId;
+    std::string networkPath;
+};
+// 查询指定连接端 IP 对应的 Tailscale 节点 ID 与活跃传输路径（直连 / 节点中继 / 官方 DERP）
+inline PeerNetworkInfo lookupPeerNetworkInfo(const std::vector<TailnetPeer>& peers, std::string_view owner) {
+    PeerNetworkInfo out;
+    for (const auto& peer : peers) {
+        for (const auto& ip : peer.ips) {
+            if (ip == owner) {
+                out.peerId = peer.id;
+                if (!peer.curAddr.empty()) out.networkPath = "direct";
+                else if (!peer.peerRelay.empty()) out.networkPath = "peer-relay:" + peer.peerRelay;
+                else if (!peer.relay.empty()) out.networkPath = "relay:" + peer.relay;
+                return out;
+            }
+        }
+    }
+    return out;
+}
 inline void recordSessionDiagLocked(HostState& state, const SessionDiag& d) {
     if (!d.error.empty()) {
         state.lastSessionError = d.error;
@@ -74,4 +107,6 @@ void registerDirectAuth(http::Server& srv, HostState& state);
 void expireAuthFailures(HostState& state);
 void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state);
 void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state);
+void registerPeersRoute(http::Server& server, HostState& state, ProgressiveDiscovery& progDisc,
+                        std::atomic<bool>& quitting, std::function<void()> onLocalRequest = {});
 } // namespace tv::host_detail

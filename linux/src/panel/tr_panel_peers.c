@@ -118,8 +118,8 @@ static size_t probe_peers_discover(atomic_bool *stop_flag,
         tr_panel_peer_t *dst = &out_peers[out_count++];
         memset(dst, 0, sizeof(*dst));
         snprintf(dst->id, sizeof(dst->id), "%s", m->ts_peer.id);
-        snprintf(dst->hostname, sizeof(dst->hostname), "%s",
-                 name[0] ? name : (m->ts_peer.hostname[0] ? m->ts_peer.hostname : m->ts_peer.dns));
+        tr_tailscale_resolve_peer_name(name, m->ts_peer.dns, m->ts_peer.hostname,
+                                       dst->hostname, sizeof(dst->hostname));
         snprintf(dst->dns, sizeof(dst->dns), "%s", m->ts_peer.dns);
         snprintf(dst->ipv4, sizeof(dst->ipv4), "%s", m->ts_peer.ipv4);
         snprintf(dst->ipv6, sizeof(dst->ipv6), "%s", m->ts_peer.ipv6);
@@ -146,6 +146,8 @@ static size_t probe_peers_discover(atomic_bool *stop_flag,
             snprintf(entry.id, sizeof(entry.id), "%s", dst->id);
             snprintf(entry.dns, sizeof(entry.dns), "%s", dst->dns);
             snprintf(entry.name, sizeof(entry.name), "%s", dst->hostname);
+            snprintf(entry.host_name, sizeof(entry.host_name), "%s",
+                     name[0] ? name : m->ts_peer.hostname);
             snprintf(entry.device_type, sizeof(entry.device_type), "%s",
                      dev_type[0] ? dev_type : "desktop");
             entry.updated_at = (int64_t)time(NULL);
@@ -213,8 +215,11 @@ static size_t probe_peers_discover(atomic_bool *stop_flag,
         tr_panel_peer_t *dst = &out_peers[out_count++];
         memset(dst, 0, sizeof(*dst));
         snprintf(dst->id, sizeof(dst->id), "%s", tp->id);
-        snprintf(dst->hostname, sizeof(dst->hostname), "%s",
-                 cached->name[0] ? cached->name : (tp->hostname[0] ? tp->hostname : tp->dns));
+        const char *raw_host = cached->host_name[0]
+            ? cached->host_name
+            : ((!tp->dns[0] && !tp->hostname[0]) ? cached->name : "");
+        tr_tailscale_resolve_peer_name(raw_host, tp->dns, tp->hostname,
+                                       dst->hostname, sizeof(dst->hostname));
         snprintf(dst->dns, sizeof(dst->dns), "%s", tp->dns);
         snprintf(dst->ipv4, sizeof(dst->ipv4), "%s", tp->ipv4);
         snprintf(dst->ipv6, sizeof(dst->ipv6), "%s", tp->ipv6);

@@ -2,7 +2,6 @@
 #include "TransferInternal.h"
 #include "media/DesktopSync.h"
 #include "I18n.h"
-#include "Json.h"
 #include "WinFs.h"
 #include <objbase.h>
 #include <shellapi.h>
@@ -406,6 +405,32 @@ bool wrapDibAsBmpBuffer(const BYTE* dib, size_t dibSize, std::vector<BYTE>& outB
     return true;
 }
 
+void appendLE16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void appendLE32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+void appendLE64(std::vector<uint8_t>& out, uint64_t v) {
+    appendLE32(out, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    appendLE32(out, static_cast<uint32_t>(v >> 32));
+}
+
+std::vector<uint8_t> makeClipboardRichFrame() {
+    return {0x15u};
+}
+
+// 构造被控端剪贴板图片就绪的单字节二进制通知帧（0x17）
+std::vector<uint8_t> makeClipboardImageFrame() {
+    return {0x17u};
+}
+
 } // namespace
 
 namespace transfer_detail {
@@ -762,7 +787,7 @@ bool Transfer::setClipboardFiles(const std::vector<std::string>& filenames, std:
     return true;
 }
 
-std::optional<std::string> Transfer::registerClipboardFiles(const std::vector<std::wstring>& paths) {
+std::optional<std::vector<uint8_t>> Transfer::registerClipboardFiles(const std::vector<std::wstring>& paths) {
     constexpr size_t kMaxClipboardExportFiles = 16;
     constexpr size_t kMaxDownloadEntries = 64;
     struct ExportedFile {
@@ -799,24 +824,25 @@ std::optional<std::string> Transfer::registerClipboardFiles(const std::vector<st
             downloads_.emplace_back(item.token, DownloadEntry{item.path, item.name});
         }
     }
-    auto doc = MutJsonDoc::object();
-    doc.root().set("type", "clipboard-file")
-              .set("name", exported[0].name)
-              .set("size", exported[0].size)
-              .set("token", exported[0].token);
-    if (exported.size() > 1) {
-        auto arr = doc.root().addArr("files");
-        for (const auto& item : exported) {
-            arr.pushObj()
-               .set("name", item.name)
-               .set("size", item.size)
-               .set("token", item.token);
-        }
+    const size_t count = std::min<size_t>(exported.size(), 32u);
+    std::vector<uint8_t> frame;
+    frame.reserve(3u + count * 64u);
+    frame.push_back(0x13u);
+    appendLE16(frame, static_cast<uint16_t>(count));
+    for (size_t i = 0; i < count; ++i) {
+        const auto& item = exported[i];
+        const size_t tokenLen = std::min<size_t>(item.token.size(), 0xFFFFu);
+        const size_t nameLen = std::min<size_t>(item.name.size(), 0xFFFFu);
+        appendLE64(frame, item.size);
+        appendLE16(frame, static_cast<uint16_t>(tokenLen));
+        frame.insert(frame.end(), item.token.data(), item.token.data() + tokenLen);
+        appendLE16(frame, static_cast<uint16_t>(nameLen));
+        frame.insert(frame.end(), item.name.data(), item.name.data() + nameLen);
     }
-    return doc.dump();
+    return frame;
 }
 
-std::optional<std::string> Transfer::pollClipboard() {
+std::optional<std::vector<uint8_t>> Transfer::pollClipboard() {
     {
         std::lock_guard lock(mutex_);
         if (GetClipboardSequenceNumber() == lastSeq_) return std::nullopt;
@@ -843,9 +869,7 @@ std::optional<std::string> Transfer::pollClipboard() {
         if (!dropPaths.empty()) {
             clip.reset();
             if (auto evt = registerClipboardFiles(dropPaths)) return evt;
-            auto doc = MutJsonDoc::object();
-            doc.root().set("type", "clipboard-rich");
-            return doc.dump();
+            return makeClipboardRichFrame();
         }
     }
 
@@ -908,9 +932,7 @@ std::optional<std::string> Transfer::pollClipboard() {
             std::lock_guard lock(mutex_);
             lastClipboardPng_ = std::move(extractedPng);
         }
-        auto doc = MutJsonDoc::object();
-        doc.root().set("type", "clipboard-image");
-        return doc.dump();
+        return makeClipboardImageFrame();
     }
 
     bool isSys = false;
@@ -922,41 +944,40 @@ std::optional<std::string> Transfer::pollClipboard() {
             auto probe = readUserSessionClipboardFiles();
             if (!probe.paths.empty()) {
                 if (auto evt = registerClipboardFiles(probe.paths)) return evt;
-                auto doc = MutJsonDoc::object();
-                doc.root().set("type", "clipboard-rich");
-                return doc.dump();
+                return makeClipboardRichFrame();
             }
             if (!probe.pngData.empty()) {
                 {
                     std::lock_guard lock(mutex_);
                     lastClipboardPng_ = std::move(probe.pngData);
                 }
-                auto doc = MutJsonDoc::object();
-                doc.root().set("type", "clipboard-image");
-                return doc.dump();
+                return makeClipboardImageFrame();
             }
             if (probe.hasRichFormats) {
-                auto doc = MutJsonDoc::object();
-                doc.root().set("type", "clipboard-rich");
-                return doc.dump();
+                return makeClipboardRichFrame();
             }
         }
     }
 
     if (hasImage || htmlHasMedia || textTooLarge || (formatCount > 0 && !hasText)) {
-        auto doc = MutJsonDoc::object();
-        doc.root().set("type", "clipboard-rich");
-        return doc.dump();
+        return makeClipboardRichFrame();
     }
 
     if (hasText && text.size() <= kMaxClipboardTextBytes) {
-        auto doc = MutJsonDoc::object();
+        std::vector<uint8_t> frame;
         if (text.size() <= kMaxInlineClipboardBytes) {
-            doc.root().set("type", "clipboard-text").set("text", text);
+            frame.reserve(6u + text.size());
+            frame.push_back(0x12u);
+            frame.push_back(0u);
+            appendLE32(frame, static_cast<uint32_t>(text.size()));
+            frame.insert(frame.end(), text.data(), text.data() + text.size());
         } else {
-            doc.root().set("type", "clipboard-text").set("fetch", true);
+            frame.reserve(6u);
+            frame.push_back(0x12u);
+            frame.push_back(1u);
+            appendLE32(frame, 0u);
         }
-        return doc.dump();
+        return frame;
     }
 
     return std::nullopt;

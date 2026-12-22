@@ -22,7 +22,6 @@ typedef struct tailrtc_bwe_sent_pkt_s {
     uint16_t twcc_seq;
     uint16_t size_bytes;
     uint8_t valid;
-    uint8_t is_rtx;
     uint8_t reported;
     int64_t send_time_us;
 } tailrtc_bwe_sent_pkt_t;

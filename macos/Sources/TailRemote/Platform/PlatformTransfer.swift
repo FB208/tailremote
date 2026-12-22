@@ -46,12 +46,14 @@ final class PlatformTransfer {
     private nonisolated static let dirReservationTTL: TimeInterval = 60 * 60
     private nonisolated static let maxProbedFolders = 64
     private nonisolated static let probedFolderTTL: TimeInterval = 15 * 60
-    var onClipboardEvent: ((String) -> Void)?
+    var onClipboardEvent: ((Data) -> Void)?
 
     func setWatching(_ active: Bool) {
         if active {
-            Self.pruneOldClipboardFiles()
             guard timer == nil else { return }
+            HTTPFileIO.async {
+                Self.pruneOldClipboardFiles()
+            }
             lastChangeCount = pasteboard.changeCount
             timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.pollPasteboard() }
@@ -593,7 +595,7 @@ final class PlatformTransfer {
                     exported.append((token: token, entry: entry))
                 }
             }
-            if let first = exported.first {
+            if !exported.isEmpty {
                 for item in exported {
                     while downloadOrder.count >= maxDownloadEntries {
                         let oldest = downloadOrder.removeFirst()
@@ -602,23 +604,20 @@ final class PlatformTransfer {
                     downloads[item.token] = item.entry
                     downloadOrder.append(item.token)
                 }
-                var payload: [String: Any] = [
-                    "type": "clipboard-file",
-                    "name": first.entry.name,
-                    "size": first.entry.size,
-                    "token": first.token,
-                ]
-                if exported.count > 1 {
-                    payload["files"] = exported.map { item -> [String: Any] in
-                        ["name": item.entry.name, "size": item.entry.size, "token": item.token]
-                    }
+                let records = exported.map { item in
+                    BinaryControlFrame.ClipboardFileRecord(
+                        size: UInt64(max(0, item.entry.size)),
+                        token: item.token,
+                        name: item.entry.name
+                    )
                 }
-                emit(payload)
+                if let frame = BinaryControlFrame.encodeClipboardFiles(records) {
+                    onClipboardEvent?(frame)
+                }
                 return
             }
         }
 
-        // Preserve images, rich HTML containing media, and non-text clipboards without downgrading to plain text.
         let types = pb.types ?? []
         let hasImageOrAttachment = types.contains { type in
             type == .png || type == .tiff || type == .pdf || type == .rtfd ||
@@ -630,31 +629,24 @@ final class PlatformTransfer {
         if hasImageOrAttachment {
             if let png = extractPasteboardPng(pb) {
                 lastClipboardPng = png
-                emit(["type": "clipboard-image"])
+                onClipboardEvent?(BinaryControlFrame.encodeClipboardImage())
             } else {
-                emit(["type": "clipboard-rich"])
+                onClipboardEvent?(BinaryControlFrame.encodeClipboardRich())
             }
             return
         }
         if htmlHasMedia || (!types.isEmpty && !hasNonEmptyText) {
-            emit(["type": "clipboard-rich"])
+            onClipboardEvent?(BinaryControlFrame.encodeClipboardRich())
             return
         }
 
-        // Otherwise check plain text (up to 2 MB).
         if let text, !text.isEmpty, text.utf8.count <= Self.maxClipboardTextBytes {
             if text.utf8.count <= 64 * 1024 {
-                emit(["type": "clipboard-text", "text": text])
+                onClipboardEvent?(BinaryControlFrame.encodeClipboardText(text))
             } else {
-                emit(["type": "clipboard-text", "fetch": true])
+                onClipboardEvent?(BinaryControlFrame.encodeClipboardTextFetch())
             }
         }
-    }
-
-    private func emit(_ payload: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: payload),
-              let json = String(data: data, encoding: .utf8) else { return }
-        onClipboardEvent?(json)
     }
 
     private nonisolated static func pruneOldClipboardFiles() {

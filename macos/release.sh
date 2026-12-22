@@ -51,7 +51,7 @@ package_tar_xz() {
         return 0
     fi
     COPYFILE_DISABLE=1 tar -C "$(dirname "$app")" -cf - "$(basename "$app")" \
-        | xz -9e > "$tar_xz_path"
+        | xz --arm64 --lzma2=preset=9e > "$tar_xz_path"
 }
 
 verify_codesign_metadata() {

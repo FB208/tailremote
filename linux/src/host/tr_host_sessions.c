@@ -1,4 +1,5 @@
 #include "tr_host_internal.h"
+#include "capture/tr_portal_session.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -248,6 +249,12 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_send_error(conn, 404, "Session closed", NULL, false);
             return;
         }
+        if (atomic_load(&s->codec_mismatch)) {
+            pthread_mutex_unlock(&host->mu);
+            tr_json_free(body);
+            tailhttp_send_error(conn, 409, "Video codec changed", NULL, false);
+            return;
+        }
         int new_fps = 0;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
         bool has_fps = fv && tr_host_parse_valid_fps(fv, &new_fps);
@@ -259,6 +266,8 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         const tr_jv_t *sc = tr_jv_get(body, "showCursor");
         bool has_cursor = tr_jv_is_bool(sc);
 
+        tr_capture_t *cap = NULL;
+        bool show_cursor = false;
         if (has_fps || has_bitrate || has_cursor) {
             pthread_mutex_lock(&s->media_mu);
             if (has_fps) s->fps = new_fps;
@@ -271,9 +280,14 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             }
             if (has_cursor) {
                 s->show_cursor = tr_jv_bool(sc, s->show_cursor);
-                if (s->cap) tr_capture_set_show_cursor(s->cap, s->show_cursor);
             }
+            cap = s->cap;
+            show_cursor = s->show_cursor;
             pthread_mutex_unlock(&s->media_mu);
+        }
+        if (cap) {
+            if (has_cursor) tr_capture_set_show_cursor(cap, show_cursor);
+            if (has_fps) tr_capture_set_fps(cap, new_fps);
         }
         if (has_bitrate && s->rtc) {
             tailrtc_set_bitrate_limits(s->rtc, 300000u, new_cap);
@@ -306,6 +320,12 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             tailhttp_send_error(conn, 404, "Session closed", NULL, false);
             return;
         }
+        if (atomic_load(&s->codec_mismatch)) {
+            pthread_mutex_unlock(&host->mu);
+            tr_json_free(body);
+            tailhttp_send_error(conn, 409, "Video codec changed", NULL, false);
+            return;
+        }
         int new_fps = 0;
         const tr_jv_t *fv = tr_jv_get(body, "fps");
         bool has_fps = fv && tr_host_parse_valid_fps(fv, &new_fps);
@@ -314,6 +334,9 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
         tr_capture_t *old_cap = s->cap;
         s->cap = NULL;
         pthread_mutex_unlock(&s->media_mu);
+        if (s->input) {
+            tr_input_set_portal_session(s->input, NULL);
+        }
         if (old_cap) {
             tr_capture_stop(old_cap);
             tr_capture_destroy(old_cap);
@@ -328,6 +351,9 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
             pthread_mutex_lock(&s->media_mu);
             s->cap = new_cap;
             pthread_mutex_unlock(&s->media_mu);
+            if (s->input) {
+                tr_input_set_portal_session(s->input, tr_capture_get_portal_session(new_cap));
+            }
         } else if (new_cap) {
             tr_capture_destroy(new_cap);
         }
@@ -363,7 +389,8 @@ static void compute_virtual_pixels(int logical_w, int logical_h, bool hidpi,
 
 static bool is_virtual_display_id(tr_host_t *host, const char *id) {
     if (!id || !id[0]) return false;
-    if (strcmp(id, "virtual") == 0 || strcmp(id, "TAILREMOTE") == 0) return true;
+    if (strcmp(id, "virtual") == 0 || strcmp(id, "TAILREMOTE") == 0 ||
+        strcmp(id, "VIRTUAL-1") == 0) return true;
     pthread_mutex_lock(&host->mu);
     bool match_headless = host->vdisp.name[0] && strcmp(id, host->vdisp.name) == 0;
     pthread_mutex_unlock(&host->mu);
@@ -447,7 +474,8 @@ static void apply_virtual_display_request(tr_host_t *host, tailhttp_conn_t *conn
 }
 
 void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req) {
-    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/displays") == 0) {
+    if (strcmp(req->method, "POST") == 0 &&
+        (strcmp(req->path, "/api/displays") == 0 || strcmp(req->path, "/api/displays/virtual") == 0)) {
         tr_jv_t *body = tr_json_parse(req->body ? req->body : "", req->body_len);
         int w = (int)tr_jv_i64(tr_jv_get(body, "width"), 1920);
         int h = (int)tr_jv_i64(tr_jv_get(body, "height"), 1080);
@@ -508,6 +536,11 @@ void tr_host_handle_displays(tr_host_t *host, tailhttp_conn_t *conn, const tailh
             disp_id[id_len] = '\0';
             if (!is_virtual_display_id(host, disp_id)) {
                 tailhttp_send_error(conn, 422, "Display mode changes are only supported on virtual displays.", NULL, false);
+                return;
+            }
+            if (tr_capture_detect_backend() == TR_CAPTURE_BACKEND_PORTAL &&
+                !tr_portal_detect_vdisp_caps().display_modes) {
+                tailhttp_send_error(conn, 422, "Display mode changes are not supported on this desktop.", NULL, false);
                 return;
             }
 

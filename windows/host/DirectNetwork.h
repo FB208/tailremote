@@ -27,6 +27,7 @@ std::string normalizeShortDirectCandidate(std::string_view candidate);
 bool directTokenMatches(std::string_view candidate, std::string_view expected);
 bool constantTimeEqual(std::string_view a, std::string_view b);
 
+DirectConfig parseDirectConfig(JsonVal root, bool tailscaleInstalled);
 DirectConfig loadDirectConfig();
 bool saveDirectConfig(const DirectConfig& cfg, std::string* err = nullptr);
 

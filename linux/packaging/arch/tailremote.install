@@ -4,5 +4,6 @@ post_install() {
 }
 
 post_upgrade() {
-    printf '==> Restart the user service with: systemctl --user restart tailremote-host.service\n'
+    printf '==> Reload and restart the user service with: systemctl --user daemon-reload && systemctl --user restart tailremote-host.service\n'
+    printf '==> If auto-start was enabled on an earlier version, refresh symlinks with: systemctl --user reenable tailremote-host.service\n'
 }

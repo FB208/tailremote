@@ -129,6 +129,7 @@ int main(void) {
     unlink(path);
 
     rmdir(tmpdir);
+
     puts("test_tailscale: all checks passed");
     return 0;
 }

@@ -3,6 +3,7 @@
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include "TailOpus.h"
+#include "tailrtc.h"
 #include <atomic>
 #include <cstdio>
 #include <new>
@@ -87,7 +88,7 @@ bool Loopback::start(PacketCallback onPacket) {
             constexpr size_t kFrameInts = kFrameSamples * 2; // stereo
             std::vector<int16_t> pending;
             pending.reserve(kFrameInts * 4);
-            uint8_t opusBuf[480];
+            uint8_t opusBuf[TAILRTC_AUDIO_MAX_PAYLOAD];
             LARGE_INTEGER qpcFreq{};
             QueryPerformanceFrequency(&qpcFreq);
             const uint64_t freq = (qpcFreq.QuadPart > 0) ? static_cast<uint64_t>(qpcFreq.QuadPart) : 10000000ULL;

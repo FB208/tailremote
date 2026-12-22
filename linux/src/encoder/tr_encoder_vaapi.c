@@ -303,6 +303,7 @@ void *tr_vaapi_create(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *us
     }
 
     if (!tr_vaapi_open_display(&enc->libs, enc->codec, enc->h264_profile_idc,
+                               cfg->preferred_render_idx,
                                &enc->drm_fd, &enc->dpy,
                                &enc->va_profile, &enc->va_entrypoint,
                                &enc->rc_mode, &enc->packed_hdr_caps)) {
@@ -327,19 +328,26 @@ void *tr_vaapi_create(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *us
         }
     }
 
+    const char *vendor = enc->libs.vaQueryVendorString
+        ? enc->libs.vaQueryVendorString(enc->dpy)
+        : NULL;
+    enc->is_intel_ihd = (vendor && strstr(vendor, "iHD") != NULL);
+
     if (enc->codec == TR_CODEC_HEVC) {
-        VAConfigAttrib bs_attrib;
-        bs_attrib.type  = VAConfigAttribEncHEVCBlockSizes;
-        bs_attrib.value = VA_ATTRIB_NOT_SUPPORTED;
-        uint32_t bs_val = VA_ATTRIB_NOT_SUPPORTED;
+        VAConfigAttrib hevc_attribs[2];
+        hevc_attribs[0].type  = VAConfigAttribEncHEVCBlockSizes;
+        hevc_attribs[0].value = VA_ATTRIB_NOT_SUPPORTED;
+        hevc_attribs[1].type  = VAConfigAttribEncHEVCFeatures;
+        hevc_attribs[1].value = VA_ATTRIB_NOT_SUPPORTED;
+        uint32_t bs_val   = VA_ATTRIB_NOT_SUPPORTED;
+        uint32_t feat_val = VA_ATTRIB_NOT_SUPPORTED;
         if (enc->libs.vaGetConfigAttributes(enc->dpy, enc->va_profile, enc->va_entrypoint,
-                                            &bs_attrib, 1) == VA_STATUS_SUCCESS) {
-            bs_val = bs_attrib.value;
+                                            hevc_attribs, 2) == VA_STATUS_SUCCESS) {
+            bs_val   = hevc_attribs[0].value;
+            feat_val = hevc_attribs[1].value;
         }
-        const char *vendor = enc->libs.vaQueryVendorString
-            ? enc->libs.vaQueryVendorString(enc->dpy)
-            : NULL;
         tr_vaapi_hevc_select_geom(bs_val, enc->va_entrypoint, vendor, &enc->hevc_geom);
+        enc->hevc_amp_enabled = tr_vaapi_hevc_select_amp(feat_val);
     }
 
     enc->max_pic_w = max_pic_w;

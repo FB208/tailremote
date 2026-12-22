@@ -433,6 +433,80 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
         }
 
         wl_display_flush(in->display);
+    } else if (tr_input_portal_is_active(&in->portal)) {
+        tr_input_portal_key(&in->portal, keycode, down);
+    }
+    pthread_mutex_unlock(&in->lock);
+}
+
+void tr_input_text(tr_input_t *in, const char *utf8_text) {
+    if (!in || !utf8_text || !utf8_text[0]) {
+        return;
+    }
+
+    pthread_mutex_lock(&in->lock);
+    tr_input_sync_events_locked(in, false, true);
+    if (in->vkbd && in->display) {
+        const uint32_t saved_locked = in->mods_locked;
+        const uint32_t saved_group = in->active_group;
+        const char *p = utf8_text;
+        uint32_t emitted = 0u;
+        bool touched = false;
+        uint64_t rehold[4] = {0};
+
+        while (*p && emitted < 4096u) {
+            uint32_t cp = 0u;
+            if (!tr_xkb_utf8_next(&p, &cp)) {
+                continue;
+            }
+            if (cp == '\r' && *p == '\n') {
+                p++;
+            }
+
+            tr_xkb_char_key_t mapped;
+            if (!tr_xkb_lookup_char(&in->xkb, cp, &mapped)) {
+                continue;
+            }
+
+            const uint32_t ts = tr_input_now_ms();
+            if (mapped.evdev_keycode < 256u &&
+                tr_input_key_bitset_get(in->pressed_keys, mapped.evdev_keycode) &&
+                !tr_input_key_bitset_get(rehold, mapped.evdev_keycode)) {
+                zwp_virtual_keyboard_v1_key(
+                    in->vkbd, ts, mapped.evdev_keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
+                tr_input_key_bitset_set(rehold, mapped.evdev_keycode, true);
+            }
+            tr_input_push_modifiers_locked(in, mapped.mods_mask, 0u, 0u, mapped.group, false);
+            zwp_virtual_keyboard_v1_key(
+                in->vkbd, ts, mapped.evdev_keycode, WL_KEYBOARD_KEY_STATE_PRESSED);
+            zwp_virtual_keyboard_v1_key(
+                in->vkbd, ts, mapped.evdev_keycode, WL_KEYBOARD_KEY_STATE_RELEASED);
+            touched = true;
+            emitted++;
+        }
+
+        if (touched) {
+            if (in->xkb.state) {
+                uint32_t dep = 0u, lat = 0u, lock = 0u, grp = 0u;
+                tr_xkb_serialize(&in->xkb, in->pressed_keys, 0u, false,
+                                 &dep, &lat, &lock, &grp);
+                tr_input_push_modifiers_locked(in, dep, lat, lock, grp, true);
+            } else {
+                const uint32_t dep = compute_mods_depressed(in, 0u, 0u, false);
+                tr_input_push_modifiers_locked(in, dep, 0u, saved_locked,
+                                               saved_group, true);
+            }
+            const uint32_t rehold_ts = tr_input_now_ms();
+            for (uint32_t kc = 0u; kc < 256u; kc++) {
+                if (tr_input_key_bitset_get(rehold, kc)) {
+                    zwp_virtual_keyboard_v1_key(
+                        in->vkbd, rehold_ts, kc, WL_KEYBOARD_KEY_STATE_PRESSED);
+                }
+            }
+            wl_display_flush(in->display);
+        }
+    } else if (tr_input_portal_is_active(&in->portal)) {
+        tr_input_portal_text(&in->portal, utf8_text);
     }
     pthread_mutex_unlock(&in->lock);
 }

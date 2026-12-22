@@ -65,18 +65,23 @@ int tailrtc_maybe_send_rtcp_sr(tailrtc_t *rtc)
     return sent_count;
 }
 
-static int is_path_impaired(const tailrtc_t *rtc, uint64_t now_us)
+static int is_path_actively_impaired(const tailrtc_t *rtc)
 {
     int in_overuse = (rtc->bwe.bw_state == TAILRTC_BW_OVERUSE || rtc->bwe.rate_state == 2);
-    if (in_overuse || rtc->bwe.qdelay_ms >= 8.0 || rtc->bwe.last_loss_rate >= 0.005) {
+    return (in_overuse || rtc->bwe.qdelay_ms >= 35.0 || rtc->bwe.last_loss_rate >= 0.02);
+}
+
+static int is_path_impaired(const tailrtc_t *rtc, uint64_t now_us)
+{
+    if (is_path_actively_impaired(rtc)) {
         return 1;
     }
-    if (rtc->last_impairment_us > 0 && now_us <= rtc->last_impairment_us + 8000000ULL) {
+    if (rtc->last_impairment_us > 0 && now_us <= rtc->last_impairment_us + 3000000ULL) {
         return 1;
     }
     if (rtc->bwe.had_overuse &&
         (rtc->bwe.last_decrease_us <= 0 ||
-         (int64_t)now_us <= rtc->bwe.last_decrease_us + 5000000LL)) {
+         (int64_t)now_us <= rtc->bwe.last_decrease_us + 3000000LL)) {
         return 1;
     }
     return 0;
@@ -84,7 +89,8 @@ static int is_path_impaired(const tailrtc_t *rtc, uint64_t now_us)
 
 static int is_clean_lan_path(const tailrtc_t *rtc, uint64_t now_us)
 {
-    return (rtc->io_rtt_ms < 15.0 && !is_path_impaired(rtc, now_us));
+    double base_rtt = (rtc->bwe.min_rtt_ms > 0.0) ? rtc->bwe.min_rtt_ms : rtc->io_rtt_ms;
+    return (base_rtt < 15.0 && !is_path_impaired(rtc, now_us));
 }
 
 void tailrtc_update_playout_delay(tailrtc_t *rtc, double rtt_ms)
@@ -153,8 +159,8 @@ static void compute_pacer_params(const tailrtc_t *rtc,
         max_burst_bytes = (pacing_bps / 8.0) * 0.012;
         if (max_burst_bytes < 6144.0) {
             max_burst_bytes = 6144.0;
-        } else if (max_burst_bytes > 10240.0) {
-            max_burst_bytes = 10240.0;
+        } else if (max_burst_bytes > 49152.0) {
+            max_burst_bytes = 49152.0;
         }
     }
     if (out_pacing_bps) {
@@ -341,7 +347,7 @@ void tailrtc_handle_rtcp_packet(tailrtc_t *rtc, uint8_t *rx_buf, size_t len)
             if (ev.got_fir) rtc->fir_count++;
             if (ev.got_nack) rtc->nack_count++;
             tailrtc_mutex_unlock(&rtc->stats_lock);
-            if (ev.got_nack && ev.nack_seq_count > 0) {
+            if (ev.got_nack && ev.nack_seq_count >= 4u) {
                 rtc->last_impairment_us = now_us;
                 update_pd = 1;
             }
@@ -367,10 +373,7 @@ void tailrtc_handle_rtcp_packet(tailrtc_t *rtc, uint8_t *rx_buf, size_t len)
                 rtc->available_outgoing_bitrate_bps = rtc->bwe.target_bps;
                 rtc->target_bitrate_bps = rtc->bwe.target_bps;
                 tailrtc_mutex_unlock(&rtc->stats_lock);
-                if (rtc->bwe.bw_state == TAILRTC_BW_OVERUSE ||
-                    rtc->bwe.rate_state == 2 ||
-                    rtc->bwe.qdelay_ms >= 8.0 ||
-                    rtc->bwe.last_loss_rate >= 0.005) {
+                if (is_path_actively_impaired(rtc)) {
                     rtc->last_impairment_us = now_us;
                     update_pd = 1;
                 }
@@ -423,7 +426,7 @@ void tailrtc_drain_audio_ring(tailrtc_t *rtc)
         const tailrtc_audio_slot_t *slot = &rtc->audio_ring[tail & TAILRTC_AUDIO_RING_MASK];
         uint16_t pay_len = slot->len;
         uint32_t rtp_ts = slot->rtp_ts;
-        if (pay_len > 0 && pay_len <= TAILRTC_AUDIO_SLOT_MAX - 32u) {
+        if (pay_len > 0 && pay_len <= TAILRTC_AUDIO_MAX_PAYLOAD) {
             int marker = (rtc->audio_rtp_sender.packets_sent == 0u) ? 1 : 0;
             uint16_t seq = rtc->audio_rtp_sender.seq++;
             pkt[0] = 0x80u; /* V=2, P=0, X=0, CC=0 */
@@ -510,6 +513,8 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
         }
         rtc->has_protected_slot = 0;
         rtc->tx_mid_frame = 0;
+        atomic_store_explicit(&rtc->slab_kf_pending, 0, memory_order_release);
+        atomic_store_explicit(&rtc->slab_oversized_stepdown, 0, memory_order_release);
         return 0;
     }
 
@@ -524,7 +529,7 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
     refill_pacer_tokens(rtc, &pacing_bps, &max_burst_bytes);
     uint64_t now_us = tailrtc_now_us();
     int in_overuse = (rtc->bwe.bw_state == TAILRTC_BW_OVERUSE || rtc->bwe.rate_state == 2);
-    if (in_overuse || rtc->bwe.qdelay_ms >= 8.0 || rtc->bwe.last_loss_rate >= 0.005) {
+    if (is_path_actively_impaired(rtc)) {
         rtc->last_impairment_us = now_us;
     }
     int clean_lan = is_clean_lan_path(rtc, now_us);
@@ -545,43 +550,18 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
                 const uint64_t stale_ms = in_overuse ? 180ULL : 250ULL;
                 if (now_ms > slot->enqueue_ms && (now_ms - slot->enqueue_ms) > stale_ms) {
                     uint64_t dropped = 0;
-                    uint32_t drop_ts = (slot->len >= 12u) ? rtp_header_ts(slot->data) : 0u;
-                    int has_drop_ts = (slot->len >= 12u);
                     do {
                         tailrtc_slab_release_read(&rtc->tx_slab, idx);
                         rtc->has_protected_slot = 0;
                         dropped++;
-                        slot = tailrtc_slab_peek_slot(&rtc->tx_slab, &idx);
-                        if (!slot) {
-                            break;
-                        }
-                        int same_frame = (has_drop_ts && slot->len >= 12u &&
-                                          rtp_header_ts(slot->data) == drop_ts);
-                        int still_stale = (now_ms > slot->enqueue_ms &&
-                                           (now_ms - slot->enqueue_ms) > stale_ms);
-                        if (!same_frame && !still_stale) {
-                            break;
-                        }
-                        if (!same_frame) {
-                            has_drop_ts = (slot->len >= 12u);
-                            drop_ts = has_drop_ts ? rtp_header_ts(slot->data) : 0u;
-                        }
-                    } while (1);
+                    } while ((slot = tailrtc_slab_peek_slot(&rtc->tx_slab, &idx)) != NULL);
                     rtc->tx_mid_frame = 0;
                     if (rtc->pacer_tokens_bytes < 0.0) {
                         rtc->pacer_tokens_bytes = clean_lan ? max_burst_bytes : 0.0;
                     }
                     atomic_fetch_add_explicit(&rtc->tx_slab.drops, dropped, memory_order_relaxed);
-                    if (rtc->last_slab_flush_ms == 0 ||
-                        (now_ms >= rtc->last_slab_flush_ms &&
-                         now_ms - rtc->last_slab_flush_ms >= 500ULL)) {
-                        rtc->last_slab_flush_ms = now_ms;
-                        request_keyframe = 1;
-                    }
-                    if (!slot) {
-                        break;
-                    }
-                    continue;
+                    atomic_store_explicit(&rtc->slab_kf_pending, 1, memory_order_release);
+                    break;
                 }
             }
             if (!(clean_lan && rtc->tx_mid_frame)) {
@@ -732,8 +712,39 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc)
         tailrtc_mutex_unlock(&rtc->stats_lock);
     }
 
-    if (request_keyframe) {
-        tailrtc_fire_request_keyframe(rtc);
+    if (atomic_exchange_explicit(&rtc->slab_oversized_stepdown, 0, memory_order_acq_rel)) {
+        uint32_t cur_bps = rtc->bwe.target_bps;
+        uint32_t stepped = (uint32_t)((uint64_t)cur_bps * 3u / 4u);
+        if (stepped < rtc->bwe.min_bps) {
+            stepped = rtc->bwe.min_bps;
+        }
+        if (stepped < cur_bps) {
+            rtc->bwe.target_bps = stepped;
+            if (rtc->bwe.delay_target_bps > stepped) {
+                rtc->bwe.delay_target_bps = stepped;
+            }
+            if (rtc->bwe.loss_target_bps > stepped) {
+                rtc->bwe.loss_target_bps = stepped;
+            }
+            rtc->bwe.last_notified_bps = stepped;
+            rtc->bwe.last_notify_us = (int64_t)tailrtc_now_us();
+            tailrtc_mutex_lock(&rtc->stats_lock);
+            rtc->available_outgoing_bitrate_bps = stepped;
+            rtc->target_bitrate_bps = stepped;
+            tailrtc_mutex_unlock(&rtc->stats_lock);
+            tailrtc_fire_target_bitrate(rtc, stepped);
+        }
+    }
+
+    int slab_recovery = (!request_keyframe &&
+                         atomic_load_explicit(&rtc->slab_kf_pending, memory_order_acquire) &&
+                         tailrtc_slab_used(&rtc->tx_slab) <= (TAILRTC_SLAB_SLOTS / 2u));
+    if (request_keyframe || slab_recovery) {
+        (void)atomic_exchange_explicit(&rtc->slab_kf_pending, 0, memory_order_acq_rel);
+        int fired = tailrtc_fire_request_keyframe(rtc);
+        if (fired == 0) {
+            atomic_store_explicit(&rtc->slab_kf_pending, 1, memory_order_release);
+        }
     }
 
     return backpressure;

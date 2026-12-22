@@ -2034,10 +2034,14 @@ body.touch-mode #viewer:has(#mouseDock:not([hidden]):not(.dock-hidden)) #transfe
   transform: translate(calc(-1 * var(--cx, 3.8px)), calc(-1 * var(--cy, 2.3px)));
   transform-origin: var(--cx, 3.8px) var(--cy, 2.3px);
   scale: 1;
-  transition: scale 0.08s ease-out;
+  transition: scale 0.045s ease-out;
 }
 #touchCursor.pressed svg {
-  scale: 0.86;
+  scale: 0.9;
+}
+#viewer.booting #toolbar,
+#viewer.booting #connectionTitle {
+  visibility: hidden;
 }
 @media (prefers-reduced-motion: reduce) {
   *,

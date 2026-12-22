@@ -1,11 +1,14 @@
 #include "DirectNetwork.h"
+#include "mdns/DirectMdns.h"
 #include "SettingsStore.h"
 #include "WinFs.h"
 #include <winsock2.h>
-#include <iphlpapi.h>
+#include <windns.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <atomic>
 #include <cstdio>
+#include <string>
 
 using namespace tv;
 
@@ -30,46 +33,11 @@ int main() {
     CHECK(!isExcludedDirectIPv4("192.168.1.10"));
     CHECK(!isExcludedDirectIPv4("100.64.0.1"));
 
-    // 2. Physical LAN ranks ahead of virtual Ethernet (VMnet1/VMnet8) and VPN
-    DirectInterface vmnet1{"VMware Network Adapter VMnet1", "192.168.152.1", "LAN \xC2\xB7 192.168.152.1"};
-    DirectInterface vmnet8{"VMware Network Adapter VMnet8", "192.168.248.1", "LAN \xC2\xB7 192.168.248.1"};
-    DirectInterface vEthernet{"vEthernet (External)", "192.168.1.50", "LAN \xC2\xB7 192.168.1.50"};
-    DirectInterface wlan{"WLAN", "192.168.1.20", "LAN \xC2\xB7 192.168.1.20"};
-    DirectInterface isolatedEth{"Ethernet", "192.168.10.2", "LAN \xC2\xB7 192.168.10.2"};
-    DirectInterface tailscale{"Tailscale", "100.64.0.1", "VPN \xC2\xB7 100.64.0.1"};
-    DirectInterface priv{"Custom", "10.0.0.5", "Private \xC2\xB7 10.0.0.5"};
-    DirectInterface other{"Other", "203.0.113.5", "Other \xC2\xB7 203.0.113.5"};
-
-    int rWlanGw = directInterfaceRank(wlan, IF_TYPE_IEEE80211, true, true);
-    int rEthNoGw = directInterfaceRank(isolatedEth, IF_TYPE_ETHERNET_CSMACD, true, false);
-    int rVethGw = directInterfaceRank(vEthernet, IF_TYPE_ETHERNET_CSMACD, false, true);
-    int rVmnet1 = directInterfaceRank(vmnet1, IF_TYPE_ETHERNET_CSMACD, false, false);
-    int rVmnet8 = directInterfaceRank(vmnet8, IF_TYPE_ETHERNET_CSMACD, false, false);
-    int rVpn = directInterfaceRank(tailscale, IF_TYPE_TUNNEL, false, false);
-    int rPriv = directInterfaceRank(priv, IF_TYPE_OTHER, false, false);
-    int rOther = directInterfaceRank(other, IF_TYPE_OTHER, false, false);
-
-    CHECK(rWlanGw == 0);
-    CHECK(rEthNoGw == 1);
-    CHECK(rVethGw == 2);
-    CHECK(rVmnet1 == 3);
-    CHECK(rVmnet8 == 3);
-    CHECK(rVpn == 4);
-    CHECK(rPriv == 5);
-    CHECK(rOther == 6);
-
-    // Physical LAN with gateway < physical LAN without gateway < virtual LAN with gateway < VMnet < VPN < Private < Other
-    CHECK(rWlanGw < rEthNoGw);
-    CHECK(rEthNoGw < rVethGw);
-    CHECK(rVethGw < rVmnet1);
-    CHECK(rVmnet1 < rVpn);
-    CHECK(rVpn < rPriv);
-    CHECK(rPriv < rOther);
-
-    // 3. Link-local IPv4 host resolution (RFC 3927 169.254.0.0/16)
+    // 2. Link-local IPv4 host resolution (RFC 3927 169.254.0.0/16)
     CHECK(isLinkLocalDirectIPv4("169.254.1.2"));
     CHECK(!isLinkLocalDirectIPv4("192.168.1.2"));
 
+    DirectInterface wlan{"WLAN", "192.168.1.20", "LAN \xC2\xB7 192.168.1.20"};
     DirectInterface llEth{"Ethernet", "169.254.10.20", "Ethernet \xC2\xB7 169.254.10.20"};
     DirectInterface llAlt{"Ethernet 2", "169.254.88.5", "Ethernet 2 \xC2\xB7 169.254.88.5"};
     const std::vector<DirectInterface> active{wlan};
@@ -98,7 +66,7 @@ int main() {
     CHECK(resolveDirectHostIP("192.168.1.20:7444", "192.168.1.55", active, linkLocal) == "192.168.1.20");
     CHECK(resolveDirectHostIP("host.local:7444", "192.168.1.55", emptyActive, linkLocal).empty());
 
-    // 4. Per-boot local management key persistence & safe removal
+    // 3. Per-boot local management key persistence & safe removal
     {
         wchar_t tempRoot[MAX_PATH]{};
         DWORD n = GetTempPathW(ARRAYSIZE(tempRoot), tempRoot);
@@ -151,6 +119,262 @@ int main() {
         settings::removeLocalKey(keyB, keyPath);
         CHECK(settings::readLocalKey(keyPath).empty());
         RemoveDirectoryW(dir.c_str());
+    }
+
+    // 4. Direct Network mDNS TXT contract and live Windows DNS-SD publish/resolve/withdraw
+    {
+        auto props = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, "http");
+        CHECK(props.size() == 5);
+        CHECK(props[0].first == "name" && props[0].second == "Workstation");
+        CHECK(props[1].first == "os" && props[1].second == "Windows");
+        CHECK(props[2].first == "host" && props[2].second == "192.168.1.42");
+        CHECK(props[3].first == "port" && props[3].second == "7444");
+        CHECK(props[4].first == "scheme" && props[4].second == "http");
+        for (const auto& [k, v] : props) {
+            CHECK(k != "token");
+        }
+        CHECK(buildDirectMdnsInstanceName("My.PC") == L"My-PC._tailremote._tcp.local");
+
+        const std::string instanceLabel = "TailRemoteTest-" + std::to_string(GetCurrentProcessId());
+        const std::wstring expectedInstance = buildDirectMdnsInstanceName(instanceLabel);
+
+        DirectMdnsAdvertiser adv;
+        CHECK(!adv.isAdvertising());
+        const bool started = adv.start(instanceLabel, "192.168.1.42", 17444, "http");
+        CHECK(started);
+        CHECK(adv.isAdvertising());
+
+        struct ResolveResult {
+            bool matched = false;
+            bool sawOsWindows = false;
+            bool sawPort = false;
+            bool sawToken = false;
+        };
+        auto resolveInstance = [&](const std::wstring& fullName, ResolveResult& out) -> bool {
+            HMODULE dnsapi = GetModuleHandleW(L"dnsapi.dll");
+            if (!dnsapi) dnsapi = LoadLibraryW(L"dnsapi.dll");
+            if (!dnsapi) return false;
+            using FnResolve = DNS_STATUS(WINAPI*)(PDNS_SERVICE_RESOLVE_REQUEST, PDNS_SERVICE_CANCEL);
+            using FnResolveCancel = DNS_STATUS(WINAPI*)(PDNS_SERVICE_CANCEL);
+            using FnFree = VOID(WINAPI*)(PDNS_SERVICE_INSTANCE);
+            auto fnResolve = reinterpret_cast<FnResolve>(GetProcAddress(dnsapi, "DnsServiceResolve"));
+            auto fnCancel = reinterpret_cast<FnResolveCancel>(GetProcAddress(dnsapi, "DnsServiceResolveCancel"));
+            auto fnFree = reinterpret_cast<FnFree>(GetProcAddress(dnsapi, "DnsServiceFreeInstance"));
+            if (!fnResolve || !fnCancel || !fnFree) return false;
+
+            struct ResolveState {
+                HANDLE event = nullptr;
+                FnFree freeFn = nullptr;
+                DNS_SERVICE_CANCEL cancel{};
+                std::atomic<bool> matched{false};
+                std::atomic<bool> sawOsWindows{false};
+                std::atomic<bool> sawPort{false};
+                std::atomic<bool> sawToken{false};
+                std::atomic<int> refs{2};
+
+                void release() {
+                    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        if (event) CloseHandle(event);
+                        delete this;
+                    }
+                }
+
+                static VOID WINAPI callback(DWORD status, PVOID ctx, PDNS_SERVICE_INSTANCE inst) {
+                    auto* s = static_cast<ResolveState*>(ctx);
+                    if (status == ERROR_SUCCESS && inst) {
+                        s->matched.store(true, std::memory_order_release);
+                        for (DWORD i = 0; i < inst->dwPropertyCount; ++i) {
+                            if (!inst->keys[i] || !inst->values[i]) continue;
+                            std::wstring k(inst->keys[i]);
+                            std::wstring v(inst->values[i]);
+                            if (k == L"os" && v == L"Windows") s->sawOsWindows.store(true, std::memory_order_release);
+                            if (k == L"port" && v == L"17444") s->sawPort.store(true, std::memory_order_release);
+                            if (k == L"token") s->sawToken.store(true, std::memory_order_release);
+                        }
+                        if (s->freeFn) s->freeFn(inst);
+                    }
+                    if (s->event) SetEvent(s->event);
+                    s->release();
+                }
+            };
+
+            auto* st = new ResolveState();
+            st->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            st->freeFn = fnFree;
+
+            DNS_SERVICE_RESOLVE_REQUEST rreq{};
+            rreq.Version = DNS_QUERY_REQUEST_VERSION1;
+            rreq.InterfaceIndex = 0;
+            rreq.QueryName = const_cast<PWSTR>(fullName.c_str());
+            rreq.pResolveCompletionCallback = ResolveState::callback;
+            rreq.pQueryContext = st;
+
+            DNS_STATUS rc = fnResolve(&rreq, &st->cancel);
+            if (rc == DNS_REQUEST_PENDING) {
+                if (st->event && WaitForSingleObject(st->event, 3000) != WAIT_OBJECT_0) {
+                    fnCancel(&st->cancel);
+                    WaitForSingleObject(st->event, 1000);
+                }
+                out.matched = st->matched.load(std::memory_order_acquire);
+                out.sawOsWindows = st->sawOsWindows.load(std::memory_order_acquire);
+                out.sawPort = st->sawPort.load(std::memory_order_acquire);
+                out.sawToken = st->sawToken.load(std::memory_order_acquire);
+                st->release();
+            } else {
+                out.matched = st->matched.load(std::memory_order_acquire);
+                out.sawOsWindows = st->sawOsWindows.load(std::memory_order_acquire);
+                out.sawPort = st->sawPort.load(std::memory_order_acquire);
+                out.sawToken = st->sawToken.load(std::memory_order_acquire);
+                st->release();
+                st->release();
+            }
+            return out.matched;
+        };
+
+        ResolveResult rctx{};
+        CHECK(resolveInstance(expectedInstance, rctx));
+        CHECK(rctx.sawOsWindows);
+        CHECK(rctx.sawPort);
+        CHECK(!rctx.sawToken);
+
+        adv.stop();
+        CHECK(!adv.isAdvertising());
+
+        ResolveResult afterCtx{};
+        CHECK(!resolveInstance(expectedInstance, afterCtx));
+
+        const std::string serveUrl = "https://win-box.tail1234.ts.net:7443";
+        auto tsProps = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7443, "https", serveUrl);
+        CHECK(tsProps.size() == 3);
+        CHECK(tsProps[0].first == "name" && tsProps[0].second == "Workstation");
+        CHECK(tsProps[1].first == "os" && tsProps[1].second == "Windows");
+        CHECK(tsProps[2].first == "url" && tsProps[2].second == serveUrl);
+        for (const auto& [k, v] : tsProps) {
+            CHECK(k != "host" && k != "port" && k != "scheme" && k != "token");
+        }
+
+        const std::string tsLabel = "TailRemoteTS-" + std::to_string(GetCurrentProcessId());
+        const std::wstring tsExpected = buildDirectMdnsInstanceName(tsLabel);
+        CHECK(adv.start(tsLabel, {}, 7443, {}, serveUrl));
+        CHECK(adv.isAdvertising());
+
+        auto resolveTailscale = [&](const std::wstring& fullName) -> bool {
+            HMODULE dnsapi = GetModuleHandleW(L"dnsapi.dll");
+            if (!dnsapi) dnsapi = LoadLibraryW(L"dnsapi.dll");
+            if (!dnsapi) return false;
+            using FnResolve = DNS_STATUS(WINAPI*)(PDNS_SERVICE_RESOLVE_REQUEST, PDNS_SERVICE_CANCEL);
+            using FnResolveCancel = DNS_STATUS(WINAPI*)(PDNS_SERVICE_CANCEL);
+            using FnFree = VOID(WINAPI*)(PDNS_SERVICE_INSTANCE);
+            auto fnResolve = reinterpret_cast<FnResolve>(GetProcAddress(dnsapi, "DnsServiceResolve"));
+            auto fnCancel = reinterpret_cast<FnResolveCancel>(GetProcAddress(dnsapi, "DnsServiceResolveCancel"));
+            auto fnFree = reinterpret_cast<FnFree>(GetProcAddress(dnsapi, "DnsServiceFreeInstance"));
+            if (!fnResolve || !fnCancel || !fnFree) return false;
+
+            struct TsState {
+                HANDLE event = nullptr;
+                FnFree freeFn = nullptr;
+                DNS_SERVICE_CANCEL cancel{};
+                std::atomic<bool> ok{false};
+                std::atomic<int> refs{2};
+                void release() {
+                    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        if (event) CloseHandle(event);
+                        delete this;
+                    }
+                }
+                static VOID WINAPI cb(DWORD status, PVOID ctx, PDNS_SERVICE_INSTANCE inst) {
+                    auto* s = static_cast<TsState*>(ctx);
+                    if (status == ERROR_SUCCESS && inst) {
+                        bool sawOs = false, sawUrl = false, sawBad = false;
+                        for (DWORD i = 0; i < inst->dwPropertyCount; ++i) {
+                            if (!inst->keys[i] || !inst->values[i]) continue;
+                            std::wstring k(inst->keys[i]);
+                            std::wstring v(inst->values[i]);
+                            if (k == L"os" && v == L"Windows") sawOs = true;
+                            if (k == L"url" && v == L"https://win-box.tail1234.ts.net:7443") sawUrl = true;
+                            if (k == L"host" || k == L"port" || k == L"scheme" || k == L"token") sawBad = true;
+                        }
+                        if (inst->wPort == 7443 && sawOs && sawUrl && !sawBad) {
+                            s->ok.store(true, std::memory_order_release);
+                        }
+                        if (s->freeFn) s->freeFn(inst);
+                    }
+                    if (s->event) SetEvent(s->event);
+                    s->release();
+                }
+            };
+
+            auto* st = new TsState();
+            st->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            st->freeFn = fnFree;
+
+            DNS_SERVICE_RESOLVE_REQUEST rreq{};
+            rreq.Version = DNS_QUERY_REQUEST_VERSION1;
+            rreq.InterfaceIndex = 0;
+            rreq.QueryName = const_cast<PWSTR>(fullName.c_str());
+            rreq.pResolveCompletionCallback = TsState::cb;
+            rreq.pQueryContext = st;
+
+            bool ok = false;
+            DNS_STATUS rc = fnResolve(&rreq, &st->cancel);
+            if (rc == DNS_REQUEST_PENDING) {
+                if (st->event && WaitForSingleObject(st->event, 3000) != WAIT_OBJECT_0) {
+                    fnCancel(&st->cancel);
+                    WaitForSingleObject(st->event, 1000);
+                }
+                ok = st->ok.load(std::memory_order_acquire);
+                st->release();
+            } else {
+                ok = st->ok.load(std::memory_order_acquire);
+                st->release();
+                st->release();
+            }
+            return ok;
+        };
+
+        CHECK(resolveTailscale(tsExpected));
+        adv.stop();
+        CHECK(!adv.isAdvertising());
+        bool tsCleared = false;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (!resolveTailscale(tsExpected)) {
+                tsCleared = true;
+                break;
+            }
+            Sleep(100);
+        }
+        CHECK(tsCleared);
+    }
+
+    {
+        auto emptyDoc = JsonDoc::parse("{}");
+        auto unsetNoTS = parseDirectConfig(emptyDoc.root(), false);
+        CHECK(unsetNoTS.enabled);
+        CHECK(unsetNoTS.port == DirectConfig::kDefaultPort);
+
+        auto unsetWithTS = parseDirectConfig(emptyDoc.root(), true);
+        CHECK(!unsetWithTS.enabled);
+        CHECK(unsetWithTS.port == DirectConfig::kDefaultPort);
+
+        auto missingBoolDoc = JsonDoc::parse(R"({"directNetwork":{"port":8444}})");
+        CHECK(parseDirectConfig(missingBoolDoc.root(), false).enabled);
+        CHECK(!parseDirectConfig(missingBoolDoc.root(), true).enabled);
+
+        auto explicitFalseDoc = JsonDoc::parse(R"({"directNetwork":{"enabled":false,"port":7444,"token":"A3K9M7"}})");
+        auto explicitFalseNoTS = parseDirectConfig(explicitFalseDoc.root(), false);
+        CHECK(!explicitFalseNoTS.enabled);
+        CHECK(explicitFalseNoTS.token == "A3K9M7");
+
+        auto partialFalseDoc = JsonDoc::parse(R"({"directNetwork":{"enabled":false}})");
+        auto partialFalseNoTS = parseDirectConfig(partialFalseDoc.root(), false);
+        CHECK(!partialFalseNoTS.enabled);
+        CHECK(partialFalseNoTS.port == DirectConfig::kDefaultPort);
+
+        auto explicitTrueDoc = JsonDoc::parse(R"({"directNetwork":{"enabled":true,"port":8444,"token":"B4M7N9"}})");
+        auto explicitTrueWithTS = parseDirectConfig(explicitTrueDoc.root(), true);
+        CHECK(explicitTrueWithTS.enabled);
+        CHECK(explicitTrueWithTS.port == 8444);
+        CHECK(explicitTrueWithTS.token == "B4M7N9");
     }
 
     std::puts("test_direct_network: ALL PASSED");

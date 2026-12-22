@@ -17,7 +17,7 @@ static const char *friendly_ts_subtitle(const tr_panel_state_t *st) {
     return st->url[0] ? "Scan QR or copy link to connect" : "Tailscale isn't connected";
 }
 
-void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
+void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,
                      tr_layout_t *l, const tr_palette_t *pal,
                      const tr_panel_state_t *st, double scroll_y,
                      tr_hit_t hovered, tr_hit_t pressed, int64_t now_ms) {
@@ -37,7 +37,19 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
     const tr_text_style_t f_footer  = { "Inter, Sans", 12.0, TR_PANGO_WEIGHT_NORMAL, TR_PANGO_ALIGN_LEFT, TR_PANGO_ELLIPSIZE_END };
 
     g->save(cr);
-    g->scale(cr, (double)scale, (double)scale);
+    g->scale(cr, scale_x, scale_y);
+
+    int shadow_pad = st ? st->shadow_pad : 0;
+    if (shadow_pad > 0) {
+        tr_panel_draw_window_shadow(g, cr, (double)shadow_pad, (double)shadow_pad,
+                                    (double)l->width, (double)l->height,
+                                    (double)TR_CARD_RADIUS, pal);
+        g->translate(cr, (double)shadow_pad, (double)shadow_pad);
+        g->save(cr);
+        tr_panel_path_rounded_rect(g, cr, 0.0, 0.0, (double)l->width, (double)l->height,
+                                   (double)TR_CARD_RADIUS);
+        g->clip(cr);
+    }
 
     /* 1. Window background */
     tr_panel_set_color(g, cr, pal->bg);
@@ -64,13 +76,13 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
 
     double st_tw = 0.0, st_th = 0.0;
     tr_panel_measure_text(g, cr, status_txt, &f_pill, 110.0, &st_tw, &st_th);
-    double max_pill_w = l->seg_track.x - (double)TR_OUTER_MARGIN - 10.0;
+    double max_pill_w = l->seg_track.x - (l->content_x + (double)TR_OUTER_MARGIN) - 10.0;
     double pill_w = st_tw + 28.0;
     if (pill_w < 68.0) pill_w = 68.0;
     if (pill_w > max_pill_w) pill_w = max_pill_w;
     double pill_h = 24.0;
-    double pill_x = (double)TR_OUTER_MARGIN;
-    double pill_y = 11.0;
+    double pill_x = l->content_x + (double)TR_OUTER_MARGIN;
+    double pill_y = l->content_y + 11.0;
 
     tr_rgba_t pill_bg = is_ready ? pal->emerald_bg : pal->warning_bg;
     tr_rgba_t pill_bd = is_ready ? pal->emerald_border : pal->warning_border;
@@ -84,9 +96,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
                            &f_pill, pill_fg);
 
     /* Centered Segmented Tab Control: Tailscale | LAN / VPN */
-    tr_panel_fill_stroke_rounded_rect(g, cr, l->seg_track.x, l->seg_track.y,
-                                      l->seg_track.w, l->seg_track.h, 8.0,
-                                      pal->seg_track, pal->border, 1.0);
+    tr_panel_draw_seg_control_bg(g, cr, l->seg_track, pal);
     for (int t = 0; t < 2; ++t) {
         bool is_ts = (t == 0);
         bool selected = (is_ts ? (st->share_tab == TR_TAB_TAILSCALE)
@@ -97,8 +107,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
         bool hot = (hovered.kind == hk);
 
         if (selected) {
-            tr_panel_fill_stroke_rounded_rect(g, cr, tr.x, tr.y, tr.w, tr.h, 6.0,
-                                              pal->seg_active, pal->border, 1.0);
+            tr_panel_draw_seg_active_pill(g, cr, tr, pal);
         } else if (hot) {
             tr_panel_fill_stroke_rounded_rect(g, cr, tr.x, tr.y, tr.w, tr.h, 6.0,
                                               tr_panel_rgba_with_alpha(pal->fg, 0.05), tr_panel_rgba_make(0, 0, 0, 0), 0.0);
@@ -122,7 +131,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
     }
 
     /* Header right: Close button */
-    {
+    if (!st->server_decorations && l->close_btn.w > 0.0) {
         bool close_hot = (hovered.kind == TR_HIT_CLOSE_BTN);
         bool close_prs = (pressed.kind == TR_HIT_CLOSE_BTN);
         if (close_hot || close_prs) {
@@ -137,7 +146,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
     }
 
     /* 3. Share section header */
-    tr_panel_draw_text_box(g, cr, "Share This Device", (double)TR_OUTER_MARGIN + 2.0, l->share_title_y,
+    tr_panel_draw_text_box(g, cr, "Share This Device", l->content_x + (double)TR_OUTER_MARGIN + 2.0, l->share_title_y,
                            220.0, 20.0, &f_section, pal->fg_secondary);
 
     /* 4. Share Card */
@@ -286,7 +295,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
     }
 
     /* 5. My Devices section header */
-    tr_panel_draw_text_box(g, cr, "My Devices", (double)TR_OUTER_MARGIN + 2.0, l->peers_title_y,
+    tr_panel_draw_text_box(g, cr, "My Devices", l->content_x + (double)TR_OUTER_MARGIN + 2.0, l->peers_title_y,
                            180.0, 20.0, &f_section, pal->fg_secondary);
 
     /* 6. Peers Card */
@@ -445,14 +454,15 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
     g->restore(cr);
 
     /* 7. Refined Subtle Footer Bar: Left muted version | Right Launch at Login */
-    tr_panel_draw_hline(g, cr, (double)TR_OUTER_MARGIN, (double)l->width - (double)TR_OUTER_MARGIN,
+    tr_panel_draw_hline(g, cr, l->content_x + (double)TR_OUTER_MARGIN,
+                        l->content_x + l->content_w - (double)TR_OUTER_MARGIN,
                         l->footer.y + 0.5, tr_panel_rgba_with_alpha(pal->fg, pal->is_light ? 0.08 : 0.06));
 
     {
         bool login_hot = (hovered.kind == TR_HIT_LAUNCH_LOGIN);
         double login_tw = 0.0, login_th = 0.0;
         tr_panel_measure_text(g, cr, "Launch at Login", &f_footer, 200.0, &login_tw, &login_th);
-        double right_edge = (double)l->width - (double)TR_OUTER_MARGIN;
+        double right_edge = l->content_x + l->content_w - (double)TR_OUTER_MARGIN;
         double label_x = right_edge - login_tw;
         l->launch_login_box.x = floor(label_x - 8.0 - l->launch_login_box.w);
         l->launch_login_hit.x = l->launch_login_box.x;
@@ -466,28 +476,32 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
         if (st->update_available && st->update_latest[0]) {
             bool upd_hot = (hovered.kind == TR_HIT_FOOTER_UPDATE);
             bool upd_prs = (pressed.kind == TR_HIT_FOOTER_UPDATE);
-            char ulabel[80];
-            snprintf(ulabel, sizeof(ulabel), "Update · v%s", st->update_latest);
+            char ulabel[72];
+            snprintf(ulabel, sizeof(ulabel), "v%s", st->update_latest);
             double utw = 0.0, uth = 0.0;
-            double max_uw = l->launch_login_box.x - (double)TR_OUTER_MARGIN - 12.0;
-            if (max_uw < 80.0) max_uw = 80.0;
-            tr_panel_measure_text(g, cr, ulabel, &f_pill, max_uw - 28.0, &utw, &uth);
-            double up_w = utw + 28.0;
+            double max_uw = l->launch_login_box.x - (l->content_x + (double)TR_OUTER_MARGIN) - 12.0;
+            if (max_uw < 64.0) max_uw = 64.0;
+            tr_panel_measure_text(g, cr, ulabel, &f_pill, max_uw - 30.0, &utw, &uth);
+            double up_w = utw + 30.0;
             if (up_w > max_uw) up_w = max_uw;
             double up_h = 24.0;
-            double up_x = (double)TR_OUTER_MARGIN;
+            double up_x = l->content_x + (double)TR_OUTER_MARGIN;
             double up_y = l->footer.y + ((double)TR_FOOTER_H - up_h) * 0.5;
             l->footer_version = (tr_rect_t){ up_x, up_y, up_w, up_h };
 
-            double bg_a = upd_prs ? (pal->is_light ? 0.22 : 0.28)
-                        : upd_hot ? (pal->is_light ? 0.17 : 0.22)
-                                  : (pal->is_light ? 0.11 : 0.15);
-            double bd_a = upd_hot || upd_prs ? 0.48 : 0.30;
+            double bg_a = upd_prs ? (pal->is_light ? 0.20 : 0.26)
+                        : upd_hot ? (pal->is_light ? 0.14 : 0.20)
+                                  : (pal->is_light ? 0.08 : 0.12);
+            double bd_a = upd_hot || upd_prs ? 0.44 : 0.24;
             tr_panel_fill_stroke_rounded_rect(g, cr, up_x, up_y, up_w, up_h, up_h * 0.5,
                                               tr_panel_rgba_with_alpha(pal->accent, bg_a),
                                               tr_panel_rgba_with_alpha(pal->accent, bd_a), 1.0);
-            tr_panel_draw_circle_dot(g, cr, up_x + 11.5, up_y + up_h * 0.5, 3.0, pal->accent_icon);
-            tr_panel_draw_text_box(g, cr, ulabel, up_x + 19.0, up_y, up_w - 24.0, up_h,
+            tr_rgba_t badge_col = upd_prs ? pal->accent_press
+                                : upd_hot ? pal->accent_hover
+                                          : pal->accent;
+            tr_panel_draw_icon_update_arrow(g, cr, up_x + 11.5, up_y + up_h * 0.5, 7.0,
+                                            badge_col, pal->accent_fg);
+            tr_panel_draw_text_box(g, cr, ulabel, up_x + 22.0, up_y, up_w - 28.0, up_h,
                                    &f_pill, pal->fg);
         } else {
             bool ver_hot = (hovered.kind == TR_HIT_FOOTER_VERSION);
@@ -500,7 +514,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
             }
             char ver_str[72];
             snprintf(ver_str, sizeof(ver_str), "v%s", st->version[0] ? st->version : TAILREMOTE_VERSION);
-            tr_panel_draw_text_box(g, cr, ver_str, (double)TR_OUTER_MARGIN, l->footer_version.y,
+            tr_panel_draw_text_box(g, cr, ver_str, l->content_x + (double)TR_OUTER_MARGIN, l->footer_version.y,
                                    l->footer_version.w, l->footer_version.h,
                                    &f_ver, ver_hot ? pal->fg_secondary : pal->fg_muted);
         }
@@ -512,7 +526,7 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
         tr_panel_measure_text(g, cr, st->toast_text, &f_pill, 280.0, &tw, &th);
         double box_w = tw + 24.0;
         double box_h = 28.0;
-        double box_x = ((double)l->width - box_w) * 0.5;
+        double box_x = l->content_x + (l->content_w - box_w) * 0.5;
         double box_y = l->footer.y - box_h - 10.0;
         tr_panel_fill_stroke_rounded_rect(g, cr, box_x, box_y, box_w, box_h, 14.0,
                                           pal->fg, tr_panel_rgba_make(0, 0, 0, 0), 0.0);
@@ -521,11 +535,32 @@ void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, int scale,
         tr_panel_draw_text_box(g, cr, st->toast_text, box_x, box_y, box_w, box_h, &f_toast, pal->bg);
     }
 
-    /* Crisp 1px outer frame hairline */
-    tr_panel_set_color(g, cr, tr_panel_rgba_with_alpha(pal->fg, pal->is_light ? 0.14 : 0.12));
-    g->set_line_width(cr, 1.0);
-    g->rectangle(cr, 0.5, 0.5, (double)l->width - 1.0, (double)l->height - 1.0);
-    g->stroke(cr);
+    /* 9. In-panel Update Available modal sheet */
+    if (st->update_sheet_open) {
+        tr_panel_draw_update_sheet(g, cr, l, pal, st, hovered, pressed);
+    }
+
+    if (shadow_pad > 0) {
+        g->restore(cr);
+        tr_rgba_t frame_col = pal->is_light
+                                  ? tr_panel_rgba_with_alpha(pal->fg, 0.13)
+                                  : tr_panel_rgba_make(1.0, 1.0, 1.0, 0.12);
+        tr_panel_path_rounded_rect(g, cr, 0.5, 0.5, (double)l->width - 1.0, (double)l->height - 1.0,
+                                   (double)TR_CARD_RADIUS - 0.5);
+        tr_panel_set_color(g, cr, frame_col);
+        g->set_line_width(cr, 1.0);
+        g->stroke(cr);
+        if (!pal->is_light) {
+            tr_panel_draw_top_specular(g, cr, 0.0, 0.0, (double)l->width, (double)l->height,
+                                       (double)TR_CARD_RADIUS, tr_panel_rgba_make(1.0, 1.0, 1.0, 0.08));
+        }
+    } else {
+        /* Crisp 1px outer frame hairline */
+        tr_panel_set_color(g, cr, tr_panel_rgba_with_alpha(pal->fg, pal->is_light ? 0.14 : 0.12));
+        g->set_line_width(cr, 1.0);
+        g->rectangle(cr, 0.5, 0.5, (double)l->width - 1.0, (double)l->height - 1.0);
+        g->stroke(cr);
+    }
 
     g->restore(cr);
 }

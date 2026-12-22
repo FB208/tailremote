@@ -6,6 +6,8 @@ enum BinaryInputFrame: Equatable {
     case mouseButton(down: Bool, modifiers: UInt8, button: UInt8, x: UInt16, y: UInt16, seq: UInt32)
     case wheel(modifiers: UInt8, isPixel: Bool, hasCoords: Bool, x: UInt16, y: UInt16, dx: Float, dy: Float)
     case key(down: Bool, modifiers: UInt8, isRepeat: Bool, code: String)
+    case text(String)
+    case magnify(phase: UInt8, hasPos: Bool, x: UInt16, y: UInt16, amount: Float)
 
     static func decode(_ data: Data) -> BinaryInputFrame? {
         guard !data.isEmpty else { return nil }
@@ -70,6 +72,27 @@ enum BinaryInputFrame: Equatable {
                 let codeBuf = UnsafeBufferPointer(start: base.advanced(by: 4), count: codeLen)
                 guard let code = String(bytes: codeBuf, encoding: .utf8) else { return nil }
                 return .key(down: tag == 0x05, modifiers: mods, isRepeat: isRepeat, code: code)
+            case 0x07:
+                guard count >= 3 else { return nil }
+                let byteLen = Int(UInt16(base[1]) | (UInt16(base[2]) << 8))
+                guard byteLen > 0, count >= 3 + byteLen else { return nil }
+                let textBuf = UnsafeBufferPointer(start: base.advanced(by: 3), count: byteLen)
+                guard let text = String(bytes: textBuf, encoding: .utf8) else { return nil }
+                return .text(text)
+            case 0x08:
+                guard count == 11 else { return nil }
+                let phase = base[1]
+                guard phase <= 2 else { return nil }
+                let hasPos = (base[2] & 1) != 0
+                let x = UInt16(base[3]) | (UInt16(base[4]) << 8)
+                let y = UInt16(base[5]) | (UInt16(base[6]) << 8)
+                let amountBits = UInt32(base[7])
+                    | (UInt32(base[8]) << 8)
+                    | (UInt32(base[9]) << 16)
+                    | (UInt32(base[10]) << 24)
+                let amount = Float(bitPattern: amountBits)
+                guard amount.isFinite else { return nil }
+                return .magnify(phase: phase, hasPos: hasPos, x: x, y: y, amount: amount)
             default:
                 return nil
             }
@@ -129,7 +152,7 @@ final class PlatformInputSession: NSObject {
             let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)
             if Self.modifierKeys.contains(key) { event?.type = .flagsChanged }
             event?.flags = []
-            event?.post(tap: .cghidEventTap)
+            if let event { postEvent(event) }
         }
         keysDown.removeAll()
         if !buttonsDown.isEmpty, let point = CGEvent(source: nil)?.location ?? lastPointerLocation {
@@ -158,136 +181,8 @@ final class PlatformInputSession: NSObject {
     }
 
     func handleDirect(_ data: Data) {
-        guard let first = data.first else { return }
-        if first != 0x7B {
-            guard let frame = BinaryInputFrame.decode(data) else { return }
-            handleBinary(frame)
-            return
-        }
-        guard let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        switch message["type"] as? String {
-        case "pointer":
-            guard let nx = message["x"] as? Double,
-                  let ny = message["y"] as? Double,
-                  let point = point(normalizedX: nx, normalizedY: ny),
-                  let action = message["action"] as? String else { return }
-            let buttons = message["buttons"] as? Int ?? 0
-            let seq = (message["seq"] as? Int).flatMap { $0 > 0 ? UInt32(truncatingIfNeeded: $0) : nil } ?? 0
-            if seq != 0 {
-                if action == "move" && hasPointerSeq && Int32(bitPattern: seq &- lastPointerSeq) <= 0 { return }
-                if !hasPointerSeq || Int32(bitPattern: seq &- lastPointerSeq) > 0 {
-                    lastPointerSeq = seq
-                    hasPointerSeq = true
-                }
-            }
-            let previousLocation = lastPointerLocation
-            let buttonNumber: Int64
-            let type: CGEventType
-            if action == "move" {
-                if buttons & 1 != 0 { (buttonNumber, type) = (0, .leftMouseDragged) }
-                else if buttons & 2 != 0 { (buttonNumber, type) = (1, .rightMouseDragged) }
-                else if buttons & 4 != 0 { (buttonNumber, type) = (2, .otherMouseDragged) }
-                else if buttons & 8 != 0 { (buttonNumber, type) = (3, .otherMouseDragged) }
-                else if buttons & 16 != 0 { (buttonNumber, type) = (4, .otherMouseDragged) }
-                else { (buttonNumber, type) = (0, .mouseMoved) }
-            } else {
-                guard action == "down" || action == "up",
-                      let domButton = message["button"] as? Int,
-                      let mapped = Self.cgButtonNumber(for: domButton) else { return }
-                let down = action == "down"
-                buttonNumber = mapped
-                type = mapped == 0 ? (down ? .leftMouseDown : .leftMouseUp)
-                     : mapped == 1 ? (down ? .rightMouseDown : .rightMouseUp)
-                     : (down ? .otherMouseDown : .otherMouseUp)
-            }
-            let eventPoint: CGPoint
-            let deltaX: Int64
-            let deltaY: Int64
-            if type == .mouseMoved {
-                let resolved = Self.resolvePointerMove(
-                    point: point,
-                    normalizedX: nx,
-                    normalizedY: ny,
-                    previous: previousLocation,
-                    bounds: bounds
-                )
-                eventPoint = resolved.point
-                deltaX = resolved.deltaX
-                deltaY = resolved.deltaY
-            } else {
-                eventPoint = point
-                deltaX = 0
-                deltaY = 0
-            }
-            lastPointerLocation = eventPoint
-            guard let event = Self.makeMouseEvent(
-                type: type,
-                point: eventPoint,
-                cgButtonNumber: buttonNumber,
-                deltaX: deltaX,
-                deltaY: deltaY
-            ) else { return }
-            if action != "move" {
-                if action == "down" {
-                    if !buttonsDown.contains(buttonNumber) { buttonsDown.append(buttonNumber) }
-                } else {
-                    buttonsDown.removeAll { $0 == buttonNumber }
-                }
-                event.setIntegerValueField(.mouseEventClickState, value: Int64(message["clickCount"] as? Int ?? 1))
-            }
-            event.flags = flags(from: message)
-            postEvent(event)
-
-        case "magnify":
-            guard let point = point(from: message),
-                  let amount = message["amount"] as? Double, amount.isFinite else { return }
-            switch message["phase"] as? String {
-            case "begin":
-                pinchLocation = point
-                postMagnify(at: point, phase: 1, amount: 0)
-            case "change" where pinchLocation != nil:
-                pinchLocation = point
-                postMagnify(at: point, phase: 2, amount: amount)
-            case "end" where pinchLocation != nil:
-                postMagnify(at: point, phase: 4, amount: 0)
-                pinchLocation = nil
-            default:
-                return
-            }
-
-        case "wheel":
-            guard let point = point(from: message),
-                  let dx = message["dx"] as? Double, let dy = message["dy"] as? Double,
-                  let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
-                                      wheel1: wheelDelta(dy), wheel2: wheelDelta(dx), wheel3: 0) else { return }
-            event.location = point
-            event.flags = flags(from: message)
-            postEvent(event)
-
-        case "key":
-            guard let code = message["code"] as? String,
-                  let action = message["action"] as? String, action == "down" || action == "up" else { return }
-            postKey(
-                code: code,
-                down: action == "down",
-                modifiers: message["modifiers"] as? Int ?? 0,
-                isRepeat: message["repeat"] as? Bool == true
-            )
-
-        case "text":
-            guard let text = message["text"] as? String else { return }
-            for character in text {
-                let units = Array(String(character).utf16)
-                for down in [true, false] {
-                    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { return }
-                    event.flags = []
-                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                    event.post(tap: .cghidEventTap)
-                }
-            }
-        default:
-            return
-        }
+        guard let frame = BinaryInputFrame.decode(data) else { return }
+        handleBinary(frame)
     }
 
     private func handleBinary(_ frame: BinaryInputFrame) {
@@ -395,6 +290,34 @@ final class PlatformInputSession: NSObject {
 
         case .key(let down, let mods, let isRepeat, let code):
             postKey(code: code, down: down, modifiers: Int(mods), isRepeat: isRepeat)
+
+        case .text(let text):
+            postText(text)
+
+        case .magnify(let phase, let hasPos, let xRaw, let yRaw, let amount):
+            let location: CGPoint
+            if hasPos {
+                let nx = Double(xRaw) / 65535.0
+                let ny = Double(yRaw) / 65535.0
+                guard let pt = point(normalizedX: nx, normalizedY: ny) else { return }
+                location = pt
+            } else {
+                guard let pt = pinchLocation ?? lastPointerLocation ?? CGEvent(source: nil)?.location else { return }
+                location = pt
+            }
+            switch phase {
+            case 0:
+                pinchLocation = location
+                postMagnify(at: location, phase: 1, amount: 0)
+            case 1 where pinchLocation != nil:
+                pinchLocation = location
+                postMagnify(at: location, phase: 2, amount: Double(amount))
+            case 2 where pinchLocation != nil:
+                postMagnify(at: location, phase: 4, amount: 0)
+                pinchLocation = nil
+            default:
+                return
+            }
         }
     }
 
@@ -483,31 +406,179 @@ final class PlatformInputSession: NSObject {
         postEvent(event)
     }
 
+    struct TextKeyStroke: Equatable {
+        let keyCode: CGKeyCode
+        let flags: CGEventFlags
+    }
+
+    private func postText(_ text: String) {
+        let layoutMap = Self.currentKeyboardLayoutASCIIMap()
+        for character in text {
+            if let stroke = Self.resolveASCIITextKeyStroke(for: character, layoutMap: layoutMap) {
+                for down in [true, false] {
+                    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: stroke.keyCode, keyDown: down) else { return }
+                    event.flags = stroke.flags
+                    postEvent(event)
+                }
+            } else {
+                let units = Array(String(character).utf16)
+                for down in [true, false] {
+                    guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) else { return }
+                    event.flags = []
+                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                    postEvent(event)
+                }
+            }
+        }
+    }
+
+    static func resolveASCIITextKeyStroke(
+        for character: Character,
+        layoutMap: [UInt16: TextKeyStroke]? = nil
+    ) -> TextKeyStroke? {
+        if character == "\n" || character == "\r" || character == "\r\n" {
+            return TextKeyStroke(keyCode: 0x24, flags: [])
+        }
+        if character == "\t" {
+            return TextKeyStroke(keyCode: 0x30, flags: [])
+        }
+        let scalars = character.unicodeScalars
+        guard scalars.count == 1, let scalar = scalars.first,
+              scalar.value >= 0x20, scalar.value <= 0x7E else {
+            return nil
+        }
+        let utf16 = UInt16(scalar.value)
+        if let layoutMap, let mapped = layoutMap[utf16] {
+            return mapped
+        }
+        return usANSIKeyStrokes[utf16]
+    }
+
+    private static var cachedLayoutSourceKey: String?
+    private static var cachedLayoutASCIIMap: [UInt16: TextKeyStroke] = [:]
+
+    private static func inputSourceID(_ source: TISInputSource) -> String {
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return "" }
+        return Unmanaged<CFString>.fromOpaque(raw).takeUnretainedValue() as String
+    }
+
+    private static func mergeLayoutASCIIMap(from source: TISInputSource, into map: inout [UInt16: TextKeyStroke]) {
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+        guard let bytes = CFDataGetBytePtr(data) else { return }
+        let layoutPtr = bytes.withMemoryRebound(to: UCKeyboardLayout.self, capacity: 1) { $0 }
+        let kbdType = UInt32(LMGetKbdType())
+        let modifierLevels: [(UInt32, CGEventFlags)] = [
+            (0, []),
+            (UInt32(shiftKey >> 8) & 0xFF, .maskShift),
+            (UInt32(optionKey >> 8) & 0xFF, .maskAlternate),
+            (UInt32((shiftKey | optionKey) >> 8) & 0xFF, [.maskShift, .maskAlternate]),
+        ]
+        for (modState, flags) in modifierLevels {
+            for keyCode in textLookupKeyCodes {
+                var deadKeyState: UInt32 = 0
+                var chars = [UniChar](repeating: 0, count: 4)
+                var actualLen = 0
+                let status = UCKeyTranslate(
+                    layoutPtr,
+                    keyCode,
+                    UInt16(kUCKeyActionDown),
+                    modState,
+                    kbdType,
+                    OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                    &deadKeyState,
+                    chars.count,
+                    &actualLen,
+                    &chars
+                )
+                if status == noErr, deadKeyState == 0, actualLen == 1,
+                   chars[0] >= 0x20, chars[0] <= 0x7E, map[chars[0]] == nil {
+                    map[chars[0]] = TextKeyStroke(keyCode: keyCode, flags: flags)
+                }
+            }
+        }
+    }
+
+    static func currentKeyboardLayoutASCIIMap() -> [UInt16: TextKeyStroke] {
+        let current = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()
+        let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue()
+        let cacheKey = "\(current.map(inputSourceID) ?? "")|\(ascii.map(inputSourceID) ?? "")"
+        if cachedLayoutSourceKey == cacheKey {
+            return cachedLayoutASCIIMap
+        }
+        var map: [UInt16: TextKeyStroke] = [:]
+        map.reserveCapacity(95)
+        if let current {
+            mergeLayoutASCIIMap(from: current, into: &map)
+        }
+        if let ascii, map.count < 95 {
+            mergeLayoutASCIIMap(from: ascii, into: &map)
+        }
+        cachedLayoutSourceKey = cacheKey
+        cachedLayoutASCIIMap = map
+        return map
+    }
+
+    private static let textLookupKeyCodes: [CGKeyCode] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
+        0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23,
+        0x25, 0x26, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x31,
+        0x32, 0x5D, 0x5E,
+    ]
+
+    static let usANSIKeyStrokes: [UInt16: TextKeyStroke] = {
+        let pairs: [(String, CGKeyCode, Bool)] = [
+            ("a", 0x00, false), ("A", 0x00, true), ("s", 0x01, false), ("S", 0x01, true),
+            ("d", 0x02, false), ("D", 0x02, true), ("f", 0x03, false), ("F", 0x03, true),
+            ("h", 0x04, false), ("H", 0x04, true), ("g", 0x05, false), ("G", 0x05, true),
+            ("z", 0x06, false), ("Z", 0x06, true), ("x", 0x07, false), ("X", 0x07, true),
+            ("c", 0x08, false), ("C", 0x08, true), ("v", 0x09, false), ("V", 0x09, true),
+            ("b", 0x0B, false), ("B", 0x0B, true), ("q", 0x0C, false), ("Q", 0x0C, true),
+            ("w", 0x0D, false), ("W", 0x0D, true), ("e", 0x0E, false), ("E", 0x0E, true),
+            ("r", 0x0F, false), ("R", 0x0F, true), ("y", 0x10, false), ("Y", 0x10, true),
+            ("t", 0x11, false), ("T", 0x11, true), ("1", 0x12, false), ("!", 0x12, true),
+            ("2", 0x13, false), ("@", 0x13, true), ("3", 0x14, false), ("#", 0x14, true),
+            ("4", 0x15, false), ("$", 0x15, true), ("6", 0x16, false), ("^", 0x16, true),
+            ("5", 0x17, false), ("%", 0x17, true), ("=", 0x18, false), ("+", 0x18, true),
+            ("9", 0x19, false), ("(", 0x19, true), ("7", 0x1A, false), ("&", 0x1A, true),
+            ("-", 0x1B, false), ("_", 0x1B, true), ("8", 0x1C, false), ("*", 0x1C, true),
+            ("0", 0x1D, false), (")", 0x1D, true), ("]", 0x1E, false), ("}", 0x1E, true),
+            ("o", 0x1F, false), ("O", 0x1F, true), ("u", 0x20, false), ("U", 0x20, true),
+            ("[", 0x21, false), ("{", 0x21, true), ("i", 0x22, false), ("I", 0x22, true),
+            ("p", 0x23, false), ("P", 0x23, true), ("l", 0x25, false), ("L", 0x25, true),
+            ("j", 0x26, false), ("J", 0x26, true), ("'", 0x27, false), ("\"", 0x27, true),
+            ("k", 0x28, false), ("K", 0x28, true), (";", 0x29, false), (":", 0x29, true),
+            ("\\", 0x2A, false), ("|", 0x2A, true), (",", 0x2B, false), ("<", 0x2B, true),
+            ("/", 0x2C, false), ("?", 0x2C, true), ("n", 0x2D, false), ("N", 0x2D, true),
+            ("m", 0x2E, false), ("M", 0x2E, true), (".", 0x2F, false), (">", 0x2F, true),
+            (" ", 0x31, false), ("`", 0x32, false), ("~", 0x32, true),
+        ]
+        var map: [UInt16: TextKeyStroke] = [:]
+        map.reserveCapacity(pairs.count)
+        for (str, code, shifted) in pairs {
+            map[str.utf16.first!] = TextKeyStroke(keyCode: code, flags: shifted ? .maskShift : [])
+        }
+        return map
+    }()
+
     private func postMagnify(at point: CGPoint, phase: Int64, amount: Double) {
-        // CoreGraphics gesture fields used by WebKit's macOS event tests.
         guard let event = CGEvent(source: nil) else { return }
         event.type = CGEventType(rawValue: 29)!
         event.location = point
         event.setIntegerValueField(CGEventField(rawValue: 110)!, value: 8)
         event.setIntegerValueField(CGEventField(rawValue: 132)!, value: phase)
         event.setDoubleValueField(CGEventField(rawValue: 113)!, value: amount)
-        event.post(tap: .cghidEventTap)
+        postEvent(event)
     }
 
     private func point(normalizedX x: Double, normalizedY y: Double) -> CGPoint? {
-        // Quartz takes global points with a top-left origin, even on a Retina screen.
         guard !bounds.isEmpty else { return nil }
         return CGPoint(x: bounds.minX + min(max(x, 0), 1) * (bounds.width - 1),
                        y: bounds.minY + min(max(y, 0), 1) * (bounds.height - 1))
     }
 
-    private func point(from message: [String: Any]) -> CGPoint? {
-        guard let x = message["x"] as? Double, let y = message["y"] as? Double else { return nil }
-        return point(normalizedX: x, normalizedY: y)
-    }
-
     private func wheelDelta(_ webDelta: Double) -> Int32 {
-        // DOM deltas increase down/right. Quartz wheel deltas increase up/left.
         Int32(min(max(-webDelta.rounded(), Double(Int32.min)), Double(Int32.max)))
     }
 
@@ -519,10 +590,6 @@ final class PlatformInputSession: NSObject {
         if bits & 8 != 0 { flags.insert(.maskCommand) }
         if bits & 16 != 0 { flags.insert(.maskAlphaShift) }
         return flags
-    }
-
-    private func flags(from message: [String: Any]) -> CGEventFlags {
-        flags(fromBits: message["modifiers"] as? Int ?? 0)
     }
 
     private static let fnKeyCode: CGKeyCode = 0x3F

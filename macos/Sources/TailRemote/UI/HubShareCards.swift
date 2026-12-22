@@ -84,8 +84,7 @@ enum QRCodeImage {
             }
         }
 
-        // Draw the three 7x7 finder patterns with only the outer-facing corner rounded
-        // (the other three corners stay sharp so the QR feels crisp and architectural).
+        // Draw the three 7x7 finder patterns with only the outer-facing corner rounded.
         enum OuterCorner { case topLeft, topRight, bottomLeft }
         func oneCornerPath(_ r: CGRect, corner: OuterCorner, radius: CGFloat) -> CGPath {
             let p = CGMutablePath()

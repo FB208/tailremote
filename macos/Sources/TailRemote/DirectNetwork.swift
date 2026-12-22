@@ -5,6 +5,14 @@ import Security
 struct DirectNetworkConfig: Equatable, Sendable {
     static let defaultPort: UInt16 = 7444
 
+    static func isValidPort(_ port: Int) -> Bool {
+        (1024...65535).contains(port) && port != Int(TSAccess.localPort) && port != TSAccess.remotePort
+    }
+
+    static func isValidPort(_ port: UInt16) -> Bool {
+        isValidPort(Int(port))
+    }
+
     var enabled: Bool = false
     var port: UInt16 = defaultPort
     var token: String = ""
@@ -107,7 +115,7 @@ enum DirectNetwork {
         )
     }
 
-    private static func normalizeMappedIPv4(_ raw: String) -> String {
+    static func normalizeMappedIPv4(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.hasPrefix("["), value.hasSuffix("]") {
             value = String(value.dropFirst().dropLast())
@@ -327,10 +335,68 @@ enum JSONObject {
         return v
     }
 
+    static func optDouble(_ dict: [String: Any], _ key: String) throws -> Double? {
+        guard let raw = dict[key], !(raw is NSNull) else { return nil }
+        guard let v = double(dict, key), v.isFinite else { throw PlatformError("Invalid \(key).", status: 400) }
+        return v
+    }
+
     static func optString(_ dict: [String: Any], _ key: String) throws -> String? {
         guard let raw = dict[key], !(raw is NSNull) else { return nil }
         guard let v = raw as? String else { throw PlatformError("Invalid \(key).", status: 400) }
         return v
+    }
+}
+
+private func writeAtomicPrivateFile(_ data: Data, to url: URL) throws {
+    let dir = url.deletingLastPathComponent()
+    let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
+    let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    var closed = false
+    defer {
+        if !closed { _ = Darwin.close(fd) }
+    }
+    guard Darwin.fchmod(fd, 0o600) == 0 else {
+        let err = errno
+        _ = Darwin.close(fd)
+        closed = true
+        _ = Darwin.unlink(tmpPath)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+    }
+    let writeErr: Int32 = data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return 0 }
+        var written = 0
+        while written < rawBuf.count {
+            let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return errno
+            }
+            written += n
+        }
+        return 0
+    }
+    if writeErr != 0 || Darwin.fsync(fd) != 0 {
+        let err = writeErr != 0 ? writeErr : errno
+        _ = Darwin.close(fd)
+        closed = true
+        _ = Darwin.unlink(tmpPath)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+    }
+    let closeRc = Darwin.close(fd)
+    closed = true
+    if closeRc != 0 {
+        let err = errno
+        _ = Darwin.unlink(tmpPath)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+    }
+    if Darwin.rename(tmpPath, url.path) != 0 {
+        let err = errno
+        _ = Darwin.unlink(tmpPath)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
     }
 }
 
@@ -345,13 +411,24 @@ enum SettingsStore {
         return support.appending(path: "TailRemote/settings.json")
     }
 
-    static func loadDirectNetwork(from url: URL = defaultURL) -> DirectNetworkConfig {
-        guard let sub = readDictionary(from: url)["directNetwork"] as? [String: Any],
-              var decoded = DirectNetworkConfig(dictionary: sub) else {
-            return DirectNetworkConfig()
+    static func loadDirectNetwork(
+        from url: URL = defaultURL,
+        tailscaleInstalled: () -> Bool = { TSAccess.isInstalled() }
+    ) -> DirectNetworkConfig {
+        let root = readDictionary(from: url)
+        if let sub = root["directNetwork"] as? [String: Any] {
+            if var decoded = DirectNetworkConfig(dictionary: sub) {
+                if decoded.port == 0 { decoded.port = DirectNetworkConfig.defaultPort }
+                return decoded
+            }
+            if let enabled = JSONObject.bool(sub, "enabled") {
+                let port = JSONObject.int(sub, "port").flatMap { (1...65535).contains($0) ? UInt16($0) : nil }
+                    ?? DirectNetworkConfig.defaultPort
+                let token = (sub["token"] as? String) ?? ""
+                return DirectNetworkConfig(enabled: enabled, port: port, token: token)
+            }
         }
-        if decoded.port == 0 { decoded.port = DirectNetworkConfig.defaultPort }
-        return decoded
+        return DirectNetworkConfig(enabled: !tailscaleInstalled())
     }
 
     static func saveDirectNetwork(_ config: DirectNetworkConfig, to url: URL = defaultURL) throws {
@@ -433,54 +510,7 @@ enum SettingsStore {
         )
         repairPrivatePermissions(for: url)
         let data = try JSONSerialization.data(withJSONObject: dict, options: [.prettyPrinted, .sortedKeys])
-        let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
-        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        var closed = false
-        defer {
-            if !closed { _ = Darwin.close(fd) }
-        }
-        guard Darwin.fchmod(fd, 0o600) == 0 else {
-            let err = errno
-            _ = Darwin.close(fd)
-            closed = true
-            _ = Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
-        let writeErr: Int32 = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return 0 }
-            var written = 0
-            while written < rawBuf.count {
-                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return errno
-                }
-                written += n
-            }
-            return 0
-        }
-        if writeErr != 0 || Darwin.fsync(fd) != 0 {
-            let err = writeErr != 0 ? writeErr : errno
-            _ = Darwin.close(fd)
-            closed = true
-            _ = Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
-        let closeRc = Darwin.close(fd)
-        closed = true
-        if closeRc != 0 {
-            let err = errno
-            _ = Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
-        if Darwin.rename(tmpPath, url.path) != 0 {
-            let err = errno
-            _ = Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
+        try writeAtomicPrivateFile(data, to: url)
     }
 }
 
@@ -583,57 +613,7 @@ enum LocalKeyStore {
         }
         let lockFD = try acquireLock(for: url, createDir: true)
         defer { releaseLock(lockFD) }
-        let dir = url.deletingLastPathComponent()
-
-        let tmpPath = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp").path
-        let fd = Darwin.open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        var closed = false
-        defer {
-            if !closed { _ = Darwin.close(fd) }
-        }
-        guard Darwin.fchmod(fd, 0o600) == 0 else {
-            let err = errno
-            _ = Darwin.close(fd)
-            closed = true
-            _ = Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
-        let data = Data((key + "\n").utf8)
-        let writeErr: Int32 = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return 0 }
-            var written = 0
-            while written < rawBuf.count {
-                let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    return errno
-                }
-                written += n
-            }
-            return 0
-        }
-        if writeErr != 0 || Darwin.fsync(fd) != 0 {
-            let err = writeErr != 0 ? writeErr : errno
-            _ = Darwin.close(fd)
-            closed = true
-            _ = Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
-        let closeRc = Darwin.close(fd)
-        closed = true
-        if closeRc != 0 {
-            let err = errno
-            _ = Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
-        if Darwin.rename(tmpPath, url.path) != 0 {
-            let err = errno
-            _ = Darwin.unlink(tmpPath)
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
-        }
+        try writeAtomicPrivateFile(Data((key + "\n").utf8), to: url)
     }
 
     static func read(from url: URL = defaultURL) -> String? {

@@ -1,6 +1,7 @@
 #include "InstallerInternal.h"
 #include "Firewall.h"
 #include "I18n.h"
+#include "ProtectedFs.h"
 #include "SetupError.h"
 #include "SmallContainers.h"
 #include "WinFs.h"
@@ -23,13 +24,7 @@ std::wstring gPayloadDir;
 DWORD gSetupUiPid = 0;
 
 bool isElevated() {
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
-    TOKEN_ELEVATION elev{};
-    DWORD sz = sizeof(elev);
-    bool ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated != 0;
-    CloseHandle(tok);
-    return ok;
+    return tv::fs::isCurrentProcessElevated();
 }
 
 bool isServiceInstalled() {
@@ -274,24 +269,10 @@ static void stopRunningInstances() {
     Sleep(250);
 }
 
-static void enableProcessPrivilege(const wchar_t *privName) {
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
-    LUID luid{};
-    if (LookupPrivilegeValueW(nullptr, privName, &luid)) {
-        TOKEN_PRIVILEGES tp{};
-        tp.PrivilegeCount = 1;
-        tp.Privileges[0].Luid = luid;
-        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
-    }
-    CloseHandle(tok);
-}
-
 bool hardenInstallDirAcl(const std::wstring &targetDir, std::wstring &errOut, DWORD *winErrOut) {
     if (winErrOut) *winErrOut = 0;
-    enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
-    enableProcessPrivilege(SE_RESTORE_NAME);
+    fs::enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
+    fs::enableProcessPrivilege(SE_RESTORE_NAME);
 
     // Owner: BUILTIN\Administrators; Protected DACL (no inheritance, replaces all existing ACEs):
     //   SYSTEM: Full Control (OI)(CI)

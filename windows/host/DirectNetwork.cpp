@@ -2,6 +2,7 @@
 #include "I18n.h"
 #include "SettingsStore.h"
 #include "SmallContainers.h"
+#include "Tailnet.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -152,16 +153,23 @@ bool constantTimeEqual(std::string_view a, std::string_view b) {
     return diff == 0;
 }
 
-DirectConfig loadDirectConfig() {
+DirectConfig parseDirectConfig(JsonVal root, bool tailscaleInstalled) {
     DirectConfig cfg;
-    auto doc = settings::read();
-    auto sub = doc["directNetwork"];
-    if (!sub.isObject()) return cfg;
+    auto sub = root["directNetwork"];
+    if (!sub.isObject() || !sub["enabled"].isBool()) {
+        cfg.enabled = !tailscaleInstalled;
+        return cfg;
+    }
     cfg.enabled = sub.boolean("enabled", false);
     int port = sub.i32("port", int(DirectConfig::kDefaultPort));
     cfg.port = isValidDirectPort(port) ? static_cast<uint16_t>(port) : DirectConfig::kDefaultPort;
     cfg.token = sub.str("token");
     return cfg;
+}
+
+DirectConfig loadDirectConfig() {
+    auto doc = settings::read();
+    return parseDirectConfig(doc.root(), isTailscaleInstalled());
 }
 
 bool saveDirectConfig(const DirectConfig& cfg, std::string* err) {

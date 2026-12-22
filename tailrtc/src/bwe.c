@@ -20,11 +20,6 @@
 #define BWE_SENT_BUCKET_US     20000LL
 #define BWE_OWD_WIN_US         10000000LL
 
-static uint16_t rd_be16(const uint8_t *p)
-{
-    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
 static uint32_t clamp_u32(double v, uint32_t lo, uint32_t hi)
 {
     if (v < (double)lo) return lo;
@@ -219,6 +214,7 @@ void tailrtc_bwe_on_packet_sent(tailrtc_bwe_t *bwe,
                                 uint16_t size_bytes,
                                 int is_rtx)
 {
+    (void)is_rtx;
     if (!bwe) {
         return;
     }
@@ -226,7 +222,6 @@ void tailrtc_bwe_on_packet_sent(tailrtc_bwe_t *bwe,
     slot->twcc_seq = twcc_seq;
     slot->size_bytes = size_bytes;
     slot->valid = 1u;
-    slot->is_rtx = is_rtx ? 1u : 0u;
     slot->reported = 0u;
     slot->send_time_us = send_time_us;
     fb_bitmap_clear(bwe, twcc_seq);
@@ -717,8 +712,8 @@ int tailrtc_bwe_on_twcc_feedback(tailrtc_bwe_t *bwe,
         payload_end = len - (size_t)pad_len;
     }
 
-    uint16_t base_seq = rd_be16(pkt + 12u);
-    uint16_t pkt_count = rd_be16(pkt + 14u);
+    uint16_t base_seq = tailrtc_rd_be16(pkt + 12u);
+    uint16_t pkt_count = tailrtc_rd_be16(pkt + 14u);
     if (pkt_count == 0u || pkt_count > TAILRTC_BWE_PKT_RING) {
         return -1;
     }
@@ -733,7 +728,7 @@ int tailrtc_bwe_on_twcc_feedback(tailrtc_bwe_t *bwe,
         if (off + 2u > payload_end) {
             return -1;
         }
-        uint16_t chunk = rd_be16(pkt + off);
+        uint16_t chunk = tailrtc_rd_be16(pkt + off);
         off += 2u;
 
         if ((chunk & 0x8000u) == 0u) {
@@ -813,7 +808,7 @@ int tailrtc_bwe_on_twcc_feedback(tailrtc_bwe_t *bwe,
             recv_time_us += (int64_t)d * 250LL;
             pkt_recv_us = recv_time_us;
         } else if (st == 2u) {
-            int16_t d = (int16_t)rd_be16(pkt + off);
+            int16_t d = (int16_t)tailrtc_rd_be16(pkt + off);
             off += 2u;
             recv_time_us += (int64_t)d * 250LL;
             pkt_recv_us = recv_time_us;

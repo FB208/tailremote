@@ -16,7 +16,8 @@ private func tailrtcVTOutputCallback(
     guard let session = box.session else { return }
     let refconBits = UInt64(UInt(bitPattern: sourceFrameRefCon))
     let wasForcedKeyFrame = (refconBits & 1) != 0
-    let encodeStartUs = refconBits >> 1
+    let encodeStartUs = (refconBits >> 1) & 0x7FFF_FFFF
+    let rtpTs90k = UInt32(truncatingIfNeeded: refconBits >> 32)
     if status == noErr, infoFlags.contains(.frameDropped) {
         if wasForcedKeyFrame {
             session.armKeyFrameAfterDrop()
@@ -28,22 +29,9 @@ private func tailrtcVTOutputCallback(
         session.armKeyFrame()
         return
     }
-    let nowUs = DispatchTime.now().uptimeNanoseconds / 1_000
-    let encodeDurationNs: UInt64 = (encodeStartUs > 0 && nowUs >= encodeStartUs)
-        ? (nowUs - encodeStartUs) * 1_000
-        : 0
-    let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-    let rtpTs90k: UInt32
-    if pts.isValid && pts.timescale > 0 {
-        if pts.timescale == 1_000_000_000 {
-            rtpTs90k = UInt32(truncatingIfNeeded: (UInt64(bitPattern: pts.value) &* 90) / 1_000_000)
-        } else {
-            let scaled = CMTimeConvertScale(pts, timescale: 90_000, method: .default)
-            rtpTs90k = UInt32(truncatingIfNeeded: scaled.value)
-        }
-    } else {
-        rtpTs90k = 0
-    }
+    let nowUs = (DispatchTime.now().uptimeNanoseconds / 1_000) & 0x7FFF_FFFF
+    let deltaUs = (nowUs &- encodeStartUs) & 0x7FFF_FFFF
+    let encodeDurationNs: UInt64 = (deltaUs < 60_000_000) ? deltaUs * 1_000 : 0
     session.handleEncodedSample(sampleBuffer, rtpTs90k: rtpTs90k, encodeDurationNs: encodeDurationNs)
 }
 
@@ -62,9 +50,9 @@ extension TailRTCSession {
             }
         }
         let sdpLevel = maxRecvLevelId ?? levelId
-        let verified = verifiedClientLevel.flatMap { CaptureLimits.hevcLevels.keys.contains($0) ? $0 : nil }
+        let verified = verifiedClientLevel.flatMap { $0 >= CaptureLimits.minHEVCLevel ? $0 : nil }
         if let effectiveLevel = [sdpLevel, verified].compactMap({ $0 }).max() {
-            let key = CaptureLimits.hevcLevels.keys.filter { $0 <= effectiveLevel }.max() ?? CaptureLimits.hevcLevels.keys.min()!
+            let key = CaptureLimits.hevcLevels.keys.filter { $0 <= effectiveLevel }.max() ?? CaptureLimits.minHEVCLevel
             return CaptureLimits.hevcLevels[key]!
         }
         return CaptureLimits.hevcLevels[153]!
@@ -73,7 +61,9 @@ extension TailRTCSession {
     static func resolveH264ProfileAndLimits(_ profileID: String) -> (CFString, CaptureLimits) {
         let lower = profileID.lowercased()
         let levelHex = lower.count == 6 ? String(lower.suffix(2)) : "32"
-        let limits = (H264HighLevel.formats["6400" + levelHex] ?? H264HighLevel.formats["640032"]!).captureLimits
+        let levelIdc = Int(levelHex, radix: 16) ?? 0x32
+        let matched = H264HighLevel.floorMatch(levelIdc)
+        let limits = matched.captureLimits
 
         let profileIdc = lower.count == 6 ? String(lower.prefix(2)) : "64"
         let vtProfile: CFString
@@ -105,7 +95,7 @@ extension TailRTCSession {
             default:   vtProfile = kVTProfileLevel_H264_Main_AutoLevel
             }
         case "64":
-            vtProfile = (H264HighLevel.formats["6400" + levelHex] ?? H264HighLevel.formats["640032"]!).profile
+            vtProfile = levelIdc > 0x34 ? kVTProfileLevel_H264_High_AutoLevel : matched.profile
         default:
             vtProfile = kVTProfileLevel_H264_Baseline_AutoLevel
         }
@@ -310,6 +300,7 @@ extension TailRTCSession {
         vtHeight = height
         vtWideGamut = wideGamut
         lastEncodeTimestampNs = 0
+        lastVTPtsNs = 0
         appliedExpectedFps = initExpectedFps
         appliedSettleActive = false
         statsLock.withLock { stats in
@@ -332,21 +323,40 @@ extension TailRTCSession {
         return CFEqual(raw, kCVImageBufferColorPrimaries_P3_D65)
     }
 
+    static let hevcMaxPtsStepNs: Int64 = 500_000_000
+
+    static func nextEncoderPtsNs(
+        timestampNs: Int64,
+        lastInputTimestampNs: Int64,
+        lastEncoderPtsNs: Int64,
+        minDeltaNs: Int64,
+        isHEVC: Bool
+    ) -> Int64 {
+        guard isHEVC, lastEncoderPtsNs > 0 else {
+            return timestampNs
+        }
+        let rawDeltaNs = (lastInputTimestampNs > 0 && timestampNs > lastInputTimestampNs)
+            ? (timestampNs - lastInputTimestampNs)
+            : minDeltaNs
+        let clampedDeltaNs = min(max(rawDeltaNs, 1_000_000), hevcMaxPtsStepNs)
+        return lastEncoderPtsNs &+ clampedDeltaNs
+    }
+
     func pushVideoFrame(_ pixelBuffer: CVPixelBuffer, timestampNs: Int64, forceKeyFrame: Bool) {
         let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
         guard width > 0, height > 0 else { return }
         let frameWideGamut = Self.isWideGamutPixelBuffer(pixelBuffer)
 
-        let (session, oldEncoder, lowLatency, shouldForceKF, frameDurationNs, expectedFpsUpdate, settleActive): (VTCompressionSession?, OwnedVTEncoder?, Bool, Bool, Int64, Int?, Bool) = encodeLock.withLock {
-            guard !isClosed else { return (nil, nil, false, false, 0, nil, false) }
+        let (session, oldEncoder, lowLatency, shouldForceKF, vtPtsNs, frameDurationNs, expectedFpsUpdate, settleActive): (VTCompressionSession?, OwnedVTEncoder?, Bool, Bool, Int64, Int64, Int?, Bool) = encodeLock.withLock {
+            guard !isClosed else { return (nil, nil, false, false, 0, 0, nil, false) }
             let (enc, old, isLL) = ensureEncoderLocked(width: width, height: height, wideGamut: frameWideGamut)
             let (kf, kfDropped, currentBps): (Bool, Bool, Int) = stateLock.withLock { state in
                 let result = forceKeyFrame || state.pendingKeyFrame
                 state.pendingKeyFrame = false
                 return (result, state.keyFrameDropCount > 0, state.targetBitrateBps)
             }
-            guard enc != nil else { return (nil, old, false, kf, 0, nil, false) }
+            guard enc != nil else { return (nil, old, false, kf, 0, 0, nil, false) }
 
             let settleMode = isPostStopSettle && !kf
             let encFps = max(1, targetFps)
@@ -359,6 +369,14 @@ extension TailRTCSession {
             } else {
                 clampedDeltaNs = minDeltaNs
             }
+            let nextPtsNs = Self.nextEncoderPtsNs(
+                timestampNs: timestampNs,
+                lastInputTimestampNs: lastEncodeTimestampNs,
+                lastEncoderPtsNs: lastVTPtsNs,
+                minDeltaNs: minDeltaNs,
+                isHEVC: isHEVC
+            )
+            lastVTPtsNs = nextPtsNs
             if timestampNs > lastEncodeTimestampNs {
                 lastEncodeTimestampNs = timestampNs
             }
@@ -410,7 +428,7 @@ extension TailRTCSession {
                     }
                 }
             }
-            return (enc, old, isLL, kf, clampedDeltaNs, nextExpectedFps, settleActiveResult)
+            return (enc, old, isLL, kf, nextPtsNs, clampedDeltaNs, nextExpectedFps, settleActiveResult)
         }
 
         if let oldEncoder {
@@ -436,10 +454,13 @@ extension TailRTCSession {
             )
         }
 
-        let pts = CMTime(value: timestampNs, timescale: 1_000_000_000)
+        let pts = CMTime(value: vtPtsNs, timescale: 1_000_000_000)
         let frameDuration = CMTime(value: frameDurationNs, timescale: 1_000_000_000)
-        let encodeStartUs = DispatchTime.now().uptimeNanoseconds / 1_000
-        let refconBits = (encodeStartUs << 1) | (shouldForceKF ? 1 : 0)
+        let rtpTs90k = timestampNs > 0
+            ? UInt32(truncatingIfNeeded: (UInt64(bitPattern: timestampNs) &* 90) / 1_000_000)
+            : 0
+        let encodeStartUs = (DispatchTime.now().uptimeNanoseconds / 1_000) & 0x7FFF_FFFF
+        let refconBits = (UInt64(rtpTs90k) << 32) | (encodeStartUs << 1) | (shouldForceKF ? 1 : 0)
         let sourceRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: refconBits))
         let encStatus = VTCompressionSessionEncodeFrame(
             session,
@@ -579,8 +600,11 @@ extension TailRTCSession {
                     return tailrtc_send_video_frame_ex(activeRTC, &frame)
                 }
             }
-            if sendRc <= 0 {
+            if sendRc == 0 {
                 stateLock.withLock { $0.pendingKeyFrame = true }
+                return false
+            }
+            if sendRc < 0 {
                 return false
             }
             return true

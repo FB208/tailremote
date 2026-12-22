@@ -172,6 +172,9 @@ Encoder::~Encoder() {
     codecApi_.Reset();
     st_.reset();
     pool_.clear();
+    swInBuffer_.Reset();
+    swInSample_.Reset();
+    swInBufferSize_ = 0;
     uploadStaging_.Reset();
     staging_.Reset();
     if (context_) context_->Flush();
@@ -201,6 +204,9 @@ bool Encoder::open(ID3D11Device* device, const std::string& backend, int w, int 
     lastPts_ = 0;
     lastMfTime_ = 0;
     hasLastPts_ = false;
+    swInBuffer_.Reset();
+    swInSample_.Reset();
+    swInBufferSize_ = 0;
     st_->stopping.store(false, std::memory_order_relaxed);
     st_->activeInvokes = 0;
     st_->inputCredits = 0;

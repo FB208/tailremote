@@ -37,20 +37,29 @@ struct HubState: Equatable {
     let updaterState: AppUpdater.State
     let appVersion: String
 
+    static func activeDirectIP(
+        enabled: Bool,
+        token: String,
+        interfaces: [DirectNetworkInterface],
+        selectedAddress: String
+    ) -> String? {
+        guard enabled, !token.isEmpty else { return nil }
+        return interfaces.first(where: { $0.address == selectedAddress })?.address
+            ?? interfaces.first?.address
+    }
+
     var directShareURL: String? {
-        guard directEnabled, !directToken.isEmpty else { return nil }
-        let ip = directInterfaces.first(where: { $0.address == selectedDirectAddress })?.address
-            ?? directInterfaces.first?.address
-        guard let ip else { return nil }
-        return DirectNetwork.shareURL(ip: ip, port: directPort, token: directToken)
+        Self.activeDirectIP(
+            enabled: directEnabled, token: directToken,
+            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
+        ).map { DirectNetwork.shareURL(ip: $0, port: directPort, token: directToken) }
     }
 
     var directQRURL: String? {
-        guard directEnabled, !directToken.isEmpty else { return nil }
-        let ip = directInterfaces.first(where: { $0.address == selectedDirectAddress })?.address
-            ?? directInterfaces.first?.address
-        guard let ip else { return nil }
-        return DirectNetwork.qrURL(ip: ip, port: directPort, token: directToken)
+        Self.activeDirectIP(
+            enabled: directEnabled, token: directToken,
+            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
+        ).map { DirectNetwork.qrURL(ip: $0, port: directPort, token: directToken) }
     }
 }
 
@@ -192,19 +201,17 @@ final class HubViewModel {
     }
 
     var directShareURL: String? {
-        guard directEnabled, !directToken.isEmpty else { return nil }
-        let ip = directInterfaces.first(where: { $0.address == selectedDirectAddress })?.address
-            ?? directInterfaces.first?.address
-        guard let ip else { return nil }
-        return DirectNetwork.shareURL(ip: ip, port: directPort, token: directToken)
+        HubState.activeDirectIP(
+            enabled: directEnabled, token: directToken,
+            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
+        ).map { DirectNetwork.shareURL(ip: $0, port: directPort, token: directToken) }
     }
 
     var directQRURL: String? {
-        guard directEnabled, !directToken.isEmpty else { return nil }
-        let ip = directInterfaces.first(where: { $0.address == selectedDirectAddress })?.address
-            ?? directInterfaces.first?.address
-        guard let ip else { return nil }
-        return DirectNetwork.qrURL(ip: ip, port: directPort, token: directToken)
+        HubState.activeDirectIP(
+            enabled: directEnabled, token: directToken,
+            interfaces: directInterfaces, selectedAddress: selectedDirectAddress
+        ).map { DirectNetwork.qrURL(ip: $0, port: directPort, token: directToken) }
     }
 
     init(
@@ -630,6 +637,7 @@ final class HubViewModel {
             } catch {
                 caught = error
             }
+            PlatformStatusCache.shared.invalidate()
             self.handleServiceToggleResult(
                 .launchAtLogin,
                 enabled: enabled,

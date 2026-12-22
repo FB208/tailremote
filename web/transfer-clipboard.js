@@ -161,6 +161,21 @@ export function installClipboard({
     return sess.id !== undefined ? sess.id : sess;
   }
 
+  function abortClipboardGet() {
+    clipboardGetDirty = false;
+    try { clipboardGetAbort?.abort(); } catch {}
+  }
+
+  function claimRemoteOwnership({ clearEchoes = false } = {}) {
+    cancelPendingClipboardWrite();
+    clearActiveClipboardToast(true);
+    if (clearEchoes) clearPendingEchoes();
+    pendingRemoteAfterPost = false;
+    pendingRemoteAfterPostSessionKey = null;
+    abortClipboardGet();
+    snapshotLocalForRemoteOwnership(++remoteClipboardVersion);
+  }
+
   function resetClipboardState(nextKey = null) {
     lastSessionKey = nextKey;
     remoteClipboardVersion++;
@@ -171,10 +186,9 @@ export function installClipboard({
     inFlightPostEchoConsumed = false;
     pendingRemoteAfterPost = false;
     pendingRemoteAfterPostSessionKey = null;
-    clipboardGetDirty = false;
     pasteHintShown = false;
     clearActiveClipboardToast();
-    try { clipboardGetAbort?.abort(); } catch {}
+    abortClipboardGet();
     try { clipboardPostAbort?.abort(); } catch {}
   }
 
@@ -311,8 +325,7 @@ export function installClipboard({
     cancelPendingClipboardWrite();
     pendingRemoteAfterPost = false;
     pendingRemoteAfterPostSessionKey = null;
-    clipboardGetDirty = false;
-    try { clipboardGetAbort?.abort(); } catch {}
+    abortClipboardGet();
     const commitRes = await api('/api/clipboard', 'POST', payload);
     if (commitSess && activeSessionKey() === commitSess && commitVersion === remoteClipboardVersion) {
       remoteOwnsClipboard = false;
@@ -416,8 +429,7 @@ export function installClipboard({
       cancelPendingClipboardWrite();
       pendingRemoteAfterPost = false;
       pendingRemoteAfterPostSessionKey = null;
-      clipboardGetDirty = false;
-      try { clipboardGetAbort?.abort(); } catch {}
+      abortClipboardGet();
       const postLink = linkAbort(signal);
       const postCtrl = postLink.controller;
       clipboardPostAbort = postCtrl;
@@ -754,14 +766,7 @@ export function installClipboard({
     const sessKey = activeSessionKey();
     if (!sessKey) return;
     if (msg.type === 'clipboard-rich') {
-      cancelPendingClipboardWrite();
-      clearActiveClipboardToast(true);
-      clearPendingEchoes();
-      pendingRemoteAfterPost = false;
-      pendingRemoteAfterPostSessionKey = null;
-      clipboardGetDirty = false;
-      try { clipboardGetAbort?.abort(); } catch {}
-      snapshotLocalForRemoteOwnership(++remoteClipboardVersion);
+      claimRemoteOwnership({ clearEchoes: true });
       return;
     }
     if (msg.type === 'clipboard-image') {
@@ -770,21 +775,10 @@ export function installClipboard({
       clearActiveClipboardToast(true);
       pendingRemoteAfterPost = false;
       pendingRemoteAfterPostSessionKey = null;
-      clipboardGetDirty = false;
-      try { clipboardGetAbort?.abort(); } catch {}
+      abortClipboardGet();
       const version = ++remoteClipboardVersion;
       await fetchRemoteClipboardImage(version, sessKey);
       return;
-    }
-    if (msg.type === 'clipboard-file') {
-      cancelPendingClipboardWrite();
-      clearActiveClipboardToast(true);
-      clearPendingEchoes();
-      pendingRemoteAfterPost = false;
-      pendingRemoteAfterPostSessionKey = null;
-      clipboardGetDirty = false;
-      try { clipboardGetAbort?.abort(); } catch {}
-      snapshotLocalForRemoteOwnership(++remoteClipboardVersion);
     }
     if (msg.type === 'clipboard-text') {
       if (isPostInFlightFor(sessKey)) {
@@ -802,12 +796,12 @@ export function installClipboard({
         await scheduleClipboardGet(sessKey);
         return;
       }
-      clipboardGetDirty = false;
-      try { clipboardGetAbort?.abort(); } catch {}
+      abortClipboardGet();
       scheduleRemoteClipboardWrite(msg.text, version, sessKey);
       return;
     }
     if (msg.type === 'clipboard-file') {
+      claimRemoteOwnership({ clearEchoes: true });
       const rawFiles = Array.isArray(msg.files) && msg.files.length > 0 ? msg.files : [msg];
       const files = rawFiles
         .filter((f) => f && typeof f.token === 'string' && f.token && typeof f.name === 'string' && f.name)
@@ -840,13 +834,7 @@ export function installClipboard({
 
   function noteRemoteClipboardAction() {
     if (!activeSessionKey()) return;
-    cancelPendingClipboardWrite();
-    clearActiveClipboardToast(true);
-    pendingRemoteAfterPost = false;
-    pendingRemoteAfterPostSessionKey = null;
-    clipboardGetDirty = false;
-    try { clipboardGetAbort?.abort(); } catch {}
-    snapshotLocalForRemoteOwnership(++remoteClipboardVersion);
+    claimRemoteOwnership();
   }
 
   return { activeSessionKey, resetSession, commitDroppedFiles, syncClipboardBeforePaste, noteRemoteClipboardAction, handleRemoteMessage };

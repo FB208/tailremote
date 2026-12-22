@@ -11,6 +11,7 @@
 typedef struct {
     void *dl_handle;
     bool loaded;
+    bool has_reverse_lookup;
     PFN_xkb_context_new context_new;
     PFN_xkb_context_unref context_unref;
     PFN_xkb_context_set_log_level context_set_log_level;
@@ -18,12 +19,19 @@ typedef struct {
     PFN_xkb_keymap_unref keymap_unref;
     PFN_xkb_keymap_num_layouts keymap_num_layouts;
     PFN_xkb_keymap_mod_get_index keymap_mod_get_index;
+    PFN_xkb_keymap_min_keycode keymap_min_keycode;
+    PFN_xkb_keymap_max_keycode keymap_max_keycode;
+    PFN_xkb_keymap_num_levels_for_key keymap_num_levels_for_key;
+    PFN_xkb_keymap_key_get_syms_by_level keymap_key_get_syms_by_level;
+    PFN_xkb_keymap_key_get_mods_for_level keymap_key_get_mods_for_level;
+    PFN_xkb_keysym_to_utf32 keysym_to_utf32;
     PFN_xkb_state_new state_new;
     PFN_xkb_state_unref state_unref;
     PFN_xkb_state_update_key state_update_key;
     PFN_xkb_state_update_mask state_update_mask;
     PFN_xkb_state_serialize_mods state_serialize_mods;
     PFN_xkb_state_serialize_layout state_serialize_layout;
+    PFN_xkb_state_key_get_utf32 state_key_get_utf32;
 } tr_xkb_api_t;
 
 typedef struct {
@@ -41,8 +49,10 @@ typedef struct {
     uint32_t active_group;
 
     uint32_t shift_mask;
+    uint32_t lock_mask;
     uint32_t ctrl_mask;
     uint32_t mod1_mask;
+    uint32_t mod2_mask;
     uint32_t mod4_mask;
 
     uint64_t lock_keys[4]; /* held evdev keys that toggled XKB locked mods on press */
@@ -78,3 +88,15 @@ void tr_xkb_serialize(const tr_xkb_t *xkb, const uint64_t pressed_keys[4],
 
 /* Clear depressed/latched/locked modifiers while preserving active_group. */
 void tr_xkb_reset_state(tr_xkb_t *xkb);
+
+typedef struct {
+    uint32_t evdev_keycode;
+    uint32_t mods_mask;
+    uint32_t group;
+} tr_xkb_char_key_t;
+
+/* Decode next UTF-8 codepoint; returns false at NUL or invalid sequence (advancing *p). */
+bool tr_xkb_utf8_next(const char **p, uint32_t *out_cp);
+
+/* Reverse-map a Unicode codepoint to an evdev keycode, modifier mask, and layout group. */
+bool tr_xkb_lookup_char(const tr_xkb_t *xkb, uint32_t codepoint, tr_xkb_char_key_t *out);

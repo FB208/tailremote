@@ -1,6 +1,7 @@
 #include "tr_host_internal.h"
 #include "tr_serve_error_log.h"
 #include "tr_settings.h"
+#include "wol/tr_wol.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -219,15 +220,18 @@ void tr_host_wake_reaper(tr_host_t *host) {
     pthread_mutex_unlock(&host->reaper_mu);
 }
 
+static bool host_has_active_sessions_locked(const tr_host_t *host) {
+    if (!host) return false;
+    if (host->pending_offers > 0) return true;
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        if (host->sessions[i]) return true;
+    }
+    return false;
+}
+
 bool tr_host_update_idle_state_locked(tr_host_t *host) {
     if (!host) return false;
-    bool any_active = (host->pending_offers > 0);
-    for (int i = 0; !any_active && i < TR_MAX_SESSIONS; ++i) {
-        if (host->sessions[i]) {
-            any_active = true;
-        }
-    }
-    return tr_vdisp_update_idle(&host->vdisp, any_active, tr_host_now_ms());
+    return tr_vdisp_update_idle(&host->vdisp, host_has_active_sessions_locked(host), tr_host_now_ms());
 }
 
 void tr_host_reap_stale_sessions(tr_host_t *host) {
@@ -372,14 +376,8 @@ static void cleanup_idle_virtual_display(tr_host_t *host) {
 
     pthread_mutex_lock(&host->vdisp_mu);
     pthread_mutex_lock(&host->mu);
-    bool any_active = (host->pending_offers > 0);
-    for (int i = 0; !any_active && i < TR_MAX_SESSIONS; ++i) {
-        if (host->sessions[i]) {
-            any_active = true;
-        }
-    }
-    bool should_remove = tr_vdisp_poll_cleanup(&host->vdisp, any_active, now,
-                                               TR_IDLE_VDISP_CLEANUP_MS, vdisp, sizeof(vdisp));
+    bool should_remove = tr_vdisp_poll_cleanup(&host->vdisp, host_has_active_sessions_locked(host),
+                                               now, TR_IDLE_VDISP_CLEANUP_MS, vdisp, sizeof(vdisp));
     pthread_mutex_unlock(&host->mu);
 
     if (should_remove && vdisp[0]) {
@@ -417,20 +415,23 @@ static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
     return now + 6ULL * 3600ULL * 1000ULL;
 }
 
-/* 轮询剪贴板变更并通过数据通道广播给当前活跃会话 */
+/* 轮询剪贴板变更并通过数据通道广播二进制控制帧给当前活跃会话 */
 static void poll_and_broadcast_clipboard(tr_host_t *host) {
-    char *msg = tr_transfer_poll_clipboard(host->transfer);
-    if (!msg) return;
-    size_t msg_len = strlen(msg);
+    size_t frame_len = 0;
+    uint8_t *frame = tr_transfer_poll_clipboard(host->transfer, &frame_len);
+    if (!frame || frame_len == 0) {
+        free(frame);
+        return;
+    }
     pthread_mutex_lock(&host->mu);
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         tr_session_t *s = host->sessions[i];
         if (s && s->rtc) {
-            tailrtc_send_datachannel(s->rtc, msg, msg_len);
+            tailrtc_send_datachannel_binary(s->rtc, frame, frame_len);
         }
     }
     pthread_mutex_unlock(&host->mu);
-    free(msg);
+    free(frame);
 }
 
 static void *reaper_thread_main(void *arg) {
@@ -496,6 +497,7 @@ static void *reaper_thread_main(void *arg) {
         if (ts_needs_recovery || periodic_check) {
             last_ts_check_ms = now;
             ts_needs_recovery = refresh_tailscale_state(host, periodic_check);
+            tr_host_sync_direct_mdns(host);
         }
         if (now >= next_update_check_ms) {
             next_update_check_ms = run_update_check(host, tr_host_now_ms());
@@ -531,7 +533,7 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     if (!cfg->direct_mode) {
         tr_direct_settings_t ds;
         tr_settings_load_direct(&ds);
-        host->direct_want_enabled = ds.enabled;
+        host->direct_want_enabled = tr_settings_resolve_direct_enabled(&ds, tr_tailscale_is_installed());
         if (tr_settings_is_valid_direct_port((int)ds.port, cfg->port)) {
             host->direct_port = ds.port;
         }
@@ -565,22 +567,6 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
     return host;
 }
 
-static int generate_local_key(char *out, size_t cap) {
-    if (!out || cap < TR_LOCAL_KEY_HEX_LEN + 1) return -1;
-    uint8_t raw[TR_LOCAL_KEY_BYTES];
-    if (read_csprng_bytes(raw, sizeof(raw)) != 0) {
-        memset(out, 0, cap);
-        return -1;
-    }
-    static const char hex[] = "0123456789abcdef";
-    for (size_t i = 0; i < sizeof(raw); ++i) {
-        out[i * 2] = hex[raw[i] >> 4];
-        out[i * 2 + 1] = hex[raw[i] & 0x0F];
-    }
-    out[TR_LOCAL_KEY_HEX_LEN] = '\0';
-    return 0;
-}
-
 int tr_host_start(tr_host_t *host) {
     if (!host) return -1;
 
@@ -589,7 +575,7 @@ int tr_host_start(tr_host_t *host) {
     pthread_mutex_unlock(&host->mu);
 
     if (!host->cfg.direct_mode) {
-        if (generate_local_key(host->local_key, sizeof(host->local_key)) != 0 ||
+        if (!tr_host_generate_random_hex(host->local_key, TR_LOCAL_KEY_BYTES) ||
             !tr_settings_write_local_key(host->local_key)) {
             host->local_key[0] = '\0';
             return -1;
@@ -665,6 +651,8 @@ int tr_host_start(tr_host_t *host) {
         pthread_mutex_unlock(&host->mu);
     }
 
+    tr_host_sync_direct_mdns(host);
+
     host->reaper_stop = false;
     atomic_store(&host->update_stop, false);
     if (pthread_create(&host->reaper_thread, NULL, reaper_thread_main, host) == 0) {
@@ -701,6 +689,7 @@ void tr_host_stop(tr_host_t *host) {
         tr_settings_remove_local_key(host->local_key);
         host->local_key_written = false;
     }
+    tr_host_sync_direct_mdns(host);
     if (host->direct_http) {
         tailhttp_stop(host->direct_http);
         tailhttp_destroy(host->direct_http);
@@ -756,6 +745,71 @@ uint16_t tr_host_http_port(const tr_host_t *host) {
 
 const char *tr_host_url(const tr_host_t *host) {
     return host ? host->url : "";
+}
+
+static void pick_primary_lan_ip(char *out, size_t cap) {
+    out[0] = '\0';
+    tr_lan_iface_t lans[16];
+    if (tr_wol_active_lan_interfaces(lans, 16) > 0 && lans[0].ip[0]) {
+        snprintf(out, cap, "%s", lans[0].ip);
+        return;
+    }
+    char ips[8][64];
+    size_t n = tr_tailscale_local_ipv4s(ips, 8);
+    for (size_t i = 0; i < n; ++i) {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (sscanf(ips[i], "%u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
+            !(a == 169 && b == 254) && !(a == 100 && b >= 64 && b <= 127)) {
+            snprintf(out, cap, "%s", ips[i]);
+            return;
+        }
+    }
+    if (n > 0) snprintf(out, cap, "%s", ips[0]);
+}
+
+void tr_host_sync_direct_mdns(tr_host_t *host) {
+    if (!host) return;
+    pthread_mutex_lock(&host->direct_ctrl_mu);
+    pthread_mutex_lock(&host->mu);
+    bool ts_active = !host->stopping && !host->cfg.direct_mode && host->ts.running &&
+                     host->ts.url[0] != '\0' && (host->cfg.no_serve || host->serve_started) &&
+                     host->ts.error[0] == '\0';
+    bool direct_active = !host->stopping &&
+                         ((host->cfg.direct_mode && host->http != NULL) || host->direct_http != NULL);
+    uint16_t ts_port = host->cfg.https_port ? host->cfg.https_port : TR_TS_DEFAULT_HTTPS_PORT;
+    uint16_t direct_port = host->cfg.direct_mode
+                               ? (host->http ? tailhttp_port(host->http) : host->cfg.port)
+                               : (host->direct_http ? tailhttp_port(host->direct_http) : host->direct_port);
+    char ts_url[256] = {0};
+    if (ts_active) snprintf(ts_url, sizeof(ts_url), "%s", host->ts.url);
+    char hostname[128];
+    snprintf(hostname, sizeof(hostname), "%s", host->hostname);
+    pthread_mutex_unlock(&host->mu);
+
+    if (ts_active && !tr_tailscale_serve_is_active(ts_port)) {
+        ts_active = false;
+        ts_url[0] = '\0';
+    }
+    uint16_t port = ts_active ? ts_port : (direct_active ? direct_port : 0);
+    if ((!ts_active && !direct_active) || port == 0) {
+        tr_mdns_stop(host->direct_mdns);
+        host->direct_mdns = NULL;
+        pthread_mutex_unlock(&host->direct_ctrl_mu);
+        return;
+    }
+
+    tr_mdns_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    snprintf(cfg.display_name, sizeof(cfg.display_name), "%s", hostname);
+    pick_primary_lan_ip(cfg.host_ip, sizeof(cfg.host_ip));
+    cfg.port = port;
+    if (ts_url[0]) snprintf(cfg.url, sizeof(cfg.url), "%s", ts_url);
+    else snprintf(cfg.scheme, sizeof(cfg.scheme), "http");
+    if (!tr_mdns_matches(host->direct_mdns, &cfg)) {
+        tr_mdns_stop(host->direct_mdns);
+        host->direct_mdns = tr_mdns_start(&cfg);
+    }
+    pthread_mutex_unlock(&host->direct_ctrl_mu);
 }
 
 const char *tr_host_direct_token(const tr_host_t *host) {

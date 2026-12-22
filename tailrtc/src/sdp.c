@@ -57,7 +57,7 @@ static int score_h264_entry(const sdp_pt_entry_t *e)
     if (e->packetization_mode == 1) {
         score += 1000;
     }
-    /* Prefer High / Constrained High (6400xx / 640cxx on Safari) > Main (4d00xx) > Constrained Baseline (42e0xx) > Baseline */
+    /* Prefer High / Constrained High (6400xx / 640cxx) > Main (4d00xx) > Constrained Baseline (42e0xx) > Baseline */
     if (strncasecmp(e->profile_level_id, "6400", 4) == 0 ||
         strncasecmp(e->profile_level_id, "640c", 4) == 0) {
         score += 500;

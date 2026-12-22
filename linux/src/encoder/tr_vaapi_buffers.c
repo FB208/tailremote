@@ -360,6 +360,15 @@ void tr_vaapi_hevc_select_geom(uint32_t block_sizes_attr, VAEntrypoint entrypoin
     out->min_cb_size            = 1U << min_cb_log2;
 }
 
+bool tr_vaapi_hevc_select_amp(uint32_t features_attr) {
+    if (features_attr == VA_ATTRIB_NOT_SUPPORTED) {
+        return false;
+    }
+    VAConfigAttribValEncHEVCFeatures feat;
+    feat.value = features_attr;
+    return feat.bits.amp == VA_FEATURE_REQUIRED;
+}
+
 int tr_vaapi_build_hevc_buffers(tr_vaapi_ctx_t *enc, bool is_idr,
                                 VABufferID *bufs, int *nbufs, int max_bufs) {
     tr_vaapi_hevc_geom_t geom = enc->hevc_geom;
@@ -384,6 +393,7 @@ int tr_vaapi_build_hevc_buffers(tr_vaapi_ctx_t *enc, bool is_idr,
         seq.pic_height_in_luma_samples = (uint16_t)enc->aligned_h;
 
         seq.seq_fields.bits.chroma_format_idc = 1;
+        seq.seq_fields.bits.amp_enabled_flag  = enc->hevc_amp_enabled ? 1U : 0U;
         seq.seq_fields.bits.low_delay_seq     = 1;
 
         seq.log2_min_luma_coding_block_size_minus3   = geom.log2_min_luma_cb_size_minus3;

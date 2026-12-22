@@ -416,7 +416,31 @@ static void test_settings_persistence(void) {
     check_port_json("17581", 7442, false, 0);
     check_port_json("7442", 7442, false, 0);
 
+    tr_direct_settings_t unset_cfg;
+    tr_settings_load_direct(&unset_cfg);
+    CHECK(!unset_cfg.has_enabled);
+    CHECK(!unset_cfg.enabled);
+    CHECK(tr_settings_resolve_direct_enabled(&unset_cfg, false) == true);
+    CHECK(tr_settings_resolve_direct_enabled(&unset_cfg, true) == false);
+
+    CHECK(tr_settings_save_share_tab_is_direct(true));
+    tr_settings_load_direct(&unset_cfg);
+    CHECK(!unset_cfg.has_enabled);
+    CHECK(tr_settings_resolve_direct_enabled(&unset_cfg, false) == true);
+    CHECK(tr_settings_resolve_direct_enabled(&unset_cfg, true) == false);
+
     tr_direct_settings_t ds;
+    memset(&ds, 0, sizeof(ds));
+    ds.enabled = false;
+    ds.port = 7444;
+    CHECK(tr_settings_save_direct(&ds));
+    tr_direct_settings_t disabled_cfg;
+    tr_settings_load_direct(&disabled_cfg);
+    CHECK(disabled_cfg.has_enabled);
+    CHECK(!disabled_cfg.enabled);
+    CHECK(tr_settings_resolve_direct_enabled(&disabled_cfg, false) == false);
+    CHECK(tr_settings_resolve_direct_enabled(&disabled_cfg, true) == false);
+
     memset(&ds, 0, sizeof(ds));
     ds.enabled = true;
     ds.port = 8444;

@@ -23,6 +23,7 @@ struct LanInterface {
 struct CachedPeerWol {
     std::string id;
     std::string name;
+    std::string hostName;
     std::string dns;
     std::string deviceType;
     std::string mac;

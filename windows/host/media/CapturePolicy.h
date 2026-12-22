@@ -16,6 +16,7 @@ enum class DuplicationErrorKind {
 inline constexpr uint64_t kSecureDesktopGraceMs = 2000;
 inline constexpr uint64_t kDesktopFallbackGraceMs = 2000;
 inline constexpr uint64_t kSoftwareBridgeProbeMs = 2000;
+inline constexpr uint64_t kSoftwareBridgeSuppressCooldownMs = 60000;
 inline constexpr uint64_t kActiveStreamLivenessTimeoutMs = 8000;
 
 inline DuplicationErrorKind classifyDuplicationError(long hr) {
@@ -94,6 +95,7 @@ struct SoftwareBridgeRecoveryState {
     int consecutiveFailures = 0;
     uint32_t probedPid = 0;
     uint32_t lastFailedPid = 0;
+    uint64_t suppressedUntilMs = 0;
 };
 
 inline bool shouldProbeSoftwareBridgeRecovery(bool isMonitorCapture, bool softwareRecoverable,
@@ -109,15 +111,21 @@ inline uint64_t softwareBridgeProbeIntervalMs(const SoftwareBridgeRecoveryState&
     return 15000;
 }
 
-inline uint32_t softwareBridgeSuppressedPid(const SoftwareBridgeRecoveryState& state) {
-    return state.consecutiveFailures >= 2 ? state.lastFailedPid : 0u;
+inline bool isSoftwareBridgePidSuppressed(uint32_t pid, uint32_t suppressedPid,
+                                          uint64_t nowMs, uint64_t suppressedUntilMs) {
+    return pid != 0u && suppressedPid != 0u && pid == suppressedPid && nowMs < suppressedUntilMs;
+}
+
+inline uint32_t softwareBridgeSuppressedPid(const SoftwareBridgeRecoveryState& state, uint64_t nowMs) {
+    if (state.consecutiveFailures < 2 || state.lastFailedPid == 0u) return 0u;
+    return nowMs < state.suppressedUntilMs ? state.lastFailedPid : 0u;
 }
 
 inline void beginSoftwareBridgeRecovery(SoftwareBridgeRecoveryState& state, uint32_t pid) {
     state.probedPid = pid;
 }
 
-inline void recordSoftwareBridgeRecoveryFailure(SoftwareBridgeRecoveryState& state) {
+inline void recordSoftwareBridgeRecoveryFailure(SoftwareBridgeRecoveryState& state, uint64_t nowMs) {
     if (state.probedPid == 0) return;
     if (state.probedPid == state.lastFailedPid) {
         ++state.consecutiveFailures;
@@ -125,6 +133,9 @@ inline void recordSoftwareBridgeRecoveryFailure(SoftwareBridgeRecoveryState& sta
         state.consecutiveFailures = 1;
         state.lastFailedPid = state.probedPid;
     }
+    state.suppressedUntilMs = state.consecutiveFailures >= 2
+        ? (nowMs + kSoftwareBridgeSuppressCooldownMs)
+        : 0u;
     state.probedPid = 0;
 }
 

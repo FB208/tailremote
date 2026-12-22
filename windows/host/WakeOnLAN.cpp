@@ -339,7 +339,7 @@ std::vector<CachedPeerWol> loadCachedPeers() {
         std::string name = val.str("name");
         auto normMac = normalizeMac(val.str("mac"));
         if (name.empty() || !normMac) return;
-        CachedPeerWol e{std::string(key), std::move(name), val.str("dns"), val.str("deviceType", "laptop"),
+        CachedPeerWol e{std::string(key), std::move(name), val.str("hostName"), val.str("dns"), val.str("deviceType", "laptop"),
                         *normMac, val.str("ip"), val.str("broadcast"), val.str("subnet"), {}, val.i64("updatedAt", 0)};
         val["lan"].forEachArray([&](JsonVal item) {
             if (!item.isObject()) return;
@@ -373,6 +373,9 @@ void cacheOnlinePeers(const std::vector<TailnetPeer>& peers) {
                  .set("deviceType", p.deviceType.empty() ? "laptop" : p.deviceType)
                  .set("mac", pri.mac).set("ip", pri.ip).set("broadcast", pri.broadcast)
                  .set("subnet", pri.subnet).set("updatedAt", now);
+            if (!p.hostName.empty()) {
+                entry.set("hostName", p.hostName);
+            }
             auto arr = entry.addArr("lan");
             for (const auto& l : p.lan) {
                 arr.pushObj().set("mac", l.mac).set("ip", l.ip).set("broadcast", l.broadcast).set("subnet", l.subnet);

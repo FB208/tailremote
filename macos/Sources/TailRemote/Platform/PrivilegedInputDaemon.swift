@@ -25,135 +25,15 @@ enum PrivilegedDaemonService {
     }
 }
 
-/// Client that forwards input events to the root LaunchDaemon.
+/// Client that forwards binary input frames to the root LaunchDaemon.
 final class PrivilegedInputClient: @unchecked Sendable {
-    struct LegacySessionState {
-        var buttons: Int = 0
-        var lastPoint: (x: Double, y: Double)?
-        var lastClickButton: UInt8 = 0xFF
-        var lastClickTime: TimeInterval = 0
-        var lastClickPoint: (x: Double, y: Double) = (0, 0)
-        var clickCount: Int = 1
-    }
-
     static let shared = PrivilegedInputClient()
+    private let socketPath: String
     private let lock = NSLock()
     private var fd: Int32 = -1
-    private var sessionStates: [String: LegacySessionState] = [:]
 
-    private init() {}
-
-    private static func buttonMask(for button: UInt8) -> Int {
-        switch button {
-        case 0: return 1
-        case 1: return 4
-        case 2: return 2
-        case 3: return 8
-        case 4: return 16
-        default: return 0
-        }
-    }
-
-    private static func binaryFrameToLegacyObject(
-        _ data: Data,
-        state: inout LegacySessionState,
-        displayBounds: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080),
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) -> [String: Any]? {
-        guard let frame = BinaryInputFrame.decode(data) else { return nil }
-        switch frame {
-        case .mouseMove(let mods, let x, let y, let seq):
-            let nx = Double(x) / 65535.0
-            let ny = Double(y) / 65535.0
-            state.lastPoint = (nx, ny)
-            return [
-                "type": "pointer",
-                "action": "move",
-                "x": nx,
-                "y": ny,
-                "buttons": state.buttons,
-                "modifiers": Int(mods),
-                "seq": Int(seq),
-            ]
-        case .mouseButton(let down, let mods, let button, let x, let y, let seq):
-            let nx = Double(x) / 65535.0
-            let ny = Double(y) / 65535.0
-            state.lastPoint = (nx, ny)
-            let mask = buttonMask(for: button)
-            if down {
-                let dxPt = (nx - state.lastClickPoint.x) * displayBounds.width
-                let dyPt = (ny - state.lastClickPoint.y) * displayBounds.height
-                let adjacent = hypot(dxPt, dyPt) < 5.0
-                if button == state.lastClickButton && (now - state.lastClickTime) < 0.5 && adjacent {
-                    state.clickCount = min(3, state.clickCount + 1)
-                } else {
-                    state.clickCount = 1
-                }
-                state.lastClickButton = button
-                state.lastClickTime = now
-                state.lastClickPoint = (nx, ny)
-                state.buttons |= mask
-            } else {
-                state.buttons &= ~mask
-            }
-            return [
-                "type": "pointer",
-                "action": down ? "down" : "up",
-                "button": Int(button),
-                "clickCount": state.clickCount,
-                "x": nx,
-                "y": ny,
-                "modifiers": Int(mods),
-                "seq": Int(seq),
-            ]
-        case .wheel(let mods, let isPixel, let hasCoords, let x, let y, let dx, let dy):
-            let point: (x: Double, y: Double)
-            if hasCoords {
-                point = (Double(x) / 65535.0, Double(y) / 65535.0)
-                state.lastPoint = point
-            } else if let tracked = state.lastPoint {
-                point = tracked
-            } else if let loc = CGEvent(source: nil)?.location, displayBounds.width > 0, displayBounds.height > 0 {
-                let cx = max(0.0, min(1.0, (loc.x - displayBounds.minX) / displayBounds.width))
-                let cy = max(0.0, min(1.0, (loc.y - displayBounds.minY) / displayBounds.height))
-                point = (cx, cy)
-            } else {
-                point = (0.5, 0.5)
-            }
-            let scale = isPixel ? 1.0 : 10.0
-            return [
-                "type": "wheel",
-                "x": point.x,
-                "y": point.y,
-                "dx": Double(dx) * scale,
-                "dy": Double(dy) * scale,
-                "modifiers": Int(mods),
-            ]
-        case .key(let down, let mods, let isRepeat, let code):
-            return [
-                "type": "key",
-                "action": down ? "down" : "up",
-                "code": code,
-                "modifiers": Int(mods),
-                "repeat": isRepeat,
-            ]
-        }
-    }
-
-    /// Converts binary input frames (0x01-0x06) to legacy JSON payloads with tracked drag, click, and pointer state.
-    static func binaryFrameToLegacyJSON(
-        _ data: Data,
-        state: inout LegacySessionState,
-        displayBounds: CGRect = CGRect(x: 0, y: 0, width: 1920, height: 1080),
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) -> String? {
-        guard let obj = binaryFrameToLegacyObject(data, state: &state, displayBounds: displayBounds, now: now),
-              JSONSerialization.isValidJSONObject(obj),
-              let encoded = try? JSONSerialization.data(withJSONObject: obj),
-              let json = String(data: encoded, encoding: .utf8) else {
-            return nil
-        }
-        return json
+    init(socketPath: String = PrivilegedDaemonService.socketPath) {
+        self.socketPath = socketPath
     }
 
     private static func encodeNDJSONEnvelope(_ envelope: [String: Any]) -> String? {
@@ -170,86 +50,45 @@ final class PrivilegedInputClient: @unchecked Sendable {
     static func buildForwardLine(
         sessionID: String,
         display: CGDirectDisplayID,
-        data: Data,
-        state: inout LegacySessionState,
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+        data: Data
     ) -> String? {
-        if data.first != 0x7B {
-            let b64 = data.base64EncodedString()
-            let rawBounds = CGDisplayBounds(display)
-            let bounds = (rawBounds.width > 0 && rawBounds.height > 0)
-                ? rawBounds
-                : CGRect(x: 0, y: 0, width: 1920, height: 1080)
-            var envelope: [String: Any] = [
-                "session": sessionID,
-                "display": display,
-                "payloadB64": b64,
-            ]
-            if let legacyObj = binaryFrameToLegacyObject(data, state: &state, displayBounds: bounds, now: now) {
-                envelope["payload"] = legacyObj
-            }
-            return encodeNDJSONEnvelope(envelope)
-        }
-        guard let parsedPayload = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
-            return nil
-        }
+        guard BinaryInputFrame.decode(data) != nil else { return nil }
         return encodeNDJSONEnvelope([
             "session": sessionID,
             "display": display,
-            "payload": parsedPayload,
+            "payloadB64": data.base64EncodedString(),
         ])
     }
 
     func forward(sessionID: String, display: CGDirectDisplayID, data: Data) -> Bool {
-        if data.first == 0x7B {
-            var unused = LegacySessionState()
-            guard let line = Self.buildForwardLine(sessionID: sessionID, display: display, data: data, state: &unused) else {
-                return false
-            }
-            return sendLine(line)
+        guard let line = Self.buildForwardLine(sessionID: sessionID, display: display, data: data) else {
+            return false
         }
-        return lock.withLock {
-            if fd < 0 {
-                guard connectLocked() else { return false }
-            }
-            var nextState = sessionStates[sessionID] ?? LegacySessionState()
-            guard let line = Self.buildForwardLine(sessionID: sessionID, display: display, data: data, state: &nextState) else {
-                return false
-            }
-            if sendBytesLocked(line) {
-                sessionStates[sessionID] = nextState
-                return true
-            }
-            closeConnectionLocked()
-            guard connectLocked() else { return false }
-            var freshState = LegacySessionState()
-            guard let retryLine = Self.buildForwardLine(sessionID: sessionID, display: display, data: data, state: &freshState) else {
-                return false
-            }
-            guard sendBytesLocked(retryLine) else {
-                closeConnectionLocked()
-                return false
-            }
-            sessionStates[sessionID] = freshState
-            return true
-        }
+        return sendLine(line)
     }
 
     func release(sessionID: String) {
-        _ = lock.withLock {
-            sessionStates.removeValue(forKey: sessionID)
-        }
         guard let line = Self.encodeNDJSONEnvelope(["session": sessionID, "action": "release"]) else { return }
         _ = sendLine(line, connectIfNeeded: false)
     }
 
     private func sendBytesLocked(_ line: String) -> Bool {
-        guard let bytes = line.data(using: .utf8) else { return false }
-        let sent = bytes.withUnsafeBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return -1 }
-            return Darwin.send(fd, base, bytes.count, MSG_NOSIGNAL_COMPAT)
+        guard fd >= 0, let bytes = line.data(using: .utf8) else { return false }
+        return bytes.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < bytes.count {
+                let sent = Darwin.send(fd, base.advanced(by: offset), bytes.count - offset, MSG_NOSIGNAL_COMPAT)
+                if sent > 0 {
+                    offset += sent
+                } else if sent < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
         }
-        return sent == bytes.count
     }
 
     private func sendLine(_ line: String, connectIfNeeded: Bool = true) -> Bool {
@@ -277,7 +116,7 @@ final class PrivilegedInputClient: @unchecked Sendable {
         setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
-        let path = PrivilegedDaemonService.socketPath
+        let path = socketPath
         let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
         guard path.utf8.count < maxLen else {
             Darwin.close(sock)
@@ -306,18 +145,92 @@ final class PrivilegedInputClient: @unchecked Sendable {
             Darwin.close(fd)
             fd = -1
         }
-        sessionStates.removeAll()
     }
 }
 
 /// Headless root daemon entry point (`TailRemote --daemon`), registered via SMAppService.daemon.
 enum PrivilegedInputDaemon {
+    struct BinaryIdentity: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let bundleVersion: String?
+
+        static func capture(atPath path: String) -> BinaryIdentity? {
+            guard !path.isEmpty else { return nil }
+            var st = stat()
+            guard stat(path, &st) == 0 else { return nil }
+            return BinaryIdentity(
+                device: st.st_dev,
+                inode: st.st_ino,
+                bundleVersion: readBundleVersion(forExecutablePath: path)
+            )
+        }
+
+        private static func readBundleVersion(forExecutablePath path: String) -> String? {
+            let plistURL = URL(fileURLWithPath: path)
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("Info.plist")
+            guard let data = try? Data(contentsOf: plistURL),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                return nil
+            }
+            return plist["CFBundleShortVersionString"] as? String
+        }
+    }
+
+    static func verifyOnDiskCodeSignature(
+        atPath path: String,
+        requirement: SecRequirement? = trustedPeerRequirement
+    ) -> Bool {
+        guard let requirement else { return false }
+        var staticCode: SecStaticCode?
+        let url = URL(fileURLWithPath: path) as CFURL
+        guard SecStaticCodeCreateWithPath(url, [], &staticCode) == errSecSuccess,
+              let staticCode else {
+            return false
+        }
+        return SecStaticCodeCheckValidity(staticCode, [], requirement) == errSecSuccess
+    }
+
+    static func isBinaryReplaced(
+        startup: BinaryIdentity,
+        executablePath: String,
+        verifySignature: (String) -> Bool = { verifyOnDiskCodeSignature(atPath: $0) }
+    ) -> Bool {
+        guard let current = BinaryIdentity.capture(atPath: executablePath) else {
+            return false
+        }
+        guard current != startup else {
+            return false
+        }
+        return verifySignature(executablePath)
+    }
+
+    private final class RefreshGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var triggered = false
+
+        func tryTrigger() -> Bool {
+            lock.withLock {
+                if triggered { return false }
+                triggered = true
+                return true
+            }
+        }
+    }
+
     final class ActiveClientRegistry: @unchecked Sendable {
         private let lock = NSLock()
         private var clients: [Int32: uid_t] = [:]
+        private var stopped = false
 
         func register(fd: Int32, peerUID: uid_t) {
             lock.withLock {
+                if stopped {
+                    _ = Darwin.shutdown(fd, SHUT_RDWR)
+                    return
+                }
                 clients[fd] = peerUID
             }
         }
@@ -342,6 +255,43 @@ enum PrivilegedInputDaemon {
                 return revoked
             }
         }
+
+        @discardableResult
+        func stopAndRevokeAll() -> [Int32] {
+            lock.withLock {
+                stopped = true
+                let revoked = Array(clients.keys)
+                for fd in revoked {
+                    _ = Darwin.shutdown(fd, SHUT_RDWR)
+                }
+                clients.removeAll()
+                return revoked
+            }
+        }
+    }
+
+    static func performRefreshShutdown(
+        serverFD: Int32,
+        incomingFD: Int32,
+        socketPath: String?,
+        registry: ActiveClientRegistry,
+        clientGroup: DispatchGroup,
+        flushMainQueue: () -> Void = { DispatchQueue.main.sync {} },
+        onExit: () -> Void
+    ) {
+        if incomingFD >= 0 {
+            Darwin.close(incomingFD)
+        }
+        if serverFD >= 0 {
+            Darwin.close(serverFD)
+        }
+        if let socketPath, !socketPath.isEmpty {
+            unlink(socketPath)
+        }
+        _ = registry.stopAndRevokeAll()
+        clientGroup.wait()
+        flushMainQueue()
+        onExit()
     }
 
     private static func startConsoleUserMonitor(
@@ -383,6 +333,9 @@ enum PrivilegedInputDaemon {
 
     static func run() -> Never {
         signal(SIGPIPE, SIG_IGN)
+        let executablePath = Bundle.main.executablePath ?? CommandLine.arguments.first ?? ""
+        let startupIdentity = BinaryIdentity.capture(atPath: executablePath)
+        _ = trustedPeerRequirement
         let dir = PrivilegedDaemonService.socketDirectory
         mkdir(dir, 0o755)
         chmod(dir, 0o755)
@@ -420,21 +373,61 @@ enum PrivilegedInputDaemon {
         let monitorQueue = DispatchQueue(label: "com.reddawn.tailremote.daemon.console-monitor", qos: .userInteractive)
         let clientQueue = DispatchQueue(label: "com.reddawn.tailremote.daemon.client", qos: .userInteractive, attributes: .concurrent)
         let clientRegistry = ActiveClientRegistry()
+        let clientGroup = DispatchGroup()
         let consoleMonitor = startConsoleUserMonitor(registry: clientRegistry, queue: monitorQueue)
+
+        let refreshGate = RefreshGate()
+        let refreshIfBinaryReplaced: @Sendable (Int32) -> Bool = { incomingFD in
+            guard let startupIdentity else { return false }
+            guard isBinaryReplaced(startup: startupIdentity, executablePath: executablePath) else {
+                return false
+            }
+            let shouldExit = refreshGate.tryTrigger()
+            if shouldExit {
+                NSLog("TailRemote daemon: executable replaced on disk, exiting for respawn")
+                performRefreshShutdown(
+                    serverFD: serverFD,
+                    incomingFD: incomingFD,
+                    socketPath: path,
+                    registry: clientRegistry,
+                    clientGroup: clientGroup,
+                    onExit: { exit(0) }
+                )
+            } else if incomingFD >= 0 {
+                Darwin.close(incomingFD)
+            }
+            return true
+        }
+
+        let refreshTimer = DispatchSource.makeTimerSource(queue: monitorQueue)
+        refreshTimer.schedule(deadline: .now() + .seconds(5), repeating: .seconds(5), leeway: .seconds(1))
+        refreshTimer.setEventHandler {
+            _ = refreshIfBinaryReplaced(-1)
+        }
+        refreshTimer.resume()
+
         acceptQueue.async {
             while true {
                 let clientFD = Darwin.accept(serverFD, nil, nil)
-                guard clientFD >= 0 else { continue }
+                if clientFD < 0 {
+                    if errno == EBADF || errno == EINVAL { return }
+                    continue
+                }
+                if refreshIfBinaryReplaced(clientFD) {
+                    return
+                }
                 guard let peerUID = authenticatedTailRemotePeerUID(clientFD) else {
                     Darwin.close(clientFD)
                     continue
                 }
+                clientGroup.enter()
                 clientQueue.async {
+                    defer { clientGroup.leave() }
                     handleClient(clientFD, peerUID: peerUID, registry: clientRegistry)
                 }
             }
         }
-        withExtendedLifetime(consoleMonitor) {
+        withExtendedLifetime((consoleMonitor, refreshTimer)) {
             RunLoop.main.run()
         }
         exit(0)
@@ -547,7 +540,7 @@ enum PrivilegedInputDaemon {
             Darwin.close(fd)
         }
         var buffer = Data()
-        let maxBufferBytes = 64 * 1024
+        let maxBufferBytes = 128 * 1024
         var chunk = [UInt8](repeating: 0, count: 4096)
         var active = isAuthorized(peerUID)
 
@@ -575,16 +568,10 @@ enum PrivilegedInputDaemon {
                     onRelease(sessionKey)
                     continue
                 }
-                guard let rawDisplay = obj["display"] as? NSNumber else {
-                    continue
-                }
-                let payloadData: Data
-                if let b64 = obj["payloadB64"] as? String, let decoded = Data(base64Encoded: b64) {
-                    payloadData = decoded
-                } else if let payloadObj = obj["payload"],
-                          let jsonData = try? JSONSerialization.data(withJSONObject: payloadObj) {
-                    payloadData = jsonData
-                } else {
+                guard let rawDisplay = obj["display"] as? NSNumber,
+                      let b64 = obj["payloadB64"] as? String,
+                      let payloadData = Data(base64Encoded: b64),
+                      BinaryInputFrame.decode(payloadData) != nil else {
                     continue
                 }
                 let displayID = CGDirectDisplayID(rawDisplay.uint32Value)

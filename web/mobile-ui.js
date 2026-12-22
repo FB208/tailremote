@@ -48,7 +48,7 @@ export function installMobileUI({
     }
     const prefs = getPrefs();
     if (!prefs) return;
-    const mouseOn = prefs.touchMode === 'trackpad';
+    const mouseOn = prefs.touch !== 'direct';
     const kbOpen = !keyBar.hidden;
     if (draggingCount === 0) {
       mouseDock.style.transition = '';
@@ -67,10 +67,15 @@ export function installMobileUI({
     else input.syncCursor();
   }
 
+  mouseButton.addEventListener('pointerdown', () => {
+    input.flushPendingTap?.();
+  });
+
   mouseButton.onclick = () => {
+    input.flushPendingTap?.();
     const prefs = getPrefs();
     if (!prefs) return;
-    prefs.touchMode = prefs.touchMode === 'trackpad' ? 'touch' : 'trackpad';
+    prefs.touch = prefs.touch === 'direct' ? 'mouse' : 'direct';
     save();
     refreshTouchMode();
     restoreStageFocus?.(mouseButton);
@@ -134,7 +139,7 @@ export function installMobileUI({
       const dy = e.clientY - activeDrag.lastY;
       activeDrag.lastX = e.clientX;
       activeDrag.lastY = e.clientY;
-      input.dragTrackpad(dx, dy);
+      input.dragMouse(dx, dy);
     });
     btn.addEventListener('pointerup', release);
     btn.addEventListener('pointercancel', release);
@@ -145,12 +150,16 @@ export function installMobileUI({
   if (mouseWheel) {
     let wheelDrag = null;
     let wheelOffset = 0;
+    const wheelAccel = (speedPxPerMs) => {
+      const t = Math.max(0, Math.min(1, (speedPxPerMs - 0.18) / 1.32));
+      return 1 + 1.4 * t * t * (3 - 2 * t);
+    };
     const tickWheelHold = (now) => {
       if (!wheelDrag) return;
       const dt = Math.min(0.05, Math.max(0, (now - wheelDrag.lastTickAt) / 1000));
       wheelDrag.lastTickAt = now;
       const offset = wheelDrag.currentY - wheelDrag.startY;
-      const absOffset = Math.abs(offset);
+      const absOffset = Math.abs(offset) * (offset > 0 ? 1.35 : 1);
       if (absOffset >= 20 && now - wheelDrag.lastMoveAt >= 280 && dt > 0) {
         const excess = Math.min(48, absOffset - 20);
         const speed = 110 + excess * 9;
@@ -188,7 +197,9 @@ export function installMobileUI({
         currentY: e.clientY,
         scrolled: false,
         lastMoveAt: now,
+        lastEventAt: now,
         lastTickAt: now,
+        velEma: 0,
         autoRaf: 0,
       };
     });
@@ -196,6 +207,7 @@ export function installMobileUI({
       if (!wheelDrag || wheelDrag.id !== e.pointerId) return;
       e.preventDefault();
       e.stopPropagation();
+      const now = performance.now();
       const dy = e.clientY - wheelDrag.lastY;
       wheelDrag.currentY = e.clientY;
       if (!wheelDrag.scrolled) {
@@ -203,22 +215,33 @@ export function installMobileUI({
         wheelDrag.scrolled = true;
         mouseWheel.classList.remove('held');
         mouseWheel.classList.add('scrolling');
-        wheelDrag.lastTickAt = performance.now();
+        wheelDrag.lastTickAt = now;
         wheelDrag.autoRaf = requestAnimationFrame(tickWheelHold);
       }
+      const gapMs = now - wheelDrag.lastEventAt;
+      wheelDrag.lastEventAt = now;
+      if (gapMs > 90) {
+        wheelDrag.velEma = 0;
+      }
       if (Math.abs(dy) >= 0.5) {
-        wheelDrag.lastMoveAt = performance.now();
+        wheelDrag.lastMoveAt = now;
+        const dtMs = Math.max(4, Math.min(80, gapMs));
+        const instSpeed = Math.abs(dy) / dtMs;
+        wheelDrag.velEma = wheelDrag.velEma > 0 ? wheelDrag.velEma * 0.6 + instSpeed * 0.4 : instSpeed;
       }
       wheelDrag.lastY = e.clientY;
       wheelOffset = (wheelOffset + dy) % 600;
       mouseWheel.style.setProperty('--wheel-offset', wheelOffset.toFixed(1) + 'px');
-      input.scroll(0, dy * 2.2);
+      const dirGain = dy > 0 ? 1.45 : 1;
+      const accel = wheelAccel(wheelDrag.velEma);
+      input.scroll(0, dy * 2.2 * dirGain * accel);
     });
     mouseWheel.addEventListener('pointerup', (e) => endWheel(e, true));
     mouseWheel.addEventListener('pointercancel', (e) => endWheel(e, false));
     mouseWheel.addEventListener('lostpointercapture', (e) => endWheel(e, false));
   }
 
+  const KB_DISMISS_DEBOUNCE_MS = 300;
   const unobstructedHeightByWidth = new Map();
   let hadVisibleKeyboard = false;
   let fullViewportHeight = window.visualViewport?.height || window.innerHeight || 0;
@@ -227,34 +250,61 @@ export function installMobileUI({
   }
   let kbOpenWidth = 0;
   let kbBaselineHeight = 0;
+  let kbMinHeight = 0;
+  let kbDismissTimer = 0;
+  let kbClosedAt = -Infinity;
 
-  function dismissStaleSoftKeyboard() {
+  function cancelKbDismissTimer() {
+    if (kbDismissTimer) {
+      clearTimeout(kbDismissTimer);
+      kbDismissTimer = 0;
+    }
+  }
+
+  function currentKeyboardMetrics() {
+    const vv = window.visualViewport;
+    const currentWidth = window.innerWidth || 0;
+    const currentHeight = vv ? vv.height : (window.innerHeight || 0);
+    const kbOffset = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+    return { currentWidth, currentHeight, kbOffset };
+  }
+
+  function resetKeyboardUi({ closeInput = false, force = true } = {}) {
+    cancelKbDismissTimer();
     hadVisibleKeyboard = false;
-    input.closeSoftKeyboard();
-    if (!keyBar.hidden) {
+    kbClosedAt = performance.now();
+    if (closeInput) input.closeSoftKeyboard();
+    if (force || !keyBar.hidden) {
       keyBar.hidden = true;
       zoom?.setKeyboardInset?.(0);
       refreshTouchMode();
     }
   }
 
+  function dismissStaleSoftKeyboard() {
+    resetKeyboardUi({ closeInput: true, force: false });
+  }
+
   function syncKeyBarPosition() {
     if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
-    const vv = window.visualViewport;
-    const currentWidth = window.innerWidth || 0;
-    const currentHeight = vv ? vv.height : (window.innerHeight || 0);
-    const kbOffset = vv ? Math.max(0, window.innerHeight - vv.height - vv.offsetTop) : 0;
+    const { currentWidth, currentHeight, kbOffset } = currentKeyboardMetrics();
     keyBar.style.setProperty('--kb-offset', kbOffset + 'px');
     if (keyBar.hidden) {
+      cancelKbDismissTimer();
       fullViewportHeight = currentHeight;
       if (currentWidth > 0 && currentHeight > 0) {
-        unobstructedHeightByWidth.set(currentWidth, currentHeight);
+        const prev = unobstructedHeightByWidth.get(currentWidth) || 0;
+        const closing = performance.now() - kbClosedAt < 700;
+        if (!closing || currentHeight >= prev) {
+          unobstructedHeightByWidth.set(currentWidth, currentHeight);
+        }
       }
     } else {
       if (currentWidth !== kbOpenWidth) {
         const prevWidth = kbOpenWidth;
         const prevBaseline = kbBaselineHeight;
         kbOpenWidth = currentWidth;
+        kbMinHeight = currentHeight;
         const known = unobstructedHeightByWidth.get(currentWidth);
         if (known != null) {
           kbBaselineHeight = known;
@@ -269,14 +319,33 @@ export function installMobileUI({
             : 0;
           kbBaselineHeight = Math.max(currentHeight, prevWidth - chromeInset);
         }
+      } else if (currentHeight > 0) {
+        if (kbMinHeight === 0 || currentHeight < kbMinHeight) {
+          kbMinHeight = currentHeight;
+        }
+        if (currentHeight > kbBaselineHeight) {
+          kbBaselineHeight = currentHeight;
+          if (currentWidth > 0) unobstructedHeightByWidth.set(currentWidth, currentHeight);
+        }
+        if (kbMinHeight > 0 && currentHeight - kbMinHeight >= 80) {
+          hadVisibleKeyboard = true;
+        }
       }
       const layoutShrink = Math.max(0, kbBaselineHeight - currentHeight);
       const effectiveKbHeight = Math.max(kbOffset, layoutShrink);
       if (effectiveKbHeight >= 80) {
         hadVisibleKeyboard = true;
-      } else if (hadVisibleKeyboard && effectiveKbHeight < 75) {
-        dismissStaleSoftKeyboard();
-        return;
+        cancelKbDismissTimer();
+      } else if (hadVisibleKeyboard && effectiveKbHeight < 75 && !kbDismissTimer) {
+        kbDismissTimer = setTimeout(() => {
+          kbDismissTimer = 0;
+          if (keyBar.hidden) return;
+          const m = currentKeyboardMetrics();
+          const shrink = Math.max(0, kbBaselineHeight - m.currentHeight);
+          if (Math.max(m.kbOffset, shrink) < 75) {
+            dismissStaleSoftKeyboard();
+          }
+        }, KB_DISMISS_DEBOUNCE_MS);
       }
     }
     const barHeight = keyBar.offsetHeight || 82;
@@ -289,6 +358,9 @@ export function installMobileUI({
     window.addEventListener('resize', syncKeyBarPosition);
     window.visualViewport?.addEventListener('resize', syncKeyBarPosition);
     window.visualViewport?.addEventListener('scroll', syncKeyBarPosition);
+    $('stage')?.addEventListener?.('touchstart', () => {
+      if (kbDismissTimer) dismissStaleSoftKeyboard();
+    }, { capture: true, passive: true });
   }
 
   const modButtons = new Map();
@@ -358,7 +430,6 @@ export function installMobileUI({
       row.append(b);
     };
 
-    /* Row 1: Single-tap controls & grouped solid-triangle arrow cluster (zero horizontal scrolling) */
     const topRow = el('div', null, 'keyBarRow');
     addTap(topRow, 'Escape', 'Esc');
     addTap(topRow, 'Tab', 'Tab');
@@ -374,7 +445,6 @@ export function installMobileUI({
     topRow.append(arrowGroup);
     addTap(topRow, 'Delete', 'Del');
 
-    /* Row 2: One-shot sticky modifiers (physical keyboard order) + Copy/Paste + pinned Dismiss */
     const botRow = el('div', null, 'keyBarRow');
     for (const [code, label] of mods) addMod(botRow, code, label);
     for (const [modCode, keyCode, label] of quickCombos) {
@@ -390,11 +460,7 @@ export function installMobileUI({
     hideBtn.setAttribute('aria-label', t('keys.hide'));
     preventBlur(hideBtn);
     hideBtn.onclick = () => {
-      hadVisibleKeyboard = false;
-      input.closeSoftKeyboard();
-      keyBar.hidden = true;
-      zoom?.setKeyboardInset?.(0);
-      refreshTouchMode();
+      resetKeyboardUi({ closeInput: true });
       restoreStageFocus?.(hideBtn);
     };
     botRow.append(hideBtn);
@@ -403,10 +469,12 @@ export function installMobileUI({
 
   softKeyboard.addEventListener('focus', () => {
     if (!touchViewer) return;
+    cancelKbDismissTimer();
     hadVisibleKeyboard = false;
     const currentWidth = window.innerWidth || 0;
     const currentHeight = window.visualViewport?.height || window.innerHeight || 0;
     kbOpenWidth = currentWidth;
+    kbMinHeight = currentHeight;
     kbBaselineHeight = unobstructedHeightByWidth.get(currentWidth) ?? (fullViewportHeight || currentHeight);
     buildKeyBar();
     keyBar.hidden = false;
@@ -415,13 +483,11 @@ export function installMobileUI({
     setTimeout(syncKeyBarPosition, 120);
   });
   softKeyboard.addEventListener('blur', () => {
-    hadVisibleKeyboard = false;
-    keyBar.hidden = true;
-    zoom?.setKeyboardInset?.(0);
-    refreshTouchMode();
+    resetKeyboardUi();
   });
 
   const toggleSoftKeyboard = () => {
+    input.flushPendingTap?.();
     closePanel();
     if (input.isSoftKeyboardOpen()) {
       input.closeSoftKeyboard();

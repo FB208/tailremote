@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inputSender } from '../web/input-sender.js';
+import { inputSender, decodeHostMessage } from '../web/input-sender.js';
 
 test('inputSender encodes IntlBackslash, IntlRo, and IntlYen into binary key frames', () => {
   const frames = [];
@@ -147,7 +147,7 @@ test('inputSender flushes pending drag move before key and JSON control boundari
 
   assert.deepEqual(
     relFrames.map((f) => (typeof f === 'string' ? 'json' : f[0])),
-    [0x02, 0x01, 0x01, 0x06, 0x01, 'json'],
+    [0x02, 0x01, 0x01, 0x06, 0x01, 0x08],
   );
   const beforeKeyView = new DataView(relFrames[2].buffer, relFrames[2].byteOffset, relFrames[2].byteLength);
   assert.equal(beforeKeyView.getUint16(2, true), Math.round(0.3 * 65535));
@@ -448,4 +448,97 @@ test('inputSender forwards repeated edge-pinned moves while deduplicating interi
     assert.equal(frames.length, before + 2);
   }
   send.cancelPending();
+});
+
+test('inputSender encodes binary text (0x07) and magnify (0x08), and decodeHostMessage parses 0x10..0x16', () => {
+  const frames = [];
+  const channel = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    send(data) {
+      frames.push(new Uint8Array(data.slice ? data.slice(0) : data));
+    },
+  };
+  const send = inputSender(channel);
+  send({ type: 'text', text: '你好🚀' });
+  send({ type: 'magnify', phase: 'change', x: 0.25, y: 0.75, amount: 0.125 });
+
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0][0], 0x07);
+  const tView = new DataView(frames[0].buffer, frames[0].byteOffset, frames[0].byteLength);
+  const tLen = tView.getUint16(1, true);
+  assert.equal(new TextDecoder().decode(frames[0].subarray(3, 3 + tLen)), '你好🚀');
+
+  assert.equal(frames[1][0], 0x08);
+  assert.equal(frames[1].byteLength, 11);
+  const mView = new DataView(frames[1].buffer, frames[1].byteOffset, frames[1].byteLength);
+  assert.equal(mView.getUint8(1), 1);
+  assert.equal(mView.getUint8(2), 1);
+  assert.equal(mView.getUint16(3, true), Math.round(0.25 * 65535));
+  assert.equal(mView.getUint16(5, true), Math.round(0.75 * 65535));
+  assert.equal(mView.getFloat32(7, true), 0.125);
+
+  assert.deepEqual(decodeHostMessage(new Uint8Array([0x10, 1])), { type: 'cursor-embedded', embedded: true });
+  assert.deepEqual(decodeHostMessage(new Uint8Array([0x10, 0])), { type: 'cursor-embedded', embedded: false });
+  assert.deepEqual(decodeHostMessage(new Uint8Array([0x11, 7, ...new TextEncoder().encode('pointer')])), {
+    type: 'cursor-shape',
+    cursor: 'pointer',
+  });
+  const clipBytes = new TextEncoder().encode('hello 世界');
+  const clipBuf = new ArrayBuffer(6 + clipBytes.length);
+  const clipView = new DataView(clipBuf);
+  clipView.setUint8(0, 0x12);
+  clipView.setUint8(1, 0);
+  clipView.setUint32(2, clipBytes.length, true);
+  new Uint8Array(clipBuf, 6).set(clipBytes);
+  assert.deepEqual(decodeHostMessage(clipBuf), { type: 'clipboard-text', text: 'hello 世界' });
+  assert.deepEqual(decodeHostMessage(new Uint8Array([0x12, 1, 0, 0, 0, 0])), { type: 'clipboard-text', fetch: true });
+
+  const tok = new TextEncoder().encode('tok1');
+  const nam = new TextEncoder().encode('a.png');
+  const fileBuf = new ArrayBuffer(3 + 8 + 2 + tok.length + 2 + nam.length);
+  const fView = new DataView(fileBuf);
+  fView.setUint8(0, 0x13);
+  fView.setUint16(1, 1, true);
+  fView.setUint32(3, 4096, true);
+  fView.setUint32(7, 0, true);
+  fView.setUint16(11, tok.length, true);
+  new Uint8Array(fileBuf, 13).set(tok);
+  fView.setUint16(13 + tok.length, nam.length, true);
+  new Uint8Array(fileBuf, 15 + tok.length).set(nam);
+  assert.deepEqual(decodeHostMessage(fileBuf), {
+    type: 'clipboard-file',
+    files: [{ size: 4096, token: 'tok1', name: 'a.png' }],
+  });
+
+  assert.deepEqual(decodeHostMessage(new Uint8Array([0x14, 0])), { type: 'sas-result', ok: false });
+  assert.deepEqual(decodeHostMessage(new Uint8Array([0x15])), { type: 'clipboard-rich' });
+
+  const av = new TextEncoder().encode('2.4.0');
+  const er = new TextEncoder().encode('boom');
+  const nt = new TextEncoder().encode('Release notes');
+  const updBuf = new ArrayBuffer(3 + 2 + av.length + 2 + er.length + 2 + nt.length);
+  const uView = new DataView(updBuf);
+  uView.setUint8(0, 0x16);
+  uView.setUint8(1, 6);
+  uView.setUint8(2, 42);
+  uView.setUint16(3, av.length, true);
+  new Uint8Array(updBuf, 5).set(av);
+  uView.setUint16(5 + av.length, er.length, true);
+  new Uint8Array(updBuf, 7 + av.length).set(er);
+  uView.setUint16(7 + av.length + er.length, nt.length, true);
+  new Uint8Array(updBuf, 9 + av.length + er.length).set(nt);
+  assert.deepEqual(decodeHostMessage(updBuf), {
+    type: 'host-update-state',
+    update: { state: 'error', progress: 0.42, available: '2.4.0', error: 'boom', notes: 'Release notes' },
+  });
+
+  // Truncated / unknown frames safely return null.
+  assert.equal(decodeHostMessage(new Uint8Array([])), null);
+  assert.equal(decodeHostMessage(new Uint8Array([0x10])), null);
+  assert.equal(decodeHostMessage(new Uint8Array([0x11, 10, 65])), null);
+  assert.equal(decodeHostMessage(new Uint8Array([0x12, 0, 5, 0, 0, 0, 65])), null);
+  assert.equal(decodeHostMessage(new Uint8Array([0x13, 1, 0, 1, 2])), null);
+  assert.equal(decodeHostMessage(new Uint8Array([0x16, 9, 0, 0, 0, 0])), null);
+  assert.equal(decodeHostMessage(new Uint8Array([0xff])), null);
 });

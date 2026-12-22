@@ -71,6 +71,63 @@ def play_local_wav(wav_path: Path) -> None:
         raise RuntimeError("No local audio player found (tried paplay, aplay); pass --tone-cmd or --skip-audio-tone.")
 
 
+def _check_opus_stereo_sdp(cdp: CDPClient, session_id: str) -> dict[str, Any]:
+    return cdp.evaluate(
+        """(() => {
+          const pc = window.__smoke?.peer;
+          if (!pc) return { ok: false, localStereo: false, remoteStereo: false };
+          const hasStereo = (sdp) => {
+            if (!sdp) return false;
+            const lines = String(sdp).split(/\\r?\\n/);
+            const opusPTs = new Set();
+            for (const line of lines) {
+              const m = /^a=rtpmap:(\\d+)\\s+opus\\/48000\\/2\\b/i.exec(line);
+              if (m) opusPTs.add(m[1]);
+            }
+            for (const line of lines) {
+              const m = /^a=fmtp:(\\d+)\\s+(.*)$/.exec(line);
+              if (m && opusPTs.has(m[1]) && /(?:^|;)\\s*stereo=1(?:\\s*;|\\s*$)/i.test(m[2])) {
+                return true;
+              }
+            }
+            return false;
+          };
+          const localStereo = hasStereo(pc.localDescription?.sdp);
+          const remoteStereo = hasStereo(pc.remoteDescription?.sdp);
+          return { ok: localStereo && remoteStereo, localStereo, remoteStereo };
+        })()""",
+        session_id,
+    ) or {"ok": False, "localStereo": False, "remoteStereo": False}
+
+
+def _check_sound_mute_toggle(cdp: CDPClient, session_id: str) -> dict[str, Any]:
+    return cdp.evaluate(
+        """(async () => {
+          const btn = document.getElementById('sound');
+          const video = document.querySelector('video');
+          const pc = window.__smoke?.peer;
+          if (!btn || !video || !pc) return { ok: false, reason: 'missing sound/video/peer' };
+          try {
+            if (btn.getAttribute('aria-pressed') === 'true') btn.click();
+            await new Promise((r) => setTimeout(r, 200));
+            const mutedOk = video.muted === true && btn.getAttribute('aria-pressed') === 'false';
+            const connAfter = pc.connectionState || 'missing';
+            return {
+              ok: mutedOk && connAfter === 'connected',
+              muted: video.muted,
+              ariaPressed: btn.getAttribute('aria-pressed'),
+              connState: connAfter,
+            };
+          } finally {
+            if (btn.getAttribute('aria-pressed') !== 'true') btn.click();
+          }
+        })()""",
+        session_id,
+        user_gesture=True,
+        timeout=10.0,
+    ) or {"ok": False, "reason": "mute toggle evaluation failed"}
+
+
 def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, temp_wav: Path) -> CheckResult:
     # Ensure audio is unmuted / enabled in the viewer
     cdp.evaluate(
@@ -106,6 +163,10 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
             break
         time.sleep(0.2)
 
+    stereo = _check_opus_stereo_sdp(cdp, session_id)
+    stereo_ok = bool(stereo.get("ok"))
+    stereo_note = f"stereo=1(L={int(bool(stereo.get('localStereo')))},R={int(bool(stereo.get('remoteStereo')))})"
+
     should_play_tone = not args.skip_audio_tone and (bool(args.tone_cmd) or is_loopback_url(args.url))
 
     if not should_play_tone:
@@ -132,11 +193,11 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
         pkts = int(audio_stats.get("packetsReceived") or 0)
         nbytes = int(audio_stats.get("bytesReceived") or 0)
         reason = "--skip-audio-tone" if args.skip_audio_tone else "remote host without --tone-cmd"
-        c3_ok = has_audio_track and pkts >= 20 and nbytes > 0
+        c3_ok = has_audio_track and stereo_ok and pkts >= 20 and nbytes > 0
         return CheckResult(
             "3. Audio 440Hz E2E",
             c3_ok,
-            f"tone skipped ({reason}); packets={pkts}, bytes={nbytes}",
+            f"tone skipped ({reason}); packets={pkts}, bytes={nbytes}, {stereo_note}",
             skipped=True,
         )
 
@@ -293,10 +354,15 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
     else:
         fft_note = f"peak={peak_hz if peak_hz is None else f'{float(peak_hz):.1f}Hz'} (expected 440±35Hz)"
 
-    c3_ok = (tone_play_error is None) and rtp_ok and fft_ok
+    mute_res: dict[str, Any] = {"ok": True}
+    if tone_play_error is None and rtp_ok and fft_ok:
+        mute_res = _check_sound_mute_toggle(cdp, session_id)
+
+    mute_ok = bool(mute_res.get("ok"))
+    c3_ok = (tone_play_error is None) and stereo_ok and rtp_ok and fft_ok and mute_ok
     c3_detail = (
         f"Δpackets={delta_pkts}, Δbytes={delta_bytes}, Δenergy={delta_energy:.4f}, "
-        f"level={level:.3f}, {fft_note}"
+        f"level={level:.3f}, {fft_note}, {stereo_note}, mute={'ok' if mute_ok else mute_res}"
     )
     if tone_play_error:
         c3_detail += f", tone_err={tone_play_error}"

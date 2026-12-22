@@ -4,14 +4,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#define TR_FOURCC(a, b, c, d) \
-    ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
-#define TR_DRM_FORMAT_ARGB8888 TR_FOURCC('A', 'R', '2', '4')
-#define TR_DRM_FORMAT_XRGB8888 TR_FOURCC('X', 'R', '2', '4')
-#define TR_DRM_FORMAT_ABGR8888 TR_FOURCC('A', 'B', '2', '4')
-#define TR_DRM_FORMAT_XBGR8888 TR_FOURCC('X', 'B', '2', '4')
-#define TR_DRM_FORMAT_NV12     TR_FOURCC('N', 'V', '1', '2')
-
 static inline uint8_t clamp_u8(int v, int lo, int hi) {
     if (v < lo) return (uint8_t)lo;
     if (v > hi) return (uint8_t)hi;
@@ -282,6 +274,42 @@ void tr_vaapi_dmabuf_cache_clear(tr_vaapi_ctx_t *enc) {
 static int dmabuf_cache_acquire(tr_vaapi_ctx_t *enc, const tr_frame_t *frame,
                                 uint32_t stride, uint32_t va_fourcc,
                                 unsigned int rt_fmt, VASurfaceID *out_surf) {
+    uint32_t num_planes = frame->dmabuf_num_planes;
+    int plane_fds[TR_FRAME_MAX_PLANES];
+    uint32_t plane_offsets[TR_FRAME_MAX_PLANES];
+    uint32_t plane_strides[TR_FRAME_MAX_PLANES];
+    memset(plane_offsets, 0, sizeof(plane_offsets));
+    memset(plane_strides, 0, sizeof(plane_strides));
+    for (int p = 0; p < TR_FRAME_MAX_PLANES; p++) {
+        plane_fds[p] = -1;
+    }
+
+    if (num_planes > 0u && num_planes <= TR_FRAME_MAX_PLANES) {
+        for (uint32_t p = 0; p < num_planes; p++) {
+            plane_fds[p] = frame->dmabuf_plane_fds[p];
+            plane_offsets[p] = frame->dmabuf_plane_offsets[p];
+            plane_strides[p] = frame->dmabuf_plane_strides[p];
+        }
+        if (plane_strides[0] == 0u) {
+            plane_strides[0] = stride;
+        }
+    } else {
+        num_planes = 1u;
+        plane_fds[0] = frame->dmabuf_fd;
+        plane_offsets[0] = 0u;
+        plane_strides[0] = stride;
+    }
+
+    if (enc->is_intel_ihd && frame->drm_modifier == 0ULL) {
+        for (uint32_t p = 0; p < num_planes; p++) {
+            if ((plane_strides[p] & 63U) != 0U) {
+                fprintf(stderr, "[vaapi] unaligned linear DMA-BUF pitch=%u on Intel iHD\n",
+                        plane_strides[p]);
+                return -1;
+            }
+        }
+    }
+
     for (int i = 0; i < TR_VAAPI_DMABUF_CACHE_SIZE; i++) {
         va_dmabuf_cache_entry_t *e = &enc->dmabuf_cache[i];
         if (e->surface != VA_INVALID_SURFACE &&
@@ -292,31 +320,53 @@ static int dmabuf_cache_acquire(tr_vaapi_ctx_t *enc, const tr_frame_t *frame,
             e->height == frame->height &&
             e->stride == stride &&
             e->drm_format == frame->drm_format &&
-            e->drm_modifier == frame->drm_modifier) {
+            e->drm_modifier == frame->drm_modifier &&
+            e->num_planes == num_planes &&
+            memcmp(e->plane_fds, plane_fds, num_planes * sizeof(int)) == 0 &&
+            memcmp(e->plane_offsets, plane_offsets, num_planes * sizeof(uint32_t)) == 0 &&
+            memcmp(e->plane_strides, plane_strides, num_planes * sizeof(uint32_t)) == 0) {
             e->last_used = ++enc->dmabuf_cache_seq;
             *out_surf = e->surface;
             return i;
         }
     }
 
-    off_t fd_size = lseek(frame->dmabuf_fd, 0, SEEK_END);
-    uint32_t obj_size = (fd_size > 0) ? (uint32_t)fd_size : (stride * frame->height);
-
     VADRMPRIMESurfaceDescriptor desc;
     memset(&desc, 0, sizeof(desc));
-    desc.fourcc                         = va_fourcc;
-    desc.width                          = frame->width;
-    desc.height                         = frame->height;
-    desc.num_objects                    = 1;
-    desc.objects[0].fd                  = frame->dmabuf_fd;
-    desc.objects[0].size                = obj_size;
-    desc.objects[0].drm_format_modifier = frame->drm_modifier;
-    desc.num_layers                     = 1;
-    desc.layers[0].drm_format           = frame->drm_format;
-    desc.layers[0].num_planes           = 1;
-    desc.layers[0].object_index[0]      = 0;
-    desc.layers[0].offset[0]            = 0;
-    desc.layers[0].pitch[0]             = stride;
+    desc.fourcc               = va_fourcc;
+    desc.width                = frame->width;
+    desc.height               = frame->height;
+    desc.num_layers           = 1;
+    desc.layers[0].drm_format = frame->drm_format;
+    desc.layers[0].num_planes = num_planes;
+
+    for (uint32_t p = 0; p < num_planes; p++) {
+        int pfd = plane_fds[p];
+        if (pfd < 0) {
+            return -1;
+        }
+        uint32_t obj_idx = desc.num_objects;
+        for (uint32_t o = 0; o < desc.num_objects; o++) {
+            if (desc.objects[o].fd == pfd) {
+                obj_idx = o;
+                break;
+            }
+        }
+        if (obj_idx == desc.num_objects) {
+            if (desc.num_objects >= 4u) {
+                return -1;
+            }
+            off_t fd_size = lseek(pfd, 0, SEEK_END);
+            uint32_t fallback_sz = (p == 0u) ? (plane_strides[0] * frame->height) : 0u;
+            desc.objects[obj_idx].fd                  = pfd;
+            desc.objects[obj_idx].size                = (fd_size > 0) ? (uint32_t)fd_size : fallback_sz;
+            desc.objects[obj_idx].drm_format_modifier = frame->drm_modifier;
+            desc.num_objects++;
+        }
+        desc.layers[0].object_index[p] = obj_idx;
+        desc.layers[0].offset[p]       = plane_offsets[p];
+        desc.layers[0].pitch[p]        = plane_strides[p];
+    }
 
     VASurfaceAttrib attribs[2];
     memset(attribs, 0, sizeof(attribs));
@@ -360,6 +410,10 @@ static int dmabuf_cache_acquire(tr_vaapi_ctx_t *enc, const tr_frame_t *frame,
     dst->stride       = stride;
     dst->drm_format   = frame->drm_format;
     dst->drm_modifier = frame->drm_modifier;
+    dst->num_planes   = num_planes;
+    memcpy(dst->plane_fds, plane_fds, sizeof(plane_fds));
+    memcpy(dst->plane_offsets, plane_offsets, sizeof(plane_offsets));
+    memcpy(dst->plane_strides, plane_strides, sizeof(plane_strides));
     dst->surface      = src_surf;
     dst->last_used    = ++enc->dmabuf_cache_seq;
     *out_surf = src_surf;

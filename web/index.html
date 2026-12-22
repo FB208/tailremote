@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#09090b" />
+    <meta name="apple-itunes-app" content="app-id=6843180609" />
     <title>TailRemote</title>
     <link rel="manifest" href="/viewer.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
@@ -18,8 +19,14 @@
     <link rel="modulepreload" href="/i18n.js" />
     <link rel="modulepreload" href="/input.js" />
     <link rel="modulepreload" href="/input-sender.js" />
+    <link rel="modulepreload" href="/input-soft-keyboard.js" />
+    <link rel="modulepreload" href="/input-touch.js" />
     <link rel="modulepreload" href="/mobile-ui.js" />
+    <link rel="modulepreload" href="/overlay.js" />
+    <link rel="modulepreload" href="/panel-stream.js" />
     <link rel="modulepreload" href="/panels.js" />
+    <link rel="modulepreload" href="/presentation-watchdog.js" />
+    <link rel="modulepreload" href="/session.js" />
     <link rel="modulepreload" href="/transfer.js" />
     <link rel="modulepreload" href="/transfer-clipboard.js" />
     <link rel="modulepreload" href="/transfer-queue.js" />
@@ -38,7 +45,7 @@
     <script type="module" src="/app.js"></script>
   </head>
   <body class="view-mode">
-    <main id="viewer" hidden>
+    <main id="viewer" class="booting">
       <div id="stage" tabindex="0" aria-label="Remote desktop" data-i18n-aria="stage.aria">
         <div id="desktopExtent" aria-hidden="true" hidden></div>
         <video id="screen" autoplay muted playsinline></video>

@@ -100,7 +100,9 @@ std::vector<TailnetPeer> availableDesktops(
             }
             TailnetPeer out;
             out.id = peer.id.empty() ? peer.dns : peer.id;
-            out.name = response.root().str("name", peer.dns);
+            const std::string rawName = response.root().str("name");
+            out.hostName = rawName.empty() ? peer.hostName : rawName;
+            out.name = resolvePeerDisplayName(rawName, peer.dns, peer.hostName);
             out.dns = peer.dns;
             out.os = peer.os;
             out.url = "https://" + peer.dns + ":7443";
@@ -199,19 +201,27 @@ std::vector<TailnetPeer> availableDesktops(
             }
             TailnetPeer offline;
             offline.id = c.id.empty() ? c.dns : c.id;
-            offline.name = c.name.empty() ? c.dns : c.name;
-            offline.dns = c.dns;
-            offline.url = c.dns.empty() ? std::string() : ("https://" + c.dns + ":7443");
+            std::string matchedDns = c.dns;
+            std::string matchedHostName;
+            for (const auto& p : peers) {
+                if ((!c.id.empty() && p.id == c.id) || (!c.dns.empty() && p.dns == c.dns)) {
+                    offline.lastSeen = p.lastSeen;
+                    if (!p.dns.empty()) matchedDns = p.dns;
+                    matchedHostName = p.hostName;
+                    break;
+                }
+            }
+            offline.hostName = !c.hostName.empty() ? c.hostName : matchedHostName;
+            const std::string& rawHost = !c.hostName.empty()
+                ? c.hostName
+                : (matchedDns.empty() && matchedHostName.empty() ? c.name : std::string{});
+            offline.name = resolvePeerDisplayName(rawHost, matchedDns, matchedHostName);
+            offline.dns = matchedDns;
+            offline.url = matchedDns.empty() ? std::string() : ("https://" + matchedDns + ":7443");
             offline.deviceType = c.deviceType.empty() ? "laptop" : c.deviceType;
             offline.online = false;
             offline.available = false;
             offline.lan = c.lan;
-            for (const auto& p : peers) {
-                if ((!c.id.empty() && p.id == c.id) || (!c.dns.empty() && p.dns == c.dns)) {
-                    offline.lastSeen = p.lastSeen;
-                    break;
-                }
-            }
             found.push_back(std::move(offline));
         }
     }

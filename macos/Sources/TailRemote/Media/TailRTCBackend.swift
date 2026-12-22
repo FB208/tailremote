@@ -140,6 +140,7 @@ final class TailRTCSession {
     var vtWideGamut: Bool = false
     var targetFps: Int = 30
     var lastEncodeTimestampNs: Int64 = 0
+    var lastVTPtsNs: Int64 = 0
     var appliedExpectedFps: Int = 30
     var appliedSettleActive: Bool = false
     var isPostStopSettle: Bool = false
@@ -622,6 +623,19 @@ final class TailRTCSession {
             buf.baseAddress!.withMemoryRebound(to: CChar.self, capacity: buf.count) { cptr in
                 tailrtc_send_datachannel(activeRTC, cptr, buf.count) == 0
             }
+        }
+    }
+
+    @MainActor
+    @discardableResult
+    func sendDataChannelBinary(_ data: Data) -> Bool {
+        guard !closed, let activeRTC = rtc else { return false }
+        if data.isEmpty {
+            return tailrtc_send_datachannel_binary(activeRTC, nil, 0) == 0
+        }
+        return data.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+            return tailrtc_send_datachannel_binary(activeRTC, ptr, raw.count) == 0
         }
     }
 

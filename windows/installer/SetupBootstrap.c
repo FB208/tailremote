@@ -8,7 +8,7 @@
 
 #define PAYLOAD_RES_ID 201
 
-/* Minimal CRT-free memory helpers (no /NODEFAULTLIB link errors) */
+/* Minimal CRT-free memory helpers */
 #pragma function(memset)
 void *memset(void *dst, int val, size_t len) {
     unsigned char *p = (unsigned char *)dst;

@@ -474,11 +474,34 @@ export function localizeError(raw, code, status) {
   if (code === 'reverse-control') {
     return 'Another device is already controlling this host.';
   }
+  if (code === 'session-locked') {
+    return t('conn.sessionLocked');
+  }
   const msg = typeof raw === 'string' ? raw.trim() : '';
-  if (!msg) return status ? `Request failed (${status}).` : 'File upload failed.';
-  return msg;
+  if (!msg) return status ? 'Request failed. Please try again.' : 'File upload failed.';
+  if (/\bsha-?256\b/i.test(msg) || /\b[0-9a-f]{64}\b/i.test(msg)) {
+    return 'Could not verify the downloaded file. Please try again.';
+  }
+  if (
+    /\bhttp(?:\s+status(?:\s+code)?)?\s+\d{3}\b/i.test(msg) ||
+    /\bstatus(?:\s+code)?\s*[:=]?\s*\d{3}\b/i.test(msg)
+  ) {
+    return 'The host could not complete the request. Please try again.';
+  }
+  const cleaned = msg
+    .replace(/\s*\(\s*(?:-?\d+|0x[0-9a-f]+)\s*\)/gi, '')
+    .replace(/\s+\./g, '.')
+    .trim();
+  if (
+    !cleaned ||
+    /\b(?:coregraphics|cgerror|kcgerror|osstatus|hresult|nserror|nscocoaerrordomain|errno)\b/i.test(cleaned) ||
+    /\b0x[0-9a-f]{4,}\b/i.test(cleaned)
+  ) {
+    return 'The host could not complete the request. Please try again.';
+  }
+  return cleaned;
 }
 
-export function localizeUnexpectedResponse(status) {
-  return `Host returned an unexpected response (${status}).`;
+export function localizeUnexpectedResponse() {
+  return 'Host returned an unexpected response.';
 }

@@ -45,10 +45,18 @@ void ensureD2D() {
         DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                             reinterpret_cast<IUnknown **>(theme.dwFactory.GetAddressOf()));
     if (!theme.d2dRT && theme.d2dFactory) {
+        const D2D1_RENDER_TARGET_TYPE targetType = theme.renderTargetPolicy.softwareFallback
+            ? D2D1_RENDER_TARGET_TYPE_SOFTWARE
+            : D2D1_RENDER_TARGET_TYPE_DEFAULT;
         auto props = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            targetType,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-        theme.d2dFactory->CreateDCRenderTarget(&props, &theme.d2dRT);
+        HRESULT hr = theme.d2dFactory->CreateDCRenderTarget(&props, &theme.d2dRT);
+        if ((FAILED(hr) || !theme.d2dRT) && targetType != D2D1_RENDER_TARGET_TYPE_SOFTWARE) {
+            theme.d2dRT.Reset();
+            props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
+            theme.d2dFactory->CreateDCRenderTarget(&props, &theme.d2dRT);
+        }
         if (theme.d2dRT) {
             theme.d2dRT->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             applyTextRenderingParams();
@@ -601,6 +609,7 @@ void releaseRenderResources() {
     theme.fmtMono.Reset();
     theme.hwndRT.Reset();
     theme.d2dRT.Reset();
+    theme.renderTargetPolicy.reset();
     theme.dwFactory.Reset();
     theme.d2dFactory.Reset();
     if (theme.surfaceBrush) { DeleteObject(theme.surfaceBrush); theme.surfaceBrush = nullptr; }

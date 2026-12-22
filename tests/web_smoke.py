@@ -24,22 +24,14 @@ from typing import Any
 
 if __package__:
     from .e2e.smoke.cdp import CDPClient
-    from .e2e.smoke.web_harness import (
-        MOCK_STATUS,
-        Diagnostics,
-        SmokeHTTPHandler,
-        find_chrome,
-        launch_chrome,
-    )
+    from .e2e.smoke.web_checks import run_direct_touch_pan_and_drag_check, run_display_panel_scroll_check, run_folder_drop_error_check, run_touch_cursor_pulse_check
+    from .e2e.smoke.web_desktop_checks import run_desktop_and_orientation_checks
+    from .e2e.smoke.web_harness import MOCK_STATUS, Diagnostics, SmokeHTTPHandler, find_chrome, launch_chrome, run_presentation_watchdog_check, run_swap_ctrl_cmd_check
 else:
     from e2e.smoke.cdp import CDPClient
-    from e2e.smoke.web_harness import (
-        MOCK_STATUS,
-        Diagnostics,
-        SmokeHTTPHandler,
-        find_chrome,
-        launch_chrome,
-    )
+    from e2e.smoke.web_checks import run_direct_touch_pan_and_drag_check, run_display_panel_scroll_check, run_folder_drop_error_check, run_touch_cursor_pulse_check
+    from e2e.smoke.web_desktop_checks import run_desktop_and_orientation_checks
+    from e2e.smoke.web_harness import MOCK_STATUS, Diagnostics, SmokeHTTPHandler, find_chrome, launch_chrome, run_presentation_watchdog_check, run_swap_ctrl_cmd_check
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -170,7 +162,7 @@ def main() -> int:
             cdp.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": 400, "y": 300}, session_id=session_id)
             cdp.call("Input.dispatchMouseEvent", {"type": "mouseWheel", "x": 400, "y": 300, "deltaX": 0, "deltaY": -60}, session_id=session_id)
 
-            # Regression: corrupted localStorage prefs, update-panel null refresh, and display-gone stale prefs
+            # Corrupted localStorage prefs recovery, update-panel null refresh, and display-gone stale prefs
             cdp.evaluate("localStorage.setItem('tailremote.prefs', '{bad-json')", session_id)
             status_state["displays"] = [
                 {
@@ -209,7 +201,7 @@ def main() -> int:
             else:
                 raise RuntimeError("Failed to recover from corrupted localStorage prefs and select display")
 
-            # Regression (#25): switching displays pushes history, but mouse Back/Forward on #stage must NOT navigate
+            # Switching displays pushes history, while mouse Back/Forward on #stage does not navigate
             cdp.evaluate(
                 """(() => {
                   window.__popstateCount = 0;
@@ -546,7 +538,7 @@ def main() -> int:
             if race_after != {"label": "Matched (1280 × 800)", "disabled": True, "dotHidden": True}:
                 raise RuntimeError(f"Stale /api/status overwrote applied mode after panel reopen: {race_after!r}")
 
-            # 5) Regression (#42): connected Windows mode change stays on existing WebRTC session unless reconnectRequired
+            # 5) Connected Windows mode change stays on existing WebRTC session unless reconnectRequired
             cdp.evaluate(
                 """(() => {
                   RTCPeerConnection.prototype.setRemoteDescription = () => Promise.resolve();
@@ -578,7 +570,11 @@ def main() -> int:
                 lambda: len(offer_requests) > offers_before_load,
                 "Timed out waiting for initial connected Windows offer",
             )
-            time.sleep(0.1)
+            wait_until(
+                lambda: cdp.evaluate("Boolean(document.querySelector('#panel select'))", session_id),
+                "Timed out waiting for Windows resolution <select>",
+            )
+            cdp.evaluate("fetch('/api/config', { cache: 'no-store' }).then(() => true)", session_id)
             mode_requests.clear()
             offers_connected = len(offer_requests)
             cdp.evaluate(
@@ -597,7 +593,14 @@ def main() -> int:
             seam_path, seam_body = mode_requests[-1]
             if seam_path != "/api/displays/win-seam/mode" or seam_body.get("sessionID") != "smoke-1" or seam_body.get("height") != 1664:
                 raise RuntimeError(f"Unexpected seamless Windows mode POST: {mode_requests[-1]!r}")
-            time.sleep(0.15)
+            wait_until(
+                lambda: cdp.evaluate(
+                    "document.querySelector('#panel select')?.disabled === false && document.querySelector('#panel fieldset')?.disabled === false",
+                    session_id,
+                ),
+                "Timed out waiting for seamless Windows mode POST to settle",
+            )
+            cdp.evaluate("fetch('/api/config', { cache: 'no-store' }).then(() => true)", session_id)
             if len(offer_requests) != offers_connected:
                 raise RuntimeError(f"Seamless Windows mode change unexpectedly reconnected: {offers_connected} -> {len(offer_requests)}")
 
@@ -679,66 +682,20 @@ def main() -> int:
             if kb_check != {"lockCalls": [[]], "unlockCalls": 1, "tabPrevented": True}:
                 raise RuntimeError(f"Unexpected fullscreen Keyboard Lock check result: {kb_check!r}")
 
-            # 6) Minified bundle upgrades H.264 Main (4d00/4d40) levels via mediaCapabilities
-            codec_check = cdp.evaluate(
-                """(async () => {
-                  const origCreate = RTCPeerConnection.prototype.createOffer;
-                  const origSetLocal = RTCPeerConnection.prototype.setLocalDescription;
-                  const origMc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'mediaCapabilities');
-                  const offerSdp = [
-                    'v=0', 'o=- 1 2 IN IP4 127.0.0.1', 's=-', 't=0 0',
-                    'm=video 9 UDP/TLS/RTP/SAVPF 102 103 104',
-                    'a=rtpmap:102 H264/90000',
-                    'a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f',
-                    'a=rtpmap:103 H264/90000',
-                    'a=fmtp:103 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d401f',
-                    'a=rtpmap:104 H264/90000',
-                    'a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
-                    '',
-                  ].join('\\r\\n');
-                  const run = (allowMain) => new Promise((resolve, reject) => {
-                    localStorage.removeItem('tr.mc.v1');
-                    Object.defineProperty(navigator, 'mediaCapabilities', {
-                      configurable: true,
-                      value: {
-                        async decodingInfo(cfg) {
-                          if (!allowMain && cfg.video.contentType.includes('profile-level-id=4d')) {
-                            return { supported: false, smooth: false, powerEfficient: false };
-                          }
-                          return { supported: true, smooth: true, powerEfficient: true };
-                        },
-                      },
-                    });
-                    const timer = setTimeout(() => reject(new Error('Timed out waiting for setLocalDescription')), 5000);
-                    RTCPeerConnection.prototype.createOffer = async () => ({ type: 'offer', sdp: offerSdp });
-                    RTCPeerConnection.prototype.setLocalDescription = async (desc) => {
-                      clearTimeout(timer);
-                      resolve([...desc.sdp.matchAll(/profile-level-id=([0-9a-f]{6})/g)].map((m) => m[1]));
-                    };
-                    document.getElementById('reconnect').click();
-                  });
-                  try {
-                    return {
-                      allowMain: await run(true),
-                      rejectMain: await run(false),
-                    };
-                  } finally {
-                    localStorage.removeItem('tr.mc.v1');
-                    RTCPeerConnection.prototype.createOffer = origCreate;
-                    RTCPeerConnection.prototype.setLocalDescription = origSetLocal;
-                    if (origMc) Object.defineProperty(navigator, 'mediaCapabilities', origMc);
-                    else delete navigator.mediaCapabilities;
-                  }
-                })()""",
-                session_id,
-            )
-            if codec_check != {
-                "allowMain": ["4d0034", "4d4034", "42e034"],
-                "rejectMain": ["4d001f", "4d401f", "42e034"],
-            }:
-                raise RuntimeError(f"Unexpected H.264 Main level check result: {codec_check!r}")
+            # 6) Cross-OS Swap Ctrl / Cmd toggles and swaps ControlLeft <-> MetaLeft in binary DataChannel frames
+            run_swap_ctrl_cmd_check(cdp, session_id, status_state, wait_until)
 
-            time.sleep(0.15)
+            # 7) Real-browser rVFC + srcObject rebind recovery check
+            run_presentation_watchdog_check(cdp, session_id)
+
+            # 8-13) Display scroll, touch cursor pulse, direct touch pan/drag, folder-drop, orientation, desktop 1:1 scaling
+            run_display_panel_scroll_check(cdp, session_id, status_state, wait_until)
+            run_touch_cursor_pulse_check(cdp, f"http://127.0.0.1:{port}", status_state, wait_until)
+            run_direct_touch_pan_and_drag_check(cdp, f"http://127.0.0.1:{port}", status_state, wait_until)
+            run_folder_drop_error_check(cdp, f"http://127.0.0.1:{port}", status_state, wait_until)
+            run_desktop_and_orientation_checks(cdp, f"http://127.0.0.1:{port}", status_state, mode_requests, wait_until)
+
+            cdp.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))", session_id)
 
             with diag.lock:
                 errors = (

@@ -5,13 +5,17 @@ Verifies release-blocking invariants against a running TailRemote host
 using Headless Chrome over CDP (zero third-party Python dependencies):
 
   1. Page & Assets  - 0 JS console.error / pageerror and 0 HTTP >= 400 responses
-  2. Video WebRTC   - inbound-rtp video framesDecoded >= 15 and
-                      frameWidth >= min(1280, expected_pixel_width)
+  2. Video WebRTC   - inbound-rtp video framesDecoded >= 15,
+                      frameWidth >= min(1280, expected_pixel_width), and
+                      /api/status displays has >= 1 display with positive dimensions
   3. Audio 440Hz    - inbound-rtp audio delta packets >= 20, bytes >= 1000,
                       energy > 0.001 (or audioLevel > 0.01), and Web Audio
                       AnalyserNode FFT peak within 440 Hz +/- 35 Hz
-  4. Binary Input   - DataChannel opens and sends a 10-byte 0x01 mouse-move frame
-                      cleanly without DataChannel error or session drop
+  4. Binary Input   - DataChannel opens, sends a 10-byte 0x01 mouse-move frame
+                      cleanly without DataChannel error or session drop, and
+                      keeps the stage cursor visible (embedded or CSS != none)
+  4b. Video Cadence - 2.0s 1px 0x01 mouse oscillation while sampling rVFC
+                      presentationTime deltas (presented >= 15, max_gap <= 500ms)
   5. CLI 0-JSON     - `tailremote status` exits 0 with human-readable output
                       (local host or `--cli <path>`)
   6. Virtual /mode  - Phone-aspect virtual display `/mode` request succeeds
@@ -48,53 +52,17 @@ if __package__:
     from .smoke.audio import run_audio_smoke
     from .smoke.cdp import CDPClient
     from .smoke.clipboard import run_clipboard_smoke
+    from .smoke.video_cadence import run_video_cadence_smoke
     from .smoke.virtual_display import run_virtual_display_smoke
+    from .smoke.web_harness import find_chrome, launch_chrome
 else:
     from smoke import CheckResult, is_loopback_url
     from smoke.audio import run_audio_smoke
     from smoke.cdp import CDPClient
     from smoke.clipboard import run_clipboard_smoke
+    from smoke.video_cadence import run_video_cadence_smoke
     from smoke.virtual_display import run_virtual_display_smoke
-
-
-def find_chrome(explicit: str | None = None) -> str:
-    candidates: list[str] = []
-    if explicit:
-        candidates.append(explicit)
-    env_chrome = os.environ.get("CHROME")
-    if env_chrome:
-        candidates.append(env_chrome)
-
-    system = platform.system()
-    if system == "Darwin":
-        candidates.extend([
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        ])
-    elif system == "Windows":
-        for root in (
-            os.environ.get("PROGRAMFILES", r"C:\Program Files"),
-            os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
-            os.environ.get("LOCALAPPDATA", ""),
-        ):
-            if not root:
-                continue
-            candidates.append(os.path.join(root, "Google", "Chrome", "Application", "chrome.exe"))
-            candidates.append(os.path.join(root, "Microsoft", "Edge", "Application", "msedge.exe"))
-    else:
-        for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
-            found = shutil.which(name)
-            if found:
-                candidates.append(found)
-
-    for path in candidates:
-        if path and os.path.isfile(path):
-            return path
-    raise FileNotFoundError(
-        "Could not locate Chrome/Chromium executable. Set CHROME env var or pass --chrome."
-    )
+    from smoke.web_harness import find_chrome, launch_chrome
 
 
 def _read_local_key() -> str | None:
@@ -205,10 +173,28 @@ def resolve_viewer_target(url: str) -> tuple[str, Callable[[], None]]:
 PRELOAD_SCRIPT = r"""
 (() => {
   window.__smoke = {
+    pointerSeq: 0,
     peer: null,
+    sessionId: null,
     channels: {},
     channelErrors: [],
     channelCloses: [],
+  };
+
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async (...args) => {
+    const resp = await origFetch(...args);
+    try {
+      const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
+      if (url.includes('/api/offer') && resp.ok) {
+        const body = await resp.clone().json();
+        const sid = body?.sessionID || body?.id;
+        if (typeof sid === 'string' && sid) {
+          window.__smoke.sessionId = sid;
+        }
+      }
+    } catch (_) {}
+    return resp;
   };
 
   const BasePC = window.RTCPeerConnection;
@@ -271,50 +257,12 @@ class PageDiagnostics:
 # Main smoke runner
 # ---------------------------------------------------------------------------
 
-def launch_chrome(chrome_path: str, profile_dir: Path, headed: bool) -> tuple[subprocess.Popen[bytes], str]:
-    flags = [
-        chrome_path,
-        *([] if headed else ["--headless=new"]),
-        "--remote-debugging-port=0",
-        f"--user-data-dir={profile_dir}",
-        "--autoplay-policy=no-user-gesture-required",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--ignore-certificate-errors",
-        "--disable-background-timer-throttling",
-        "--window-size=1280,900",
-        "about:blank",
-    ]
-    proc = subprocess.Popen(
-        flags,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    port_file = profile_dir / "DevToolsActivePort"
-    deadline = time.monotonic() + 15.0
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"Chrome exited unexpectedly with code {proc.returncode}")
-        if port_file.is_file():
-            try:
-                lines = port_file.read_text(encoding="utf-8").strip().splitlines()
-                if len(lines) >= 2 and lines[0].isdigit():
-                    return proc, f"ws://127.0.0.1:{lines[0]}{lines[1]}"
-            except OSError:
-                pass
-        time.sleep(0.08)
-    if proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=5.0)
-        except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=3.0)
-            except Exception:
-                pass
-    raise TimeoutError("Timed out waiting for Chrome DevToolsActivePort")
+RELEASE_CHROME_FLAGS = [
+    "--window-size=1920,1080",
+    "--autoplay-policy=no-user-gesture-required",
+    "--ignore-certificate-errors",
+    "--disable-background-timer-throttling",
+]
 
 
 def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
@@ -328,7 +276,13 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
 
     try:
         target_url, restore_direct = resolve_viewer_target(args.url)
-        chrome_proc, ws_url = launch_chrome(chrome_path, profile_dir, headed=args.headed)
+        chrome_proc, ws_url = launch_chrome(
+            chrome_path,
+            profile_dir,
+            headed=args.headed,
+            extra_flags=RELEASE_CHROME_FLAGS,
+            startup_timeout=15.0,
+        )
         cdp = CDPClient(ws_url)
 
         targets = cdp.call("Target.getTargets").get("targetInfos") or []
@@ -371,6 +325,17 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
                   for (const s of stats.values()) {
                     if (s.type === 'inbound-rtp' && s.kind === 'video') { v = s; break; }
                   }
+                  const ch = window.__smoke.channels.mouse;
+                  if (ch?.readyState === 'open' && Number(v?.framesDecoded) > 0) {
+                    const buf = new ArrayBuffer(10);
+                    const v = new DataView(buf);
+                    const seq = ++window.__smoke.pointerSeq;
+                    v.setUint8(0, 1);
+                    v.setUint16(2, seq % 2 ? 32768 : 33024, true);
+                    v.setUint16(4, 32768, true);
+                    v.setUint32(6, seq, true);
+                    ch.send(buf);
+                  }
                   const codec = v?.codecId ? stats.get(v.codecId)?.mimeType : null;
                   const el = document.querySelector('video');
                   return {
@@ -408,6 +373,8 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
 
         # ---- Check 2: Video WebRTC ----
         expected_pixel_width = 1280
+        display_count = 0
+        valid_display_count = 0
         try:
             display_info = cdp.evaluate(
                 """(async () => {
@@ -415,15 +382,27 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
                   if (!resp.ok) return null;
                   const data = await resp.json();
                   const displays = Array.isArray(data?.displays) ? data.displays : [];
+                  const validDisplays = displays.filter(d =>
+                    Number(d?.width) > 0 &&
+                    Number(d?.height) > 0 &&
+                    Number(d?.pixelWidth) > 0 &&
+                    Number(d?.pixelHeight) > 0
+                  );
                   const parts = location.pathname.split('/');
                   const routeId = parts[1] === 'display' ? decodeURIComponent(parts[2] || '') : null;
                   const active = (routeId && displays.find(d => d.id === routeId))
                     || displays.find(d => d.primary)
                     || displays[0];
-                  return active ? { pixelWidth: active.pixelWidth || active.width || 0 } : null;
+                  return {
+                    displayCount: displays.length,
+                    validDisplayCount: validDisplays.length,
+                    pixelWidth: active ? (active.pixelWidth || active.width || 0) : 0,
+                  };
                 })()""",
                 session_id,
             ) or {}
+            display_count = int(display_info.get("displayCount") or 0)
+            valid_display_count = int(display_info.get("validDisplayCount") or 0)
             pw = int(display_info.get("pixelWidth") or 0)
             if pw > 0:
                 expected_pixel_width = pw
@@ -436,10 +415,16 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         frame_h = int(video_stats.get("frameHeight") or 0)
         conn_state = str(video_stats.get("state") or "unknown")
         codec = str(video_stats.get("codec") or "unknown")
-        c2_ok = conn_state == "connected" and frames_decoded >= 15 and frame_w >= min_width
+        c2_ok = (
+            conn_state == "connected"
+            and frames_decoded >= 15
+            and frame_w >= min_width
+            and valid_display_count >= 1
+        )
         c2_detail = (
             f"state={conn_state}, framesDecoded={frames_decoded}, "
-            f"resolution={frame_w}x{frame_h} (minWidth>={min_width}), codec={codec}"
+            f"resolution={frame_w}x{frame_h} (minWidth>={min_width}), codec={codec}, "
+            f"displays={valid_display_count}/{display_count}"
         )
         results.append(CheckResult("2. Video WebRTC", c2_ok, c2_detail))
 
@@ -461,7 +446,7 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
                 })()""",
                 session_id,
             ) or {}
-            if dc_state.get("input") == "open":
+            if dc_state.get("input") == "open" and dc_state.get("mouse") == "open":
                 break
             time.sleep(0.15)
 
@@ -472,34 +457,83 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
               if (!ch || ch.readyState !== 'open') {
                 return { ok: false, reason: 'input DataChannel not open: ' + (ch?.readyState || 'missing') };
               }
+              const mouseCh = s?.channels?.mouse || null;
+              if (!mouseCh || mouseCh.readyState !== 'open') {
+                return { ok: false, reason: 'mouse DataChannel not open: ' + (mouseCh?.readyState || 'missing') };
+              }
               const errBefore = s.channelErrors.length;
               const closeBefore = s.channelCloses.length;
-              // 10-byte binary mouse-move frame (0x01): type(u8), mods(u8), x(u16LE), y(u16LE), seq(u32LE)
-              const buf = new ArrayBuffer(10);
-              const view = new DataView(buf);
-              view.setUint8(0, 0x01);
-              view.setUint8(1, 0x00);
-              view.setUint16(2, 32768, true);
-              view.setUint16(4, 32768, true);
-              view.setUint32(6, 1, true);
+              const sendMove = (target, x, y, seq) => {
+                const buf = new ArrayBuffer(10);
+                const view = new DataView(buf);
+                view.setUint8(0, 0x01);
+                view.setUint8(1, 0x00);
+                view.setUint16(2, x, true);
+                view.setUint16(4, y, true);
+                view.setUint32(6, ++s.pointerSeq, true);
+                target.send(buf);
+              };
+              const readCursor = () => {
+                const st = document.getElementById('stage');
+                const embedded = !!st?.classList.contains('cursor-embedded');
+                const css = st ? getComputedStyle(st).cursor : 'missing';
+                return { embedded, css, visible: !!st && (embedded || css !== 'none') };
+              };
               try {
-                ch.send(buf);
+                sendMove(ch, 32768, 32768, 1);
               } catch (e) {
                 return { ok: false, reason: 'send threw: ' + (e?.message || String(e)) };
               }
               await new Promise(r => setTimeout(r, 350));
+              let cur = readCursor();
+              if (!cur.visible) {
+                try {
+                  sendMove(ch, 6553, 6553, 2);
+                } catch (e) {
+                  return { ok: false, reason: 'send threw: ' + (e?.message || String(e)) };
+                }
+                await new Promise(r => setTimeout(r, 350));
+                cur = readCursor();
+              }
+              let mouseBurstSent = 0;
+              try {
+                sendMove(mouseCh, 32768, 32768, 10);
+                sendMove(mouseCh, 36000, 32768, 11);
+                sendMove(mouseCh, 32768, 36000, 12);
+                mouseBurstSent = 3;
+              } catch (e) {
+                return { ok: false, reason: 'mouse burst threw: ' + (e?.message || String(e)) };
+              }
+              let jsonExtraSent = 0;
+              try {
+                ch.send(JSON.stringify({ type: 'text', text: ' ' }));
+                ch.send(JSON.stringify({ type: 'magnify', phase: 'begin', x: 0.5, y: 0.5, amount: 0 }));
+                ch.send(JSON.stringify({ type: 'magnify', phase: 'change', x: 0.5, y: 0.5, amount: 0 }));
+                ch.send(JSON.stringify({ type: 'magnify', phase: 'end', x: 0.5, y: 0.5, amount: 0 }));
+                jsonExtraSent = 4;
+              } catch (e) {
+                return { ok: false, reason: 'text/magnify send threw: ' + (e?.message || String(e)) };
+              }
+              await new Promise(r => setTimeout(r, 150));
               const newErrors = s.channelErrors.slice(errBefore);
               const newCloses = s.channelCloses.slice(closeBefore);
               const connAfter = s.peer?.connectionState || 'missing';
               const readyAfter = ch.readyState;
+              const mouseAfter = mouseCh.readyState;
+              const mouseOk = mouseAfter === 'open' && mouseBurstSent === 3 && jsonExtraSent === 4;
               return {
-                ok: readyAfter === 'open' && connAfter === 'connected' && newErrors.length === 0 && newCloses.length === 0,
-                bytesSent: buf.byteLength,
+                ok: readyAfter === 'open' && mouseOk && connAfter === 'connected' && newErrors.length === 0 && newCloses.length === 0 && cur.visible,
+                bytesSent: 10,
                 opcode: '0x01',
                 channelState: readyAfter,
+                mouseState: mouseAfter,
+                mouseBurstSent,
+                jsonExtraSent,
                 connState: connAfter,
                 errors: newErrors.length,
                 closes: newCloses.length,
+                cursorEmbedded: cur.embedded,
+                computedCursor: cur.css,
               };
             })()""",
             session_id,
@@ -509,12 +543,23 @@ def run_smoke(args: argparse.Namespace) -> list[CheckResult]:
         if "reason" in input_res:
             c4_detail = str(input_res["reason"])
         else:
+            cursor_desc = "embedded" if input_res.get("cursorEmbedded") else str(input_res.get("computedCursor") or "missing")
+            mouse_part = (
+                f", mouse={input_res.get('mouseState')} (burst={input_res.get('mouseBurstSent')})"
+                if input_res.get("mouseState") != "missing"
+                else ""
+            )
             c4_detail = (
-                f"channel=input ({input_res.get('channelState')}), "
+                f"channel=input ({input_res.get('channelState')}){mouse_part}, "
                 f"frame={input_res.get('bytesSent')}B ({input_res.get('opcode')}), "
-                f"errors={input_res.get('errors')}, conn={input_res.get('connState')}"
+                f"json={input_res.get('jsonExtraSent')}, "
+                f"errors={input_res.get('errors')}, conn={input_res.get('connState')}, "
+                f"cursor={cursor_desc}"
             )
         results.append(CheckResult("4. Binary Input", c4_ok, c4_detail))
+
+        # ---- Check 4b: Video Cadence (rVFC) ----
+        results.append(run_video_cadence_smoke(cdp, session_id))
 
         # ---- Check 5: CLI 0-JSON ----
         results.append(run_cli_smoke(args))
@@ -639,7 +684,7 @@ def main() -> int:
         return 1
 
     elapsed = time.monotonic() - start
-    expected_checks = 7 if args.clipboard else 6
+    expected_checks = 8 if args.clipboard else 7
     print_summary(args.url, results, elapsed, expected_checks)
     return 0 if (len(results) == expected_checks and all(r.passed for r in results)) else 1
 

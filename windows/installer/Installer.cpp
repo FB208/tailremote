@@ -7,6 +7,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -410,6 +411,12 @@ void startWork() {
     bool desk = gOptDesktopShortcut;
 
     std::thread([owner, uninstall, dir, svc, desk] {
+        struct ComGuard {
+            HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            ~ComGuard() {
+                if (SUCCEEDED(hr)) CoUninitialize();
+            }
+        } comGuard;
         bool ok = false;
         std::wstring err;
         if (isElevated()) {

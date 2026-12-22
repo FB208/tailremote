@@ -395,8 +395,7 @@ bool serviceInstalled() {
     ScHandle svc{OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS)};
     if (!svc) return false;
     SERVICE_STATUS_PROCESS ssp{};
-    DWORD needed = 0;
-    return QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed) != FALSE;
+    return queryServiceStatus(svc, ssp);
 }
 
 ServiceChildExit lastServiceChildExit() {
@@ -425,28 +424,17 @@ bool serviceManaged() {
     ScHandle scm{OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)};
     if (!scm) return false;
     ScHandle svc{OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG)};
+    SERVICE_STATUS_PROCESS ssp{};
     if (!svc) {
         svc.h = OpenServiceW(scm, kServiceName, SERVICE_QUERY_STATUS);
-        if (!svc) return false;
-        SERVICE_STATUS_PROCESS ssp{};
-        DWORD needed = 0;
-        return QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed) != FALSE;
+        return svc && queryServiceStatus(svc, ssp);
     }
-    SERVICE_STATUS_PROCESS ssp{};
-    DWORD needed = 0;
-    if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed))
-        return false;
+    if (!queryServiceStatus(svc, ssp)) return false;
     if (ssp.dwCurrentState == SERVICE_RUNNING || ssp.dwCurrentState == SERVICE_START_PENDING ||
         ssp.dwCurrentState == SERVICE_CONTINUE_PENDING) {
         return true;
     }
-    DWORD cfgBytes = 0;
-    QueryServiceConfigW(svc, nullptr, 0, &cfgBytes);
-    if (cfgBytes == 0) return false;
-    std::vector<BYTE> buf(cfgBytes);
-    auto* cfg = reinterpret_cast<QUERY_SERVICE_CONFIGW*>(buf.data());
-    if (!QueryServiceConfigW(svc, cfg, cfgBytes, &cfgBytes)) return false;
-    return cfg->dwStartType != SERVICE_DISABLED;
+    return !isServiceDisabled(svc);
 }
 
 int installService() {

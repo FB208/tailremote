@@ -125,9 +125,123 @@ inline std::wstring tailscaleCliFromServiceBinaryPath(std::wstring_view binaryPa
     out.append(L"tailscale.exe");
     return out;
 }
+
+// Matches Tailscale util/dnsname/dnsname.go (SanitizeHostname / SanitizeLabel):
+// https://github.com/tailscale/tailscale/blob/main/util/dnsname/dnsname.go
+inline std::string sanitizeTailscaleHostname(std::string_view hostname) {
+    auto trimSuffix = [&](std::string_view suffix) {
+        if (hostname.size() >= suffix.size() &&
+            hostname.substr(hostname.size() - suffix.size()) == suffix) {
+            hostname.remove_suffix(suffix.size());
+        }
+    };
+    trimSuffix(".local");
+    trimSuffix(".localdomain");
+    trimSuffix(".lan");
+
+    auto isAlnum = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    auto isSeparator = [](unsigned char c) {
+        return c == ' ' || c == '.' || c == '@' || c == '_';
+    };
+    auto toLower = [](unsigned char c) -> char {
+        return static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c);
+    };
+
+    size_t start = 0;
+    size_t end = hostname.size() > 63 ? 63 : hostname.size();
+    while (start < end && !isAlnum(static_cast<unsigned char>(hostname[start]))) ++start;
+    while (start < end && !isAlnum(static_cast<unsigned char>(hostname[end - 1]))) --end;
+    if (start >= end) return {};
+
+    std::string out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        const unsigned char c = static_cast<unsigned char>(hostname[i]);
+        const bool boundary = (i == start) || (i == end - 1);
+        if (!boundary && isSeparator(c)) {
+            out.push_back('-');
+        } else if (isAlnum(c) || c == '-') {
+            out.push_back(toLower(c));
+        }
+    }
+    return out;
+}
+
+inline std::string firstDNSLabel(std::string_view dnsName) {
+    while (!dnsName.empty() && (dnsName.front() == ' ' || dnsName.front() == '\t' ||
+                                dnsName.front() == '\r' || dnsName.front() == '\n')) {
+        dnsName.remove_prefix(1);
+    }
+    while (!dnsName.empty() && (dnsName.back() == ' ' || dnsName.back() == '\t' ||
+                                dnsName.back() == '\r' || dnsName.back() == '\n' ||
+                                dnsName.back() == '.')) {
+        dnsName.remove_suffix(1);
+    }
+    while (!dnsName.empty() && dnsName.front() == '.') {
+        dnsName.remove_prefix(1);
+    }
+    if (dnsName.empty()) return {};
+    const size_t dot = dnsName.find('.');
+    std::string_view label = (dot == std::string_view::npos) ? dnsName : dnsName.substr(0, dot);
+    std::string out;
+    out.reserve(label.size());
+    for (unsigned char c : label) {
+        out.push_back(static_cast<char>((c >= 'A' && c <= 'Z') ? (c + 32) : c));
+    }
+    return out;
+}
+
+inline bool isUsableDisplayName(std::string_view name) {
+    bool hasNonSpace = false;
+    for (unsigned char c : name) {
+        if (c < 0x20 || c == 0x7F) return false;
+        if (c != 0x20) hasNonSpace = true;
+    }
+    return hasNonSpace;
+}
+
+inline bool matchesSanitizedHostname(std::string_view dnsLabel, std::string_view sanitized) {
+    if (dnsLabel.empty() || sanitized.empty()) return false;
+    if (dnsLabel == sanitized) return true;
+    if (dnsLabel.size() <= sanitized.size() + 1) return false;
+    if (dnsLabel.substr(0, sanitized.size()) != sanitized) return false;
+    if (dnsLabel[sanitized.size()] != '-') return false;
+    for (size_t i = sanitized.size() + 1; i < dnsLabel.size(); ++i) {
+        if (dnsLabel[i] < '0' || dnsLabel[i] > '9') return false;
+    }
+    return true;
+}
+
+inline std::string resolvePeerDisplayName(
+    std::string_view hostName,
+    std::string_view dnsName,
+    std::string_view tailscaleHostName = {}) {
+    const std::string dnsLabel = firstDNSLabel(dnsName);
+    const std::string_view primary = isUsableDisplayName(hostName) ? hostName : std::string_view{};
+    const std::string_view fallbackHost = isUsableDisplayName(tailscaleHostName) ? tailscaleHostName : std::string_view{};
+    const std::string_view candidate = !primary.empty() ? primary : fallbackHost;
+
+    if (dnsLabel.empty()) {
+        return !candidate.empty() ? std::string(candidate) : std::string(dnsName);
+    }
+    if (!candidate.empty()) {
+        if (matchesSanitizedHostname(dnsLabel, sanitizeTailscaleHostname(candidate))) {
+            return std::string(candidate);
+        }
+        if (!fallbackHost.empty() && fallbackHost != candidate &&
+            matchesSanitizedHostname(dnsLabel, sanitizeTailscaleHostname(fallbackHost))) {
+            return std::string(candidate);
+        }
+    }
+    return dnsLabel;
+}
+
+bool isTailscaleInstalled();
 bool tailscale(std::wstring args, std::string& out, std::string& err, TailnetErrKind* kindOut = nullptr);
 struct TailnetPeer {
-    std::string id, name, dns, os, curAddr, peerRelay, relay, url, deviceType, lastSeen;
+    std::string id, name, hostName, dns, os, curAddr, peerRelay, relay, url, deviceType, lastSeen;
     bool online = true;
     bool active = false;
     bool available = true;

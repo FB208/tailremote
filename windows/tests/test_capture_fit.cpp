@@ -246,6 +246,103 @@ static void testSoftwareBgraToNv12Scaled() {
     }
 }
 
+static void fillBgraSolid(std::vector<uint8_t>& buf, int stride, int w, int h,
+                          uint8_t r, uint8_t g, uint8_t b) {
+    buf.assign(static_cast<size_t>(stride) * static_cast<size_t>(h), 0xCC);
+    for (int y = 0; y < h; ++y) {
+        uint8_t* row = buf.data() + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int x = 0; x < w; ++x) {
+            row[x * 4 + 0] = b;
+            row[x * 4 + 1] = g;
+            row[x * 4 + 2] = r;
+            row[x * 4 + 3] = 255;
+        }
+    }
+}
+
+static bool nearByte(uint8_t actual, int expected, int tol = 1) {
+    return std::abs(static_cast<int>(actual) - expected) <= tol;
+}
+
+static void testBgraToNv12Bt709Colors() {
+    struct Case { uint8_t r, g, b; int y, u, v; };
+    const Case cases[] = {
+        {0,   0,   0,   16,  128, 128},
+        {255, 255, 255, 235, 128, 128},
+        {255, 0,   0,   63,  102, 240},
+        {0,   255, 0,   173, 42,  26},
+        {0,   0,   255, 32,  240, 118},
+    };
+    constexpr int w = 4, h = 4, stride = w * 4 + 12;
+    std::vector<uint8_t> bgra;
+    std::vector<uint8_t> nv12(static_cast<size_t>(w * h * 3 / 2), 0);
+
+    for (const auto& c : cases) {
+        fillBgraSolid(bgra, stride, w, h, c.r, c.g, c.b);
+        bgraToNv12Bt709(bgra.data(), stride, w, h, nv12.data());
+        for (int i = 0; i < w * h; ++i) {
+            CHECK(nearByte(nv12[i], c.y));
+        }
+        const uint8_t* uv = nv12.data() + w * h;
+        for (int i = 0; i < w * h / 2; i += 2) {
+            CHECK(nearByte(uv[i], c.u));
+            CHECK(nearByte(uv[i + 1], c.v));
+        }
+    }
+}
+
+static void testBgraToNv12OddDimensionsAndSubsampling() {
+    constexpr int w = 5, h = 3, stride = w * 4 + 8;
+    constexpr int dstW = 4, dstH = 2;
+    constexpr size_t nv12Bytes = static_cast<size_t>(dstW * dstH * 3 / 2);
+    std::vector<uint8_t> bgra;
+    fillBgraSolid(bgra, stride, w, h, 0, 0, 0);
+
+    auto setPx = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b) {
+        uint8_t* p = bgra.data() + static_cast<size_t>(y) * static_cast<size_t>(stride) + x * 4;
+        p[0] = b; p[1] = g; p[2] = r; p[3] = 255;
+    };
+    setPx(0, 0, 255, 255, 255);
+    setPx(1, 0, 0, 0, 0);
+    setPx(0, 1, 0, 0, 0);
+    setPx(1, 1, 255, 255, 255);
+    setPx(2, 0, 255, 0, 0);
+    setPx(3, 0, 255, 0, 0);
+    setPx(2, 1, 255, 0, 0);
+    setPx(3, 1, 255, 0, 0);
+    setPx(4, 0, 0, 255, 0);
+    setPx(0, 2, 0, 0, 255);
+
+    std::vector<uint8_t> nv12(nv12Bytes + 16, 0xA5);
+    bgraToNv12Bt709(bgra.data(), stride, w, h, nv12.data());
+
+    CHECK(nv12[0] == 235);
+    CHECK(nv12[1] == 16);
+    CHECK(nv12[dstW + 0] == 16);
+    CHECK(nv12[dstW + 1] == 235);
+    CHECK(nearByte(nv12[2], 63));
+    CHECK(nearByte(nv12[3], 63));
+    CHECK(nearByte(nv12[dstW + 2], 63));
+    CHECK(nearByte(nv12[dstW + 3], 63));
+
+    const uint8_t* uv = nv12.data() + dstW * dstH;
+    CHECK(nearByte(uv[0], 128));
+    CHECK(nearByte(uv[1], 128));
+    CHECK(nearByte(uv[2], 102));
+    CHECK(nearByte(uv[3], 240));
+
+    for (size_t i = nv12Bytes; i < nv12.size(); ++i) {
+        CHECK(nv12[i] == 0xA5);
+    }
+
+    std::vector<uint8_t> guard(8, 0x5A);
+    bgraToNv12Bt709(bgra.data(), stride, 1, 2, guard.data());
+    bgraToNv12Bt709(bgra.data(), stride, 2, 1, guard.data());
+    bgraToNv12Bt709(bgra.data(), 4, 4, 2, guard.data());
+    bgraToNv12Bt709(nullptr, stride, 2, 2, guard.data());
+    for (uint8_t v : guard) CHECK(v == 0x5A);
+}
+
 int main() {
     testApple5kH264();
     testApple5kAnd6kHevc();
@@ -259,6 +356,8 @@ int main() {
         CHECK((fw % 2) == 0 && (fh % 2) == 0);
     }
     testSoftwareBgraToNv12Scaled();
+    testBgraToNv12Bt709Colors();
+    testBgraToNv12OddDimensionsAndSubsampling();
     std::printf("test_capture_fit: %d checks passed\n", g_checks);
     return 0;
 }

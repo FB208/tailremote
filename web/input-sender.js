@@ -4,7 +4,123 @@ const BIN_MOUSE_UP = 0x03;
 const BIN_WHEEL = 0x04;
 const BIN_KEY_DOWN = 0x05;
 const BIN_KEY_UP = 0x06;
-const BIN_TOUCH = 0x07;
+const BIN_TEXT = 0x07;
+const BIN_MAGNIFY = 0x08;
+
+const BIN_CURSOR_EMBEDDED = 0x10;
+const BIN_CURSOR_SHAPE = 0x11;
+const BIN_CLIPBOARD_TEXT = 0x12;
+const BIN_CLIPBOARD_FILE = 0x13;
+const BIN_SAS_RESULT = 0x14;
+const BIN_CLIPBOARD_RICH = 0x15;
+const BIN_HOST_UPDATE = 0x16;
+const BIN_CLIPBOARD_IMAGE = 0x17;
+
+const HOST_UPDATE_STATES = ['idle', 'checking', 'available', 'downloading', 'verifying', 'installing', 'error'];
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder();
+
+// 解码被控端通过 DataChannel 下发的二进制控制帧（光标、剪贴板文字/文件/图片、更新状态等）
+export function decodeHostMessage(data) {
+  let bytes;
+  if (data instanceof ArrayBuffer) {
+    bytes = new Uint8Array(data);
+  } else if (ArrayBuffer.isView(data)) {
+    bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  } else {
+    return null;
+  }
+  const len = bytes.byteLength;
+  if (len < 1) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, len);
+  const op = bytes[0];
+  if (op === BIN_CURSOR_EMBEDDED) {
+    if (len < 2) return null;
+    return { type: 'cursor-embedded', embedded: bytes[1] !== 0 };
+  }
+  if (op === BIN_CURSOR_SHAPE) {
+    if (len < 2) return null;
+    const slen = bytes[1];
+    if (len < 2 + slen) return null;
+    return { type: 'cursor-shape', cursor: utf8Decoder.decode(bytes.subarray(2, 2 + slen)) };
+  }
+  if (op === BIN_CLIPBOARD_TEXT) {
+    if (len < 6) return null;
+    const flags = bytes[1];
+    const tlen = view.getUint32(2, true);
+    if (flags & 1) return { type: 'clipboard-text', fetch: true };
+    if (len < 6 + tlen) return null;
+    return { type: 'clipboard-text', text: utf8Decoder.decode(bytes.subarray(6, 6 + tlen)) };
+  }
+  if (op === BIN_CLIPBOARD_FILE) {
+    if (len < 3) return null;
+    const count = Math.min(view.getUint16(1, true), 32);
+    let off = 3;
+    const files = [];
+    for (let i = 0; i < count; i++) {
+      if (off + 12 > len) return null;
+      const sizeLo = view.getUint32(off, true);
+      const sizeHi = view.getUint32(off + 4, true);
+      const size = sizeHi * 0x100000000 + sizeLo;
+      off += 8;
+      const tokenLen = view.getUint16(off, true);
+      off += 2;
+      if (off + tokenLen + 2 > len) return null;
+      const token = utf8Decoder.decode(bytes.subarray(off, off + tokenLen));
+      off += tokenLen;
+      const nameLen = view.getUint16(off, true);
+      off += 2;
+      if (off + nameLen > len) return null;
+      const name = utf8Decoder.decode(bytes.subarray(off, off + nameLen));
+      off += nameLen;
+      files.push({ size, token, name });
+    }
+    return files.length ? { type: 'clipboard-file', files } : null;
+  }
+  if (op === BIN_SAS_RESULT) {
+    if (len < 2) return null;
+    return { type: 'sas-result', ok: bytes[1] !== 0 };
+  }
+  if (op === BIN_CLIPBOARD_RICH) {
+    return { type: 'clipboard-rich' };
+  }
+  if (op === BIN_CLIPBOARD_IMAGE) {
+    return { type: 'clipboard-image' };
+  }
+  if (op === BIN_HOST_UPDATE) {
+    if (len < 9) return null;
+    const state = HOST_UPDATE_STATES[bytes[1]];
+    if (!state) return null;
+    const progressPct = bytes[2];
+    if (progressPct > 100 && progressPct !== 255) return null;
+    let off = 3;
+    const availLen = view.getUint16(off, true);
+    off += 2;
+    if (off + availLen + 2 > len) return null;
+    const available = utf8Decoder.decode(bytes.subarray(off, off + availLen));
+    off += availLen;
+    const errLen = view.getUint16(off, true);
+    off += 2;
+    if (off + errLen + 2 > len) return null;
+    const error = utf8Decoder.decode(bytes.subarray(off, off + errLen));
+    off += errLen;
+    const notesLen = view.getUint16(off, true);
+    off += 2;
+    if (off + notesLen > len) return null;
+    const notes = utf8Decoder.decode(bytes.subarray(off, off + notesLen));
+    return {
+      type: 'host-update-state',
+      update: {
+        state,
+        ...(progressPct <= 100 ? { progress: progressPct / 100 } : {}),
+        ...(available ? { available } : {}),
+        ...(error ? { error } : {}),
+        ...(notes ? { notes } : {}),
+      },
+    };
+  }
+  return null;
+}
 const textEncoder = new TextEncoder();
 const toU16 = (n) => Math.round(Math.max(0, Math.min(1, n)) * 65535);
 
@@ -15,10 +131,13 @@ export function setReliableChannelCloseHandler(handler) {
   onReliableChannelClose = handler;
 }
 
+export function clearPendingWheel() {
+  activeSender?.clearPendingWheel?.();
+}
+
 export function inputSender(channel, mouseChannel) {
   let pendingMove = null;
   let pendingWheel = null;
-  let pendingTouchMove = null;
   let pointerSeq = 0;
   let lastMoveTime = -Infinity;
   let lastDragMoveTime = -Infinity;
@@ -47,8 +166,9 @@ export function inputSender(channel, mouseChannel) {
   const DRAG_STORM_INTERVAL_MS = 14.0;
   const DRAG_MAX_INTERVAL_MS = 32.0;
   const JUMP_BYPASS_U16 = 1000;
+  const SETTLE_JUMP_IDLE_MS = 35;
   const WHEEL_MIN_INTERVAL_MS = 8;
-  const UNREL_SETTLE_NORMAL_MS = [9, 22, 48, 100, 185];
+  const UNREL_SETTLE_NORMAL_MS = [22, 48, 100, 185];
   const UNREL_SETTLE_JUMP_MS = [4, 12, 28, 70, 160];
   const moveBuf = new ArrayBuffer(10);
   const moveView = new DataView(moveBuf);
@@ -58,8 +178,6 @@ export function inputSender(channel, mouseChannel) {
   const wheelView = new DataView(wheelBuf);
   const keyBuf = new ArrayBuffer(260);
   const keyBytes = new Uint8Array(keyBuf);
-  const touchBuf = new ArrayBuffer(6);
-  const touchView = new DataView(touchBuf);
   const moveChannel = (event) => (!event.buttons && mouseChannel?.readyState === 'open' ? mouseChannel : channel);
   const nextPointerSeq = () => {
     pointerSeq = (pointerSeq + 1) >>> 0;
@@ -160,14 +278,16 @@ export function inputSender(channel, mouseChannel) {
     const isReliable = target === channel;
     const atEdge = ux === 0 || ux === 65535 || uy === 0 || uy === 65535;
     if (!atEdge && ux === lastSentX && uy === lastSentY && mods === lastSentMods && (!isReliable || lastSentOnReliable)) return;
+    const hadPrevPos = lastSentX >= 0;
     const jumped = target === mouseChannel && isLargeJump(event);
     sendMoveRaw(target, event);
     const now = performance.now();
     if (target === mouseChannel) {
+      const idleJump = jumped && (!hadPrevPos || now - lastMoveTime >= SETTLE_JUMP_IDLE_MS);
       lastMoveTime = now;
       settleMove = event;
       settleStage = 0;
-      settleSchedule = jumped ? UNREL_SETTLE_JUMP_MS : UNREL_SETTLE_NORMAL_MS;
+      settleSchedule = idleJump ? UNREL_SETTLE_JUMP_MS : UNREL_SETTLE_NORMAL_MS;
       settleDueAt = now + settleSchedule[0];
       if (!settleTimer) {
         settleTimer = setTimeout(onSettleTimer, settleSchedule[0]);
@@ -219,22 +339,6 @@ export function inputSender(channel, mouseChannel) {
     keyBytes[2] = event.repeat ? 1 : 0;
     keyBytes[3] = written;
     channel.send(keyBytes.subarray(0, 4 + written));
-  }
-  // 将原生触屏事件编码为 6 字节二进制帧发送
-  function sendTouch(phase, x, y) {
-    touchView.setUint8(0, BIN_TOUCH);
-    touchView.setUint8(1, phase);
-    touchView.setUint16(2, toU16(x), true);
-    touchView.setUint16(4, toU16(y), true);
-    channel.send(touchBuf);
-  }
-  // 在通道缓冲区排空时冲刷合并后的触屏移动帧
-  function flushTouchMove(force = false) {
-    if (!pendingTouchMove || channel.readyState !== 'open') return;
-    if (!force && (channel.bufferedAmount || 0) > 0) return;
-    const ev = pendingTouchMove;
-    pendingTouchMove = null;
-    sendTouch(1, ev.x, ev.y);
   }
   channel.bufferedAmountLowThreshold = 0;
   if (mouseChannel) mouseChannel.bufferedAmountLowThreshold = 0;
@@ -308,7 +412,6 @@ export function inputSender(channel, mouseChannel) {
       lastRelSendStart = 0;
     }
     if (channel.readyState === 'open') {
-      flushTouchMove();
       flushWheel();
       flushMove();
       flushDeferredSettle();
@@ -385,7 +488,6 @@ export function inputSender(channel, mouseChannel) {
   function cancelPending() {
     clearMovePending();
     pendingWheel = null;
-    pendingTouchMove = null;
     if (wheelPaceTimer) {
       clearTimeout(wheelPaceTimer);
       wheelPaceTimer = 0;
@@ -444,20 +546,6 @@ export function inputSender(channel, mouseChannel) {
       }
       flushWheel(true);
       sendButton(event);
-    } else if (event.type === 'touch') {
-      if (event.action === 'move') {
-        pendingTouchMove = event;
-        flushTouchMove();
-      } else if (event.action === 'down') {
-        pendingTouchMove = null;
-        sendTouch(0, event.x, event.y);
-      } else if (event.action === 'up') {
-        flushTouchMove(true);
-        sendTouch(2, event.x, event.y);
-      } else if (event.action === 'cancel') {
-        pendingTouchMove = null;
-        sendTouch(3, event.x || 0, event.y || 0);
-      }
     } else if (
       event.type === 'key' &&
       (event.action === 'down' || event.action === 'up') &&
@@ -468,14 +556,47 @@ export function inputSender(channel, mouseChannel) {
       flushMoveReliable();
       flushWheel(true);
       sendKey(event);
-    } else {
+    } else if (event.type === 'magnify') {
       flushMoveReliable();
       flushWheel(true);
-      channel.send(JSON.stringify(event));
+      const phase = event.phase === 'begin' ? 0 : event.phase === 'change' ? 1 : 2;
+      const hasPos = typeof event.x === 'number' && typeof event.y === 'number';
+      const buf = new ArrayBuffer(11);
+      const view = new DataView(buf);
+      view.setUint8(0, BIN_MAGNIFY);
+      view.setUint8(1, phase);
+      view.setUint8(2, hasPos ? 1 : 0);
+      view.setUint16(3, hasPos ? toU16(event.x) : 0, true);
+      view.setUint16(5, hasPos ? toU16(event.y) : 0, true);
+      view.setFloat32(7, Number.isFinite(event.amount) ? event.amount : 0, true);
+      channel.send(buf);
+    } else if (event.type === 'text' && typeof event.text === 'string' && event.text.length > 0) {
+      flushMoveReliable();
+      flushWheel(true);
+      const encoded = utf8Encoder.encode(event.text);
+      if (encoded.byteLength > 0 && encoded.byteLength <= 0xffff) {
+        const buf = new ArrayBuffer(3 + encoded.byteLength);
+        const view = new DataView(buf);
+        view.setUint8(0, BIN_TEXT);
+        view.setUint16(1, encoded.byteLength, true);
+        new Uint8Array(buf, 3).set(encoded);
+        channel.send(buf);
+      }
+    } else if (event.type === 'sas') {
+      flushMoveReliable();
+      flushWheel(true);
+      channel.send('sas');
     }
     return true;
   };
   sender.cancelPending = cancelPending;
+  sender.clearPendingWheel = () => {
+    pendingWheel = null;
+    if (wheelPaceTimer) {
+      clearTimeout(wheelPaceTimer);
+      wheelPaceTimer = 0;
+    }
+  };
   activeSender = sender;
   return sender;
 }

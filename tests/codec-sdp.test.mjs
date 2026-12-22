@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { setAudioOffer, setViewerOffer } from '../web/codec.js';
+import { probeHEVCLevel, setAudioOffer, setViewerOffer } from '../web/codec.js';
 
 function makePc(offerSdp, failPredicate = null) {
   const calls = [];
@@ -125,10 +125,14 @@ const MAIN_AND_BASELINE_SDP = [
   '',
 ].join('\r\n');
 
-function withMockMediaCapabilities(decodingInfo, fn) {
+function withMockMediaCapabilities(decodingInfo, fn, opts = {}) {
   const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const prevStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   const store = new Map();
+  const userAgent = opts.userAgent ?? 'linux-chrome-test';
+  if (opts.initialCache) {
+    store.set('tr.mc.v1', JSON.stringify({ ua: userAgent, map: opts.initialCache }));
+  }
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
     value: {
@@ -139,7 +143,11 @@ function withMockMediaCapabilities(decodingInfo, fn) {
   });
   Object.defineProperty(globalThis, 'navigator', {
     configurable: true,
-    value: { userAgent: 'linux-chrome-test', mediaCapabilities: { decodingInfo } },
+    value: {
+      userAgent,
+      maxTouchPoints: opts.maxTouchPoints ?? 0,
+      mediaCapabilities: { decodingInfo },
+    },
   });
   return Promise.resolve().then(fn).finally(() => {
     if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
@@ -202,5 +210,92 @@ test('setViewerOffer leaves Main at 3.1 when rejected and steps down to highest 
     const sdp = pc.calls.at(-1);
     assert.match(sdp, /a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d002a\r\n/);
     assert.match(sdp, /a=fmtp:103 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d402a\r\n/);
+  });
+});
+
+const SAFARI_HEVC_SDP = [
+  'v=0',
+  'o=- 1 2 IN IP4 127.0.0.1',
+  's=-',
+  't=0 0',
+  'm=video 9 UDP/TLS/RTP/SAVPF 96 35',
+  'a=rtpmap:96 H264/90000',
+  'a=fmtp:96 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f',
+  'a=rtpmap:35 H265/90000',
+  '',
+].join('\r\n');
+
+test('setViewerOffer inserts H265 fmtp when offer omits it and falls back to supported-only on explicit H265', async () => {
+  await withMockMediaCapabilities(async (cfg) => {
+    if (cfg.video.contentType.startsWith('video/H265')) {
+      return { supported: true, smooth: false, powerEfficient: false };
+    }
+    return { supported: true, smooth: true, powerEfficient: false };
+  }, async () => {
+    const pc = makePc(SAFARI_HEVC_SDP);
+    const meta = await setViewerOffer(pc, { pixelWidth: 2560, pixelHeight: 1440 }, 60, 'H265');
+    assert.equal(meta.hevcLevel, 150);
+    const sdp = pc.calls.at(-1);
+    assert.match(sdp, /a=rtpmap:35 H265\/90000\r\na=fmtp:35 level-id=150;tx-mode=SRST\r\n/);
+    assert.equal(await probeHEVCLevel({ pixelWidth: 2560, pixelHeight: 1440 }, 60, true, 1), null);
+  });
+});
+
+test('probeHEVCLevel keeps highest smooth level instead of jumping to unsmooth higher level', async () => {
+  await withMockMediaCapabilities(async (cfg) => {
+    const m = cfg.video.contentType.match(/level-id=(\d+)/i);
+    const lvl = m ? Number(m[1]) : 0;
+    return { supported: true, smooth: lvl <= 123, powerEfficient: lvl <= 123 };
+  }, async () => {
+    const level = await probeHEVCLevel({ pixelWidth: 2560, pixelHeight: 1440 }, 60, false, 1);
+    assert.equal(level, 123);
+  });
+});
+
+test('probeHEVCLevel falls back to bare video/H265 when fmtp params are rejected on explicit H265', async () => {
+  await withMockMediaCapabilities(async (cfg) => {
+    if (cfg.video.contentType === 'video/H265') {
+      return { supported: true, smooth: false, powerEfficient: false };
+    }
+    return { supported: false, smooth: false, powerEfficient: false };
+  }, async () => {
+    const pc = makePc(SAFARI_HEVC_SDP);
+    const meta = await setViewerOffer(pc, { pixelWidth: 2560, pixelHeight: 1440 }, 60, 'H265');
+    assert.equal(meta.hevcLevel, 150);
+    assert.match(pc.calls.at(-1), /a=fmtp:35 level-id=150;tx-mode=SRST\r\n/);
+  });
+
+  await withMockMediaCapabilities(async () => (
+    { supported: false, smooth: false, powerEfficient: false }
+  ), async () => {
+    const pc = makePc(SAFARI_HEVC_SDP);
+    const meta = await setViewerOffer(pc, { pixelWidth: 2560, pixelHeight: 1440 }, 60, 'H265');
+    assert.equal(meta.hevcLevel, null);
+    assert.doesNotMatch(pc.calls.at(-1), /a=fmtp:35/);
+  });
+});
+
+test('setViewerOffer scopes H265 fmtp insertion to m=video when m=audio reuses the same payload type', async () => {
+  const sdpWithAudioReuse = [
+    'v=0',
+    'o=- 1 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 35',
+    'a=rtpmap:35 opus/48000/2',
+    'a=fmtp:35 minptime=10;useinbandfec=1',
+    'm=video 9 UDP/TLS/RTP/SAVPF 35',
+    'a=rtpmap:35 H265/90000',
+    '',
+  ].join('\r\n');
+  await withMockMediaCapabilities(async () => (
+    { supported: true, smooth: false, powerEfficient: false }
+  ), async () => {
+    const pc = makePc(sdpWithAudioReuse);
+    const meta = await setViewerOffer(pc, { pixelWidth: 2560, pixelHeight: 1440 }, 60, 'H265');
+    assert.equal(meta.hevcLevel, 150);
+    const out = pc.calls.at(-1);
+    assert.match(out, /a=rtpmap:35 opus\/48000\/2\r\na=fmtp:35 minptime=10;useinbandfec=1;stereo=1\r\n/);
+    assert.match(out, /a=rtpmap:35 H265\/90000\r\na=fmtp:35 level-id=150;tx-mode=SRST\r\n/);
   });
 });

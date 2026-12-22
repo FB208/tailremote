@@ -55,7 +55,7 @@ public:
                                int* httpStatus = nullptr,
                                const std::string& rawDestinationPath = {}) const;
     std::optional<OpenedDownload> openDownload(const std::string& token) const;
-    std::optional<std::string> pollClipboard();
+    std::optional<std::vector<uint8_t>> pollClipboard();
     static int runReadClipboardFilesHelper();
 
 private:
@@ -75,7 +75,7 @@ private:
                            int* httpStatus,
                            const std::string& rawDestinationPath) const;
 
-    std::optional<std::string> registerClipboardFiles(const std::vector<std::wstring>& paths);
+    std::optional<std::vector<uint8_t>> registerClipboardFiles(const std::vector<std::wstring>& paths);
 
     std::wstring fixtureDirectory_;
     mutable std::mutex clipboardMutex_;

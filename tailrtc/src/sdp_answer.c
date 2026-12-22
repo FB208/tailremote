@@ -169,6 +169,69 @@ static int append_fmt(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
     return 0;
 }
 
+static int append_msection_transport(char *buf,
+                                     size_t cap,
+                                     size_t *pos,
+                                     const tailrtc_sdp_answer_params_t *params,
+                                     const char *addr_type,
+                                     const char *primary_ip,
+                                     uint16_t answer_port,
+                                     const char *setup_str,
+                                     const char *mid,
+                                     int include_rtcp)
+{
+    if (append_fmt(buf, cap, pos, "c=IN %s %s\r\n", addr_type, primary_ip) != 0) {
+        return -1;
+    }
+    if (include_rtcp &&
+        append_fmt(buf, cap, pos,
+                   "a=rtcp:%u IN %s %s\r\n",
+                   (unsigned)answer_port,
+                   addr_type,
+                   primary_ip) != 0) {
+        return -1;
+    }
+    return append_fmt(buf, cap, pos,
+                      "a=ice-ufrag:%s\r\n"
+                      "a=ice-pwd:%s\r\n"
+                      "a=ice-options:trickle\r\n"
+                      "a=fingerprint:sha-256 %s\r\n"
+                      "a=setup:%s\r\n"
+                      "a=mid:%s\r\n",
+                      params->local_ufrag,
+                      params->local_pwd,
+                      params->local_fingerprint,
+                      setup_str,
+                      mid);
+}
+
+static int append_candidates_once(char *buf,
+                                  size_t cap,
+                                  size_t *pos,
+                                  const tailrtc_sdp_answer_params_t *params,
+                                  uint16_t answer_port,
+                                  int *emitted_candidates)
+{
+    if (!*emitted_candidates) {
+        *emitted_candidates = 1;
+        for (size_t c = 0; c < params->host_ip_count; c++) {
+            if (!params->host_ips[c] || params->host_ips[c][0] == '\0') {
+                continue;
+            }
+            uint32_t prio = 2122260223u - (uint32_t)(c * 256u);
+            if (append_fmt(buf, cap, pos,
+                           "a=candidate:%zu 1 udp %u %s %u typ host generation 0\r\n",
+                           c + 1,
+                           (unsigned)prio,
+                           params->host_ips[c],
+                           (unsigned)answer_port) != 0) {
+                return -1;
+            }
+        }
+    }
+    return append_fmt(buf, cap, pos, "a=end-of-candidates\r\n");
+}
+
 int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                                 char *out_buf,
                                 size_t out_cap)
@@ -286,30 +349,15 @@ int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                 }
             }
 
-            if (append_fmt(out_buf, out_cap, &pos,
-                           "c=IN %s %s\r\n"
-                           "a=rtcp:%u IN %s %s\r\n"
-                           "a=ice-ufrag:%s\r\n"
-                           "a=ice-pwd:%s\r\n"
-                           "a=ice-options:trickle\r\n"
-                           "a=fingerprint:sha-256 %s\r\n"
-                           "a=setup:%s\r\n"
-                           "a=mid:%s\r\n"
+            if (append_msection_transport(out_buf, out_cap, &pos, params,
+                                          primary_addr_type, primary_ip, answer_port,
+                                          setup_str, offer->video_mid, 1) != 0 ||
+                append_fmt(out_buf, out_cap, &pos,
                            "a=%s\r\n"
                            "a=msid:desktop-video screen\r\n"
                            "a=rtcp-mux\r\n"
                            "a=rtcp-rsize\r\n"
                            "a=rtpmap:%u %s\r\n",
-                           primary_addr_type,
-                           primary_ip,
-                           (unsigned)answer_port,
-                           primary_addr_type,
-                           primary_ip,
-                           params->local_ufrag,
-                           params->local_pwd,
-                           params->local_fingerprint,
-                           setup_str,
-                           offer->video_mid,
                            vdir,
                            (unsigned)vpt,
                            codec_name) != 0) {
@@ -400,39 +448,21 @@ int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                     return -1;
                 }
             }
-            if (!emitted_candidates) {
-                emitted_candidates = 1;
-                for (size_t c = 0; c < params->host_ip_count; c++) {
-                    if (!params->host_ips[c] || params->host_ips[c][0] == '\0') {
-                        continue;
-                    }
-                    uint32_t prio = 2122260223u - (uint32_t)(c * 256u);
-                    if (append_fmt(out_buf, out_cap, &pos,
-                                   "a=candidate:%zu 1 udp %u %s %u typ host generation 0\r\n",
-                                   c + 1,
-                                   (unsigned)prio,
-                                   params->host_ips[c],
-                                   (unsigned)params->local_port) != 0) {
-                        return -1;
-                    }
-                }
-            }
-            if (append_fmt(out_buf, out_cap, &pos, "a=end-of-candidates\r\n") != 0) {
+            if (append_candidates_once(out_buf, out_cap, &pos, params,
+                                       answer_port, &emitted_candidates) != 0) {
                 return -1;
             }
         } else if ((int)i == offer->audio_mline_idx && accept_audio) {
             char afmtp[sizeof(offer->audio_fmtp) + 48];
             format_opus_fmtp(offer->audio_fmtp, afmtp, sizeof(afmtp));
             if (append_fmt(out_buf, out_cap, &pos,
-                           "m=audio %u UDP/TLS/RTP/SAVPF %u\r\n"
-                           "c=IN %s %s\r\n"
-                           "a=rtcp:%u IN %s %s\r\n"
-                           "a=ice-ufrag:%s\r\n"
-                           "a=ice-pwd:%s\r\n"
-                           "a=ice-options:trickle\r\n"
-                           "a=fingerprint:sha-256 %s\r\n"
-                           "a=setup:%s\r\n"
-                           "a=mid:%s\r\n"
+                           "m=audio %u UDP/TLS/RTP/SAVPF %u\r\n",
+                           (unsigned)answer_port,
+                           (unsigned)offer->audio_pt) != 0 ||
+                append_msection_transport(out_buf, out_cap, &pos, params,
+                                          primary_addr_type, primary_ip, answer_port,
+                                          setup_str, offer->audio_mid, 1) != 0 ||
+                append_fmt(out_buf, out_cap, &pos,
                            "a=sendonly\r\n"
                            "a=msid:desktop-audio system-audio\r\n"
                            "a=rtcp-mux\r\n"
@@ -440,43 +470,13 @@ int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                            "a=fmtp:%u %s\r\n"
                            "a=ssrc:%u cname:tailrtc\r\n"
                            "a=ssrc:%u msid:desktop-audio system-audio\r\n",
-                           (unsigned)answer_port,
-                           (unsigned)offer->audio_pt,
-                           primary_addr_type,
-                           primary_ip,
-                           (unsigned)answer_port,
-                           primary_addr_type,
-                           primary_ip,
-                           params->local_ufrag,
-                           params->local_pwd,
-                           params->local_fingerprint,
-                           setup_str,
-                           offer->audio_mid,
                            (unsigned)offer->audio_pt,
                            (unsigned)offer->audio_pt,
                            afmtp,
                            (unsigned)params->audio_ssrc,
-                           (unsigned)params->audio_ssrc) != 0) {
-                return -1;
-            }
-            if (!emitted_candidates) {
-                emitted_candidates = 1;
-                for (size_t c = 0; c < params->host_ip_count; c++) {
-                    if (!params->host_ips[c] || params->host_ips[c][0] == '\0') {
-                        continue;
-                    }
-                    uint32_t prio = 2122260223u - (uint32_t)(c * 256u);
-                    if (append_fmt(out_buf, out_cap, &pos,
-                                   "a=candidate:%zu 1 udp %u %s %u typ host generation 0\r\n",
-                                   c + 1,
-                                   (unsigned)prio,
-                                   params->host_ips[c],
-                                   (unsigned)answer_port) != 0) {
-                        return -1;
-                    }
-                }
-            }
-            if (append_fmt(out_buf, out_cap, &pos, "a=end-of-candidates\r\n") != 0) {
+                           (unsigned)params->audio_ssrc) != 0 ||
+                append_candidates_once(out_buf, out_cap, &pos, params,
+                                       answer_port, &emitted_candidates) != 0) {
                 return -1;
             }
         } else if ((int)i == offer->audio_mline_idx && audio_is_inactive_offer) {
@@ -488,30 +488,16 @@ int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                 copy_str(fmt_str, sizeof(fmt_str), ms->first_fmt, strlen(ms->first_fmt));
             }
             if (append_fmt(out_buf, out_cap, &pos,
-                           "m=audio %u %s %s\r\n"
-                           "c=IN %s %s\r\n"
-                           "a=rtcp:%u IN %s %s\r\n"
-                           "a=ice-ufrag:%s\r\n"
-                           "a=ice-pwd:%s\r\n"
-                           "a=ice-options:trickle\r\n"
-                           "a=fingerprint:sha-256 %s\r\n"
-                           "a=setup:%s\r\n"
-                           "a=mid:%s\r\n"
-                           "a=inactive\r\n"
-                           "a=rtcp-mux\r\n",
+                           "m=audio %u %s %s\r\n",
                            (unsigned)answer_port,
                            ms->proto,
-                           fmt_str,
-                           primary_addr_type,
-                           primary_ip,
-                           (unsigned)answer_port,
-                           primary_addr_type,
-                           primary_ip,
-                           params->local_ufrag,
-                           params->local_pwd,
-                           params->local_fingerprint,
-                           setup_str,
-                           amid) != 0) {
+                           fmt_str) != 0 ||
+                append_msection_transport(out_buf, out_cap, &pos, params,
+                                          primary_addr_type, primary_ip, answer_port,
+                                          setup_str, amid, 1) != 0 ||
+                append_fmt(out_buf, out_cap, &pos,
+                           "a=inactive\r\n"
+                           "a=rtcp-mux\r\n") != 0) {
                 return -1;
             }
             if (offer->audio_pt > 0) {
@@ -521,68 +507,24 @@ int tailrtc_sdp_generate_answer(const tailrtc_sdp_answer_params_t *params,
                     return -1;
                 }
             }
-            if (!emitted_candidates) {
-                emitted_candidates = 1;
-                for (size_t c = 0; c < params->host_ip_count; c++) {
-                    if (!params->host_ips[c] || params->host_ips[c][0] == '\0') {
-                        continue;
-                    }
-                    uint32_t prio = 2122260223u - (uint32_t)(c * 256u);
-                    if (append_fmt(out_buf, out_cap, &pos,
-                                   "a=candidate:%zu 1 udp %u %s %u typ host generation 0\r\n",
-                                   c + 1,
-                                   (unsigned)prio,
-                                   params->host_ips[c],
-                                   (unsigned)answer_port) != 0) {
-                        return -1;
-                    }
-                }
-            }
-            if (append_fmt(out_buf, out_cap, &pos, "a=end-of-candidates\r\n") != 0) {
+            if (append_candidates_once(out_buf, out_cap, &pos, params,
+                                       answer_port, &emitted_candidates) != 0) {
                 return -1;
             }
         } else if ((int)i == offer->app_mline_idx && accept_app) {
             uint16_t sport = offer->sctp_port ? offer->sctp_port : 5000u;
             if (append_fmt(out_buf, out_cap, &pos,
-                           "m=application %u UDP/DTLS/SCTP webrtc-datachannel\r\n"
-                           "c=IN %s %s\r\n"
-                           "a=ice-ufrag:%s\r\n"
-                           "a=ice-pwd:%s\r\n"
-                           "a=ice-options:trickle\r\n"
-                           "a=fingerprint:sha-256 %s\r\n"
-                           "a=setup:%s\r\n"
-                           "a=mid:%s\r\n"
+                           "m=application %u UDP/DTLS/SCTP webrtc-datachannel\r\n",
+                           (unsigned)answer_port) != 0 ||
+                append_msection_transport(out_buf, out_cap, &pos, params,
+                                          primary_addr_type, primary_ip, answer_port,
+                                          setup_str, offer->app_mid, 0) != 0 ||
+                append_fmt(out_buf, out_cap, &pos,
                            "a=sctp-port:%u\r\n"
                            "a=max-message-size:262144\r\n",
-                           (unsigned)answer_port,
-                           primary_addr_type,
-                           primary_ip,
-                           params->local_ufrag,
-                           params->local_pwd,
-                           params->local_fingerprint,
-                           setup_str,
-                           offer->app_mid,
-                           (unsigned)sport) != 0) {
-                return -1;
-            }
-            if (!emitted_candidates) {
-                emitted_candidates = 1;
-                for (size_t c = 0; c < params->host_ip_count; c++) {
-                    if (!params->host_ips[c] || params->host_ips[c][0] == '\0') {
-                        continue;
-                    }
-                    uint32_t prio = 2122260223u - (uint32_t)(c * 256u);
-                    if (append_fmt(out_buf, out_cap, &pos,
-                                   "a=candidate:%zu 1 udp %u %s %u typ host generation 0\r\n",
-                                   c + 1,
-                                   (unsigned)prio,
-                                   params->host_ips[c],
-                                   (unsigned)answer_port) != 0) {
-                        return -1;
-                    }
-                }
-            }
-            if (append_fmt(out_buf, out_cap, &pos, "a=end-of-candidates\r\n") != 0) {
+                           (unsigned)sport) != 0 ||
+                append_candidates_once(out_buf, out_cap, &pos, params,
+                                       answer_port, &emitted_candidates) != 0) {
                 return -1;
             }
         } else {

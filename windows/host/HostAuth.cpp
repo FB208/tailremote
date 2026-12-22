@@ -109,7 +109,7 @@ bool originMatches(const std::string& actual, const std::string& expected) {
     return !actual.empty() && toLowerCopy(actual) == toLowerCopy(expected);
 }
 std::string makeDirectCookie(const std::string& token, bool secure) {
-    std::string c = "tr_direct=" + token + "; HttpOnly; SameSite=Lax; Path=/";
+    std::string c = "tr_direct=" + token + "; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000";
     if (secure) c += "; Secure";
     return c;
 }
@@ -251,7 +251,10 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
         auto host = r.get_header_value("Host");
         bool allowed = hostLocal;
         if (!allowed && !state.test && !r.has_header("Tailscale-Funnel-Request")) {
-            if (isLoopbackPeerSystemTailscaled(r.remote_port, state.port)) {
+            const bool proxyOk = state.tailscaleProxyVerifier
+                ? state.tailscaleProxyVerifier(r.remote_port, state.port)
+                : isLoopbackPeerSystemTailscaled(r.remote_port, state.port);
+            if (proxyOk) {
                 std::lock_guard lock(state.mutex);
                 if (host == state.net.authority && !host.empty()) {
                     auto ip = peerIP(r);

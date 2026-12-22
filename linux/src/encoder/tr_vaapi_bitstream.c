@@ -342,7 +342,7 @@ size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     bs_put_ue(&bs, enc->hevc_geom.max_transform_hierarchy_depth_inter);
     bs_put_ue(&bs, enc->hevc_geom.max_transform_hierarchy_depth_intra);
     bs_put_bits(&bs, 0, 1); /* scaling_list_enabled_flag */
-    bs_put_bits(&bs, 0, 1); /* amp_enabled_flag */
+    bs_put_bits(&bs, enc->hevc_amp_enabled ? 1U : 0U, 1); /* amp_enabled_flag */
     bs_put_bits(&bs, 0, 1); /* sample_adaptive_offset_enabled_flag */
     bs_put_bits(&bs, 0, 1); /* pcm_enabled_flag */
 

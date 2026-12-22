@@ -93,6 +93,13 @@ export function sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr = fa
   return [...localCodecs].sort((a, b) => priority(a) - priority(b));
 }
 
+export function isIOSWebKit(nav = typeof navigator !== 'undefined' ? navigator : null) {
+  if (!nav) return false;
+  const ua = String(nav.userAgent || '');
+  if (/\b(?:iPhone|iPad|iPod)\b/i.test(ua)) return true;
+  return /\bMacintosh\b/i.test(ua) && Number(nav.maxTouchPoints || 0) > 1;
+}
+
 export async function probeHEVCLevel(display, fps, requirePowerEfficient = true, profileId = 1) {
   if (!navigator.mediaCapabilities?.decodingInfo) return null;
   const { pixelWidth: width, pixelHeight: height } = display;
@@ -102,25 +109,44 @@ export async function probeHEVCLevel(display, fps, requirePowerEfficient = true,
   const maxIdx = targetIdx === -1 ? hevcLevels.length - 1 : targetIdx;
 
   const base = profileId === 2 ? 'hevc10' : 'hevc';
-  const prefix = requirePowerEfficient ? base : `${base}-s`;
-  for (let i = maxIdx; i >= 0; i--) {
-    const [level, frame, second] = hevcLevels[i];
-    const [w, h] = fittedSize(width, height, fps, 1, frame, second, Math.sqrt(frame * 8));
-    const video = {
-      contentType: `video/H265;profile-id=${profileId};tx-mode=SRST;level-id=${level}`,
-      width: w,
-      height: h,
-      framerate: fps,
-      bitrate: Math.min(50000000, Math.round(w * h * fps * 0.12)),
-    };
-    const ok = await cachedDecodingCheck(
-      `${prefix}:${level}:${w}x${h}@${fps}`,
-      video,
-      (info) => info.supported && info.smooth && (!requirePowerEfficient || info.powerEfficient)
-    );
-    if (ok) return level;
+  const runProbe = async (prefix, contentTypeFor, predicate) => {
+    for (let i = maxIdx; i >= 0; i--) {
+      const [level, frame, second] = hevcLevels[i];
+      const [w, h] = fittedSize(width, height, fps, 1, frame, second, Math.sqrt(frame * 8));
+      const video = {
+        contentType: contentTypeFor(level),
+        width: w,
+        height: h,
+        framerate: fps,
+        bitrate: Math.min(50000000, Math.round(w * h * fps * 0.12)),
+      };
+      const ok = await cachedDecodingCheck(
+        `${prefix}:${level}:${w}x${h}@${fps}`,
+        video,
+        predicate
+      );
+      if (ok) return level;
+    }
+    return null;
+  };
+
+  const fmtpType = (level) => `video/H265;profile-id=${profileId};tx-mode=SRST;level-id=${level}`;
+  const level = await runProbe(
+    requirePowerEfficient ? base : `${base}-s`,
+    fmtpType,
+    (info) => info.supported && info.smooth && (!requirePowerEfficient || info.powerEfficient)
+  );
+  if (level) return level;
+  if (requirePowerEfficient) {
+    return isIOSWebKit()
+      ? runProbe(`${base}-pe`, fmtpType, (info) => info.supported && info.powerEfficient)
+      : null;
   }
-  return null;
+
+  const supportedLevel = await runProbe(`${base}-sup`, fmtpType, (info) => info.supported);
+  if (supportedLevel || profileId !== 1) return supportedLevel;
+
+  return runProbe(`${base}-bare`, () => 'video/H265', (info) => info.supported);
 }
 
 export async function supportsEfficientHEVC(hostCodecs, receiverCodecs, display, fps) {
@@ -133,7 +159,6 @@ export async function supportsEfficientHEVC(hostCodecs, receiverCodecs, display,
   if (!entry) return false;
   const [, frame, second] = entry;
   const [w, h] = fittedSize(display.pixelWidth, display.pixelHeight, fps, 1, frame, second, Math.sqrt(frame * 8));
-  // Avoid auto-selecting HEVC when the verified level would crush a >= 720p display below 720p.
   const minAcceptablePixels = Math.min(display.pixelWidth * display.pixelHeight, 1280 * 720);
   return w * h >= minAcceptablePixels;
 }
@@ -149,22 +174,60 @@ function applyH264LevelUpgrades(sdp, replacements) {
 
 function applyHEVCLevelUpgrade(sdp, h265PTs, verifiedLevel, profileId = '1') {
   if (!verifiedLevel || !h265PTs.size) return sdp;
-  return sdp.split('\r\n').map((line) => {
-    const match = /^a=fmtp:(\d+)\s+(.*)$/.exec(line);
-    if (!match || !h265PTs.has(match[1])) return line;
-    const fmtp = new Map(match[2].toLowerCase().split(';').map((field) => field.trim().split('=')));
-    if ((fmtp.get('profile-id') ?? '1') !== profileId ||
-        (fmtp.get('tier-flag') ?? '0') !== '0' ||
-        (fmtp.get('tx-mode') ?? 'srst') !== 'srst') {
-      return line;
+  const lines = sdp.split('\r\n');
+  const out = [];
+  for (let i = 0; i < lines.length; ) {
+    if (!lines[i].startsWith('m=video ')) {
+      out.push(lines[i++]);
+      continue;
     }
-    const currentLevel = Number(fmtp.get('level-id') ?? 93);
-    if (verifiedLevel <= currentLevel) return line;
-    if (/\blevel-id=\d+\b/i.test(line)) {
-      return line.replace(/\blevel-id=\d+\b/i, 'level-id=' + verifiedLevel);
+    let end = i + 1;
+    while (end < lines.length && !lines[end].startsWith('m=')) end++;
+    const section = lines.slice(i, end);
+    const sectionPTs = new Set();
+    for (const line of section) {
+      const m = /^a=rtpmap:(\d+)\s+(?:H265|HEVC)\/90000\b/i.exec(line);
+      if (m && h265PTs.has(m[1])) sectionPTs.add(m[1]);
     }
-    return `${line};level-id=${verifiedLevel}`;
-  }).join('\r\n');
+    if (!sectionPTs.size) {
+      out.push(...section);
+      i = end;
+      continue;
+    }
+    const seenFmtp = new Set();
+    for (const line of section) {
+      const match = /^a=fmtp:(\d+)\s+/.exec(line);
+      if (match && sectionPTs.has(match[1])) seenFmtp.add(match[1]);
+    }
+    for (const line of section) {
+      const match = /^a=fmtp:(\d+)\s+(.*)$/.exec(line);
+      if (match && sectionPTs.has(match[1])) {
+        const fmtp = new Map(match[2].toLowerCase().split(';').map((field) => field.trim().split('=')));
+        if ((fmtp.get('profile-id') ?? '1') === profileId &&
+            (fmtp.get('tier-flag') ?? '0') === '0' &&
+            (fmtp.get('tx-mode') ?? 'srst') === 'srst') {
+          const currentLevel = Number(fmtp.get('level-id') ?? 93);
+          if (verifiedLevel > currentLevel) {
+            out.push(/\blevel-id=\d+\b/i.test(line)
+              ? line.replace(/\blevel-id=\d+\b/i, 'level-id=' + verifiedLevel)
+              : `${line};level-id=${verifiedLevel}`);
+            continue;
+          }
+        }
+        out.push(line);
+        continue;
+      }
+      out.push(line);
+      if (profileId === '1' && verifiedLevel > 93) {
+        const rtpmapMatch = /^a=rtpmap:(\d+)\s+(?:H265|HEVC)\/90000\b/i.exec(line);
+        if (rtpmapMatch && sectionPTs.has(rtpmapMatch[1]) && !seenFmtp.has(rtpmapMatch[1])) {
+          out.push(`a=fmtp:${rtpmapMatch[1]} level-id=${verifiedLevel};tx-mode=SRST`);
+        }
+      }
+    }
+    i = end;
+  }
+  return out.join('\r\n');
 }
 
 function applyOpusStereo(sdp) {
@@ -257,8 +320,6 @@ export async function setViewerOffer(pc, display, fps, codec, preferHdr = false)
     const maxIdx = targetIdx === -1 ? levels.length - 1 : targetIdx;
     const targetLevel = levels[maxIdx][0];
 
-    // Chrome's default H.264 offer advertises 720p30 even on 4K60 hardware.
-    // Check the actual decoder for each H.264 profile shared with VideoToolbox.
     const profileIDs = new Set([...offer.sdp.matchAll(/profile-level-id=((?:42e0|4d00|4d40|640c|6400)[0-9a-f]{2})\b/gi)]
       .map((m) => m[1]));
     h264Work = Promise.all([...profileIDs].map(async (id) => {

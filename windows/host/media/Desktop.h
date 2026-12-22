@@ -58,7 +58,8 @@ public:
     const uint8_t* nv12Data() const { return softwareGdiFallback_ ? nv12Buffer_.data() : nullptr; }
     bool isSoftwareCapture() const { return softwareGdiFallback_; }
     uint32_t probedBridgePid() const { return probedBridgePid_; }
-    void setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid);
+    void setSoftwareBridgeRecoveryPolicy(uint64_t probeDelayMs, uint32_t suppressedPid,
+                                         uint64_t suppressedUntilMs = 0);
     int width() const { return width_; }
     int height() const { return height_; }
     bool cursorEmbedded() const { return cursorEmbedded_; }
@@ -95,7 +96,7 @@ private:
     bool initNv12Shader();
     bool initVideoProcessorFallback(UINT srcWidth, UINT srcHeight, std::string* err);
     ID3D11ShaderResourceView* resolveSourceSrv(ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& srcDesc,
-                                               ComPtr<ID3D11ShaderResourceView>& directSrv, std::string* err);
+                                               std::string* err);
     bool convert(ID3D11Texture2D* texture, std::string* err);
     bool convertWithShader(ID3D11Texture2D* texture, std::string* err);
     ID3D11Texture2D* tonemapToBgra(ID3D11Texture2D* texture, const D3D11_TEXTURE2D_DESC& srcDesc);
@@ -111,6 +112,7 @@ private:
     bool softwareGdiRecoverable_ = false;
     uint32_t probedBridgePid_ = 0;
     uint32_t suppressedBridgePid_ = 0;
+    uint64_t suppressedBridgeUntilMs_ = 0;
     uint64_t softwareBridgeProbeDelayMs_ = 2000;
     HDC memDc_{};
     HBITMAP dibSection_{};
@@ -149,6 +151,9 @@ private:
     ComPtr<ID3D11RasterizerState> rasterizer_;
     ComPtr<ID3D11Texture2D> srvScratch_;
     ComPtr<ID3D11ShaderResourceView> srvScratchView_;
+    ComPtr<ID3D11Texture2D> cachedSrcTex_;
+    DXGI_FORMAT cachedSrcFormat_ = DXGI_FORMAT_UNKNOWN;
+    ComPtr<ID3D11ShaderResourceView> cachedSrcSrv_;
     ComPtr<ID3D11VideoDevice> video_;
     ComPtr<ID3D11VideoContext> processorContext_;
     ComPtr<ID3D11VideoProcessorEnumerator> formats_;

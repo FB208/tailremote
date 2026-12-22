@@ -143,8 +143,6 @@ bool isVirtualDisplayCloned(const std::wstring& virtDeviceName) {
 }
 
 bool attachVirtualDisplay(const std::wstring& deviceName, int targetW, int targetH) {
-    // Snapshot current non-virtual display positions and modes so attaching the virtual output never resets
-    // a user-customized resolution on the physical display.
     auto savedPhysical = snapshotPhysicalModes();
     bool hasAttached = false;
     LONG maxRight = 0;
@@ -165,7 +163,6 @@ bool attachVirtualDisplay(const std::wstring& deviceName, int targetW, int targe
         }
     }
 
-    // 1) Attach ONLY the virtual display via ChangeDisplaySettingsExW so physical displays keep their current mode.
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
     dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
@@ -184,7 +181,6 @@ bool attachVirtualDisplay(const std::wstring& deviceName, int targetW, int targe
         }
     }
 
-    // 2) Fallback: ask Windows CCD to extend, then immediately restore any physical display resolution that CCD reset.
     if (SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY) == ERROR_SUCCESS) {
         for (int i = 0; i < 15; ++i) {
             if (!findVirtualDisplayDeviceName(true).empty()) {
@@ -380,14 +376,9 @@ bool detachPhysicalDisplays() {
     return countAttachedPhysicalDisplays() == 0 && !findVirtualDisplayDeviceName(true).empty();
 }
 
-// Polls until the virtual display is attached in extended topology and accepts targetW x targetH.
-// Handles asynchronous RELOAD_DRIVER teardown/restart, transient DWM/CCD mode-list lag,
-// detached monitors, and first-connect Clone/Duplicate topology.
 bool waitAndApplyVirtualDisplayMode(int pxW, int pxH, DWORD maxWaitMs, bool afterReload, bool waitForTeardown, bool& sawDevice, DWORD preferredHz = 0) {
     sawDevice = false;
     if (afterReload && waitForTeardown) {
-        // Wait briefly for MttVDD's async RELOAD_DRIVER to detach/tear down the pre-reload output
-        // so we don't match stale pre-reload state before WUDFHost restarts.
         const ULONGLONG tdStart = GetTickCount64();
         while (GetTickCount64() - tdStart < 2000ULL) {
             if (findVirtualDisplayDeviceName(true).empty()) break;
@@ -1115,13 +1106,7 @@ bool removeVirtualDisplay(std::string& error) {
 }
 
 bool isProcessElevated() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
-    TOKEN_ELEVATION elev{};
-    DWORD sz = sizeof(elev);
-    bool elevated = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated != 0;
-    CloseHandle(token);
-    return elevated;
+    return fs::isCurrentProcessElevated();
 }
 
 namespace detail {
@@ -1170,7 +1155,6 @@ int runInstallVddDetailed(const std::vector<std::wstring>& args, std::string* de
     wchar_t sysDir[MAX_PATH]{};
     GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
 
-    // 2. Write initial vdd_settings.xml before starting the device so it boots with the exact desired count/mode
     std::string xmlErr;
     if (!writeSettingsXml(initialCount, width, height, xmlErr)) {
         if (detailOut && !xmlErr.empty()) *detailOut = xmlErr;

@@ -3,6 +3,7 @@ import Foundation
 struct DesktopPeer: Sendable, Equatable {
     let id: String
     let name: String
+    let hostName: String?
     let available: Bool
     let latencyMs: Int?
     let networkPath: String?
@@ -18,6 +19,7 @@ struct DesktopPeer: Sendable, Equatable {
     init(
         id: String,
         name: String,
+        hostName: String? = nil,
         available: Bool,
         latencyMs: Int? = nil,
         networkPath: String? = nil,
@@ -29,6 +31,7 @@ struct DesktopPeer: Sendable, Equatable {
     ) {
         self.id = id
         self.name = name
+        self.hostName = hostName
         self.available = available
         self.latencyMs = latencyMs
         self.networkPath = networkPath
@@ -92,6 +95,112 @@ enum PeerDiscovery {
         }.resume()
     }
 
+    // Matches Tailscale util/dnsname/dnsname.go (SanitizeHostname / SanitizeLabel):
+    // https://github.com/tailscale/tailscale/blob/main/util/dnsname/dnsname.go
+    static func sanitizeTailscaleHostname(_ hostname: String) -> String {
+        var trimmed = hostname
+        for suffix in [".local", ".localdomain", ".lan"] where trimmed.hasSuffix(suffix) {
+            trimmed.removeLast(suffix.count)
+        }
+        let bytes = Array(trimmed.utf8)
+        var start = 0
+        var end = min(bytes.count, 63)
+
+        @inline(__always)
+        func isAlnum(_ b: UInt8) -> Bool {
+            (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        }
+        @inline(__always)
+        func isSeparator(_ b: UInt8) -> Bool {
+            b == 32 || b == 46 || b == 64 || b == 95
+        }
+        @inline(__always)
+        func toLower(_ b: UInt8) -> UInt8 {
+            (b >= 65 && b <= 90) ? (b + 32) : b
+        }
+
+        while start < end && !isAlnum(bytes[start]) { start += 1 }
+        while start < end && !isAlnum(bytes[end - 1]) { end -= 1 }
+        guard start < end else { return "" }
+
+        var out: [UInt8] = []
+        out.reserveCapacity(end - start)
+        for i in start..<end {
+            let b = bytes[i]
+            let boundary = (i == start) || (i == end - 1)
+            if !boundary && isSeparator(b) {
+                out.append(45)
+            } else if isAlnum(b) || b == 45 {
+                out.append(toLower(b))
+            }
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    static func firstDNSLabel(_ dnsName: String) -> String {
+        let trimmed = dnsName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !trimmed.isEmpty else { return "" }
+        let label = trimmed.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        var out: [UInt8] = []
+        out.reserveCapacity(label.utf8.count)
+        for b in label.utf8 {
+            out.append((b >= 65 && b <= 90) ? (b + 32) : b)
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private static func isUsableDisplayName(_ name: String) -> Bool {
+        var hasNonSpace = false
+        for b in name.utf8 {
+            if b < 0x20 || b == 0x7F { return false }
+            if b != 0x20 { hasNonSpace = true }
+        }
+        return hasNonSpace
+    }
+
+    private static func matchesSanitizedHostname(_ dnsLabel: String, sanitized: String) -> Bool {
+        guard !dnsLabel.isEmpty, !sanitized.isEmpty else { return false }
+        if dnsLabel == sanitized { return true }
+        let dnsBytes = Array(dnsLabel.utf8)
+        let sanBytes = Array(sanitized.utf8)
+        guard dnsBytes.count > sanBytes.count + 1,
+              dnsBytes[sanBytes.count] == 45 else { return false }
+        for i in 0..<sanBytes.count where dnsBytes[i] != sanBytes[i] {
+            return false
+        }
+        for i in (sanBytes.count + 1)..<dnsBytes.count {
+            if dnsBytes[i] < 48 || dnsBytes[i] > 57 { return false }
+        }
+        return true
+    }
+
+    static func resolvePeerDisplayName(
+        hostName: String,
+        dnsName: String,
+        tailscaleHostName: String? = nil
+    ) -> String {
+        let dnsLabel = firstDNSLabel(dnsName)
+        let primary = isUsableDisplayName(hostName) ? hostName : ""
+        let fallbackHost = tailscaleHostName.flatMap { isUsableDisplayName($0) ? $0 : nil } ?? ""
+        let candidate = !primary.isEmpty ? primary : fallbackHost
+
+        if dnsLabel.isEmpty {
+            return !candidate.isEmpty ? candidate : dnsName
+        }
+        if !candidate.isEmpty {
+            if matchesSanitizedHostname(dnsLabel, sanitized: sanitizeTailscaleHostname(candidate)) {
+                return candidate
+            }
+            if !fallbackHost.isEmpty, fallbackHost != candidate,
+               matchesSanitizedHostname(dnsLabel, sanitized: sanitizeTailscaleHostname(fallbackHost)) {
+                return candidate
+            }
+        }
+        return dnsLabel
+    }
+
     private static func sortedPeers(_ peers: [DesktopPeer]) -> [DesktopPeer] {
         peers.insertionSorted {
             if $0.available != $1.available { return $0.available }
@@ -106,12 +215,14 @@ enum PeerDiscovery {
     ) -> DesktopPeer? {
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let dict = try? JSONObject.decode(data),
-              dict["service"] as? String == "tailremote",
-              let name = dict["name"] as? String else { return nil }
+              dict["service"] as? String == "tailremote" else { return nil }
+        let rawName = dict["name"] as? String ?? ""
+        let name = resolvePeerDisplayName(hostName: rawName, dnsName: node.DNSName, tailscaleHostName: node.HostName)
+        guard !name.isEmpty else { return nil }
         let viewing = JSONObject.bool(dict, "viewing") ?? false
         let deviceType = dict["deviceType"] as? String
         let lan = ((dict["lan"] as? [[String: Any]]) ?? []).compactMap(LANInterface.init(dictionary:))
-        return DesktopPeer(id: node.ID, name: name, available: true,
+        return DesktopPeer(id: node.ID, name: name, hostName: rawName.isEmpty ? nil : rawName, available: true,
                            latencyMs: latencyMs, networkPath: node.activeNetworkPath,
                            viewing: viewing, deviceType: deviceType, url: url,
                            lan: lan.isEmpty ? (cached?.lan ?? []) : lan)
@@ -170,13 +281,24 @@ enum PeerDiscovery {
     }
 
     @inline(never)
-    private static func offlinePeer(node: TSAccess.Node, cached: CachedPeerWOL?, recent: [String: String]) -> DesktopPeer? {
+    static func offlinePeer(node: TSAccess.Node, cached: CachedPeerWOL?, recent: [String: String]) -> DesktopPeer? {
         let lastSeen = parseRFC3339(node.LastSeen)
+        let recentHost = recent[node.ID].flatMap { $0.isEmpty ? nil : $0 }
         if let cached {
-            return DesktopPeer(id: node.ID, name: recent[node.ID] ?? cached.name, available: false,
+            let rawHost = recentHost ?? cached.hostName
+                ?? ((node.DNSName.isEmpty && (node.HostName ?? "").isEmpty) ? cached.name : "")
+            let name = resolvePeerDisplayName(
+                hostName: rawHost,
+                dnsName: node.DNSName,
+                tailscaleHostName: node.HostName
+            )
+            return DesktopPeer(id: node.ID, name: name, hostName: cached.hostName, available: false,
                                deviceType: cached.deviceType, url: node.url, lan: cached.lan, lastSeen: lastSeen)
         }
-        return recent[node.ID].map { DesktopPeer(id: node.ID, name: $0, available: false, url: node.url, lastSeen: lastSeen) }
+        return recent[node.ID].map {
+            let name = resolvePeerDisplayName(hostName: $0, dnsName: node.DNSName, tailscaleHostName: node.HostName)
+            return DesktopPeer(id: node.ID, name: name, hostName: $0.isEmpty ? nil : $0, available: false, url: node.url, lastSeen: lastSeen)
+        }
     }
 
     @inline(never)
@@ -187,7 +309,7 @@ enum PeerDiscovery {
         for n in latestNodes { latestByID[n.ID] = n }
         let finalPeers = sortedPeers(probed.map { peer in
             guard peer.available, let node = latestByID[peer.id] else { return peer }
-            return DesktopPeer(id: peer.id, name: peer.name, available: true,
+            return DesktopPeer(id: peer.id, name: peer.name, hostName: peer.hostName, available: true,
                                latencyMs: peer.latencyMs, networkPath: node.activeNetworkPath ?? peer.networkPath,
                                viewing: peer.viewing, deviceType: peer.deviceType, url: peer.url ?? node.url,
                                lan: peer.lan)
@@ -271,7 +393,7 @@ enum PeerDiscovery {
                                         var finalPeer = peer
                                         if (warmResp as? HTTPURLResponse)?.statusCode == 200 {
                                             let warmMs = max(1, Int(((CFAbsoluteTimeGetCurrent() - warmStart) * 1000).rounded()))
-                                            finalPeer = DesktopPeer(id: peer.id, name: peer.name, available: true,
+                                            finalPeer = DesktopPeer(id: peer.id, name: peer.name, hostName: peer.hostName, available: true,
                                                                     latencyMs: warmMs, networkPath: peer.networkPath,
                                                                     viewing: peer.viewing, deviceType: peer.deviceType,
                                                                     url: peer.url, lan: peer.lan)
@@ -305,5 +427,53 @@ enum PeerDiscovery {
                 completion(.success(finalizeDiscoveredPeers(probed: probed, latestNodes: latestNodes, wolCacheURL: wolCacheURL)))
             }
         }
+    }
+
+    static func peersJSONPayload(peers: [DesktopPeer], nodes: [TSAccess.Node]) -> [[String: Any]] {
+        let nodesByID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.ID, $0) })
+        return peers.map { peer in
+            let node = nodesByID[peer.id]
+            let dns = (node?.DNSName ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            let urlStr = peer.url?.absoluteString ?? (dns.isEmpty ? "" : "https://\(dns):\(TSAccess.remotePort)")
+            var row: [String: Any] = [
+                "id": peer.id,
+                "name": peer.name,
+                "dns": dns,
+                "os": node?.OS ?? "",
+                "url": urlStr,
+                "deviceType": peer.deviceType ?? "laptop",
+                "available": peer.available,
+                "canWake": peer.canWake,
+                "viewing": peer.viewing,
+            ]
+            if let primary = peer.primaryLAN {
+                row["mac"] = primary.mac
+                row["broadcast"] = primary.broadcast
+                row["subnet"] = primary.subnet
+            }
+            if let latencyMs = peer.latencyMs {
+                row["latencyMs"] = latencyMs
+            }
+            if let networkPath = peer.networkPath, !networkPath.isEmpty {
+                row["networkPath"] = networkPath
+            }
+            if let lastSeen = node?.LastSeen, !lastSeen.isEmpty {
+                row["lastSeen"] = lastSeen
+            }
+            return row
+        }
+    }
+
+    static func discoverJSONPayload(
+        nodes: [TSAccess.Node],
+        wolCacheURL: URL = SettingsStore.defaultURL
+    ) async throws -> [[String: Any]] {
+        guard !nodes.isEmpty else { return [] }
+        let peers: [DesktopPeer] = try await withCheckedThrowingContinuation { cont in
+            discover(recent: [:], nodes: nodes, wolCacheURL: wolCacheURL) { result in
+                cont.resume(with: result)
+            }
+        }
+        return peersJSONPayload(peers: peers, nodes: nodes)
     }
 }

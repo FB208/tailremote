@@ -1,6 +1,7 @@
 #include "tr_host_internal.h"
 #include "transfer_pacer.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +25,7 @@ static float read_le_f32(const uint8_t *p) {
 static void on_encoded_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || !s->rtc || !pkt || !pkt->data || pkt->size == 0) return;
+    if (s->enc && tr_encoder_codec(s->enc) != s->codec) return;
 
     if (s->first_video_pts_us == 0) s->first_video_pts_us = pkt->pts_us;
     int64_t delta_us = pkt->pts_us - s->first_video_pts_us;
@@ -50,6 +52,21 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     if (!atomic_load(&s->connected) || atomic_load(&s->tearing_down)) return;
 
     pthread_mutex_lock(&s->media_mu);
+    bool congested = false;
+    bool bitrate_updated = false;
+    if (atomic_exchange_explicit(&s->pending_bitrate_dirty, false, memory_order_acquire)) {
+        uint32_t bitrate_bps = atomic_load_explicit(&s->pending_bitrate_bps, memory_order_relaxed);
+        uint32_t cap = s->max_bitrate_bps > 0 ? s->max_bitrate_bps : bitrate_bps;
+        uint32_t clamped = bitrate_bps < 300000u ? 300000u : bitrate_bps;
+        if (cap > 0 && clamped > cap) {
+            clamped = cap;
+        }
+        uint32_t effective_prev = (cap > 0 && s->target_bitrate_bps > cap) ? cap : s->target_bitrate_bps;
+        congested = tr_pacer_bitrate_dropped(effective_prev, clamped);
+        s->target_bitrate_bps = clamped;
+        bitrate_updated = true;
+    }
+
     int cur_fps = s->fps > 0 ? s->fps : 60;
     uint32_t enc_w = frame->width;
     uint32_t enc_h = frame->height;
@@ -71,23 +88,43 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
         ecfg.bitrate_bps = s->target_bitrate_bps > 0 ? s->target_bitrate_bps : s->max_bitrate_bps;
         ecfg.h264_profile_idc = 100; /* High profile */
         ecfg.h264_profile_iop = 0;
+        ecfg.preferred_render_idx = s->cap ? tr_capture_get_drm_render_idx(s->cap) : 0;
 
         s->enc = tr_encoder_create(&ecfg, on_encoded_packet, s);
         if (!s->enc) {
-            snprintf(s->last_error, sizeof(s->last_error), "Hardware encoder initialization failed");
+            snprintf(s->last_error, sizeof(s->last_error), "Video encoder initialization failed");
             pthread_mutex_unlock(&s->media_mu);
+            if (congested) {
+                tailhttp_pacer_note_congestion();
+            }
             return;
         }
         s->frame_width = enc_w;
         s->frame_height = enc_h;
         s->enc_fps = cur_fps;
         const char *bname = tr_encoder_backend_name(s->enc);
-        snprintf(s->backend, sizeof(s->backend), "%s", bname ? bname : "hw");
+        snprintf(s->backend, sizeof(s->backend), "%s", bname ? bname : "sw_h264");
         atomic_store(&s->force_idr, true);
+    } else if (bitrate_updated) {
+        tr_encoder_set_bitrate(s->enc, s->target_bitrate_bps);
     }
 
     bool idr = atomic_exchange(&s->force_idr, false);
-    if (tr_encoder_encode(s->enc, frame, idr) != 0) {
+    int enc_rc = tr_encoder_encode(s->enc, frame, idr);
+    const char *cur_backend = tr_encoder_backend_name(s->enc);
+    if (cur_backend && strcmp(s->backend, cur_backend) != 0) {
+        snprintf(s->backend, sizeof(s->backend), "%s", cur_backend);
+    }
+    if (tr_encoder_codec(s->enc) != s->codec) {
+        atomic_store(&s->codec_mismatch, true);
+        if (!s->codec_renegotiate_sent && s->rtc) {
+            static const char k_reneg[] = "display-configuration-changed";
+            if (tailrtc_send_datachannel(s->rtc, k_reneg, sizeof(k_reneg) - 1u) == 0) {
+                s->codec_renegotiate_sent = true;
+            }
+        }
+    }
+    if (enc_rc != 0) {
         if (frame->is_dmabuf && s->cap) {
             atomic_store(&s->capture_dmabuf, false);
             tr_capture_disable_dmabuf(s->cap);
@@ -95,9 +132,13 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
             snprintf(s->last_error, sizeof(s->last_error), "Frame encode error");
         }
     } else {
+        s->last_error[0] = '\0';
         atomic_store(&s->capture_dmabuf, frame->is_dmabuf);
     }
     pthread_mutex_unlock(&s->media_mu);
+    if (congested) {
+        tailhttp_pacer_note_congestion();
+    }
 }
 
 static void on_audio_packet(const uint8_t *opus_data, size_t opus_len,
@@ -163,96 +204,38 @@ static void on_rtc_request_keyframe(void *userdata) {
 static void on_rtc_target_bitrate(void *userdata, uint32_t bitrate_bps) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s) return;
-    pthread_mutex_lock(&s->media_mu);
-    uint32_t cap = s->max_bitrate_bps > 0 ? s->max_bitrate_bps : bitrate_bps;
-    uint32_t clamped = bitrate_bps < 300000u ? 300000u : bitrate_bps;
-    if (cap > 0 && clamped > cap) {
-        clamped = cap;
-    }
-    uint32_t effective_prev = (cap > 0 && s->target_bitrate_bps > cap) ? cap : s->target_bitrate_bps;
-    const bool congested = tr_pacer_bitrate_dropped(effective_prev, clamped);
-    s->target_bitrate_bps = clamped;
-    if (s->enc) {
-        tr_encoder_set_bitrate(s->enc, clamped);
-    }
-    pthread_mutex_unlock(&s->media_mu);
-    if (congested) {
-        tailhttp_pacer_note_congestion();
+    atomic_store_explicit(&s->pending_bitrate_bps, bitrate_bps, memory_order_relaxed);
+    atomic_store_explicit(&s->pending_bitrate_dirty, true, memory_order_release);
+}
+
+void tr_host_media_on_datachannel_open(tr_session_t *s, const char *label) {
+    if (!s || !s->rtc || !label) return;
+    if (strcmp(label, "input") == 0) {
+        const uint8_t msg[2] = { 0x10u, 0u };
+        tailrtc_send_datachannel_binary(s->rtc, msg, sizeof(msg));
+        if (atomic_load(&s->codec_mismatch)) {
+            static const char k_reneg[] = "display-configuration-changed";
+            pthread_mutex_lock(&s->media_mu);
+            if (!s->codec_renegotiate_sent &&
+                tailrtc_send_datachannel(s->rtc, k_reneg, sizeof(k_reneg) - 1u) == 0) {
+                s->codec_renegotiate_sent = true;
+            }
+            pthread_mutex_unlock(&s->media_mu);
+        }
     }
 }
 
 static void on_rtc_datachannel_open(void *userdata, const char *label) {
-    tr_session_t *s = (tr_session_t *)userdata;
-    if (!s || !s->rtc || !label) return;
-    if (strcmp(label, "input") == 0) {
-        const char *msg = "{\"type\":\"cursor-embedded\",\"embedded\":false}";
-        tailrtc_send_datachannel(s->rtc, msg, strlen(msg));
-    }
+    tr_host_media_on_datachannel_open((tr_session_t *)userdata, label);
 }
 
-static void handle_json_input(tr_session_t *s, const char *data, size_t len) {
-    tr_jv_t *root = tr_json_parse(data, len);
-    if (!tr_jv_is_obj(root)) {
-        tr_json_free(root);
-        return;
-    }
-    tr_input_t *in = s->input ? s->input : (s->host ? s->host->input : NULL);
-    const char *type = tr_jv_str(tr_jv_get(root, "type"), "");
-    if (strcmp(type, "pointer") == 0 && in) {
-        const char *action = tr_jv_str(tr_jv_get(root, "action"), "");
-        double x = tr_jv_num(tr_jv_get(root, "x"), 0.5);
-        double y = tr_jv_num(tr_jv_get(root, "y"), 0.5);
-        uint32_t btn = (uint32_t)tr_jv_i64(tr_jv_get(root, "button"), 0);
-        tr_input_mouse_move(in, x, y);
-        if (strcmp(action, "down") == 0) tr_input_mouse_button(in, btn, true);
-        else if (strcmp(action, "up") == 0) tr_input_mouse_button(in, btn, false);
-    } else if (strcmp(type, "wheel") == 0 && in) {
-        const tr_jv_t *jx = tr_jv_get(root, "x");
-        const tr_jv_t *jy = tr_jv_get(root, "y");
-        if (tr_jv_is_num(jx) && tr_jv_is_num(jy)) {
-            tr_input_mouse_move(in, tr_jv_num(jx, 0.5), tr_jv_num(jy, 0.5));
-        }
-        double dx = tr_jv_num(tr_jv_get(root, "dx"), 0.0);
-        double dy = tr_jv_num(tr_jv_get(root, "dy"), 0.0);
-        tr_input_mouse_wheel(in, dx, dy);
-    } else if (strcmp(type, "magnify") == 0 && in) {
-        const char *phase_str = tr_jv_str(tr_jv_get(root, "phase"), "");
-        tr_magnify_phase_t phase;
-        if (strcmp(phase_str, "begin") == 0) phase = TR_MAGNIFY_BEGIN;
-        else if (strcmp(phase_str, "change") == 0) phase = TR_MAGNIFY_CHANGE;
-        else if (strcmp(phase_str, "end") == 0) phase = TR_MAGNIFY_END;
-        else {
-            tr_json_free(root);
-            return;
-        }
-        const tr_jv_t *jx = tr_jv_get(root, "x");
-        const tr_jv_t *jy = tr_jv_get(root, "y");
-        bool has_pos = tr_jv_is_num(jx) && tr_jv_is_num(jy);
-        double x = has_pos ? tr_jv_num(jx, 0.5) : 0.5;
-        double y = has_pos ? tr_jv_num(jy, 0.5) : 0.5;
-        double amount = tr_jv_num(tr_jv_get(root, "amount"), 0.0);
-        tr_input_magnify(in, phase, has_pos, x, y, amount);
-    } else if (strcmp(type, "key") == 0 && in) {
-        const char *action = tr_jv_str(tr_jv_get(root, "action"), "");
-        const char *code = tr_jv_str(tr_jv_get(root, "code"), "");
-        uint8_t mods = (uint8_t)tr_jv_i64(tr_jv_get(root, "modifiers"), 0);
-        if (code[0]) {
-            tr_input_key(in, code, strcmp(action, "down") == 0, mods);
-        }
-    }
-    tr_json_free(root);
-}
-
-static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size_t len) {
-    tr_session_t *s = (tr_session_t *)userdata;
+void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, size_t len) {
     if (!s || !data || len == 0) return;
 
-    /* Binary input frames from web/input-sender.js (opcodes 0x01..0x06) */
     uint8_t op = data[0];
     tr_input_t *in = s->input ? s->input : (s->host ? s->host->input : NULL);
 
     if (op == 0x01 && len == 10 && in) {
-        /* BIN_MOUSE_MOVE: [0]=1, [1]=mods, [2..3]=u16 x, [4..5]=u16 y, [6..9]=u32 seq */
         uint32_t seq = read_le32(data + 6);
         if (seq != 0 && s->last_pointer_seq != 0 && (int32_t)(seq - s->last_pointer_seq) <= 0) {
             return;
@@ -264,7 +247,6 @@ static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size
         return;
     }
     if ((op == 0x02 || op == 0x03) && len == 11 && in) {
-        /* BIN_MOUSE_DOWN / UP: [0]=2/3, [1]=mods, [2]=button, [3..4]=u16 x, [5..6]=u16 y, [7..10]=u32 seq */
         uint8_t button = data[2];
         double nx = (double)read_le16(data + 3) / 65535.0;
         double ny = (double)read_le16(data + 5) / 65535.0;
@@ -274,7 +256,6 @@ static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size
         return;
     }
     if (op == 0x04 && len == 15 && in) {
-        /* BIN_WHEEL: [0]=4, [1]=mods, [2]=flags, [3..4]=u16 x, [5..6]=u16 y, [7..10]=f32 dx, [11..14]=f32 dy */
         uint8_t flags = data[2];
         if (flags & 0x02) {
             double nx = (double)read_le16(data + 3) / 65535.0;
@@ -287,7 +268,6 @@ static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size
         return;
     }
     if ((op == 0x05 || op == 0x06) && len >= 5 && in) {
-        /* BIN_KEY_DOWN / UP: [0]=5/6, [1]=mods, [2]=repeat, [3]=code_len, [4..]=code */
         uint8_t mods = data[1];
         uint8_t code_len = data[3];
         if ((size_t)4 + code_len <= len) {
@@ -298,8 +278,40 @@ static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size
         }
         return;
     }
+    if (op == 0x07 && len >= 3 && in) {
+        uint16_t byte_len = read_le16(data + 1);
+        if (byte_len > 0 && (size_t)3 + byte_len <= len) {
+            char stack_buf[512];
+            char *buf = stack_buf;
+            if ((size_t)byte_len >= sizeof(stack_buf)) {
+                buf = (char *)malloc((size_t)byte_len + 1u);
+                if (!buf) return;
+            }
+            size_t out_len = 0;
+            for (size_t i = 0; i < (size_t)byte_len; i++) {
+                if (data[3 + i] != 0) buf[out_len++] = (char)data[3 + i];
+            }
+            buf[out_len] = '\0';
+            if (out_len > 0) tr_input_text(in, buf);
+            if (buf != stack_buf) free(buf);
+        }
+        return;
+    }
+    if (op == 0x08 && len == 11 && in) {
+        uint8_t phase_raw = data[1];
+        if (phase_raw > 2) return;
+        tr_magnify_phase_t phase = (phase_raw == 0) ? TR_MAGNIFY_BEGIN
+                                 : (phase_raw == 1) ? TR_MAGNIFY_CHANGE
+                                                    : TR_MAGNIFY_END;
+        bool has_pos = (data[2] & 0x01u) != 0;
+        double nx = has_pos ? (double)read_le16(data + 3) / 65535.0 : 0.5;
+        double ny = has_pos ? (double)read_le16(data + 5) / 65535.0 : 0.5;
+        float amount_f = read_le_f32(data + 7);
+        double amount = isfinite(amount_f) ? (double)amount_f : 0.0;
+        tr_input_magnify(in, phase, has_pos, nx, ny, amount);
+        return;
+    }
 
-    /* Plain text control messages */
     if (len == 16 && memcmp(data, "request-keyframe", 16) == 0) {
         atomic_store(&s->force_idr, true);
         pthread_mutex_lock(&s->media_mu);
@@ -310,11 +322,10 @@ static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size
     if (len == 11 && memcmp(data, "video-ready", 11) == 0) {
         return;
     }
+}
 
-    /* JSON control / input payload */
-    if (data[0] == '{') {
-        handle_json_input(s, (const char *)data, len);
-    }
+static void on_rtc_datachannel_message(void *userdata, const uint8_t *data, size_t len) {
+    tr_host_media_on_datachannel_message((tr_session_t *)userdata, data, len);
 }
 
 tailrtc_t *tr_host_create_rtc(tr_session_t *s) {
@@ -354,6 +365,9 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
         tr_audio_stop(s->audio);
         tr_audio_destroy(s->audio);
         s->audio = NULL;
+    }
+    if (s->input) {
+        tr_input_set_portal_session(s->input, NULL);
     }
     pthread_mutex_lock(&s->media_mu);
     tr_capture_t *cap = s->cap;

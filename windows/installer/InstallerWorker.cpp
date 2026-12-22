@@ -4,6 +4,8 @@
 #include "WinFs.h"
 #include <windows.h>
 #include <shellapi.h>
+#include <userenv.h>
+#include <wtsapi32.h>
 #include <cwchar>
 #include <string_view>
 
@@ -31,6 +33,50 @@ std::wstring quoteWin32Arg(const std::wstring &arg) {
     }
     out.push_back(L'"');
     return out;
+}
+
+bool isRunningAsSystem() {
+    SID_IDENTIFIER_AUTHORITY ntAuth = SECURITY_NT_AUTHORITY;
+    PSID sysSid = nullptr;
+    if (!AllocateAndInitializeSid(&ntAuth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &sysSid))
+        return false;
+    BOOL isMember = FALSE;
+    CheckTokenMembership(nullptr, sysSid, &isMember);
+    FreeSid(sysSid);
+    if (isMember != FALSE) return true;
+    DWORD sessionId = 0;
+    return ProcessIdToSessionId(GetCurrentProcessId(), &sessionId) && sessionId == 0;
+}
+
+bool launchTrayInActiveUserSession(const std::wstring &app, const std::wstring &installDir, bool openPanel) {
+    DWORD sessionId = WTSGetActiveConsoleSessionId();
+    if (sessionId == 0xFFFFFFFF) return false;
+    HANDLE userToken = nullptr;
+    if (!WTSQueryUserToken(sessionId, &userToken)) return false;
+
+    LPVOID envBlock = nullptr;
+    const BOOL hasEnv = CreateEnvironmentBlock(&envBlock, userToken, FALSE);
+
+    std::wstring cmd = quoteWin32Arg(app);
+    if (!openPanel) cmd += L" --tray";
+    wchar_t desktop[] = L"winsta0\\default";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.lpDesktop = desktop;
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
+    PROCESS_INFORMATION pi{};
+    const DWORD flags = hasEnv ? CREATE_UNICODE_ENVIRONMENT : 0;
+    const BOOL ok = CreateProcessAsUserW(
+        userToken, app.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+        flags, hasEnv ? envBlock : nullptr, installDir.c_str(), &si, &pi);
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    if (hasEnv && envBlock) DestroyEnvironmentBlock(envBlock);
+    CloseHandle(userToken);
+    return ok != FALSE;
 }
 
 } // namespace
@@ -130,9 +176,14 @@ std::optional<int> runInstallerWorkerOrSilent(const InstallerLaunchArgs &args, c
                                  : performInstall(installDir, installSvc, false, err, &code);
         if (ok && !args.uninstall) {
             auto app = tv::fs::join(installDir, L"TailRemote.exe");
-            if (tv::fs::exists(app))
-                ShellExecuteW(nullptr, L"open", app.c_str(), args.openPanelAfterSilent ? nullptr : L"--tray",
-                              installDir.c_str(), SW_SHOWNORMAL);
+            if (tv::fs::exists(app)) {
+                if (isRunningAsSystem()) {
+                    launchTrayInActiveUserSession(app, installDir, args.openPanelAfterSilent);
+                } else {
+                    ShellExecuteW(nullptr, L"open", app.c_str(), args.openPanelAfterSilent ? nullptr : L"--tray",
+                                  installDir.c_str(), SW_SHOWNORMAL);
+                }
+            }
         }
         return ok ? 0 : static_cast<int>(code ? code : 1u);
     }

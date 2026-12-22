@@ -9,6 +9,7 @@ const ASSET_CONTENT_TYPES = {
   '.exe': 'application/vnd.microsoft.portable-executable',
   '.zip': 'application/zip',
   '.dmg': 'application/x-apple-diskimage',
+  '.deb': 'application/vnd.debian.binary-package',
   '.zst': 'application/zstd',
   '.txt': 'text/plain; charset=utf-8',
   '.yml': 'application/yaml',

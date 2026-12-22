@@ -4,7 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include "Json.h"
+#include <string>
 
 namespace tv {
 namespace {
@@ -14,15 +14,15 @@ constexpr uint8_t kHangulSlot = 0x7Fu;
 constexpr uint8_t kHanjaSlot = 0xFFu;
 constexpr double kMagnifyWheelScale = 600.0;
 
-bool syncDesktop(bool force = false) {
+void syncDesktop(bool force = false) {
     thread_local auto lastSync = std::chrono::steady_clock::time_point{};
     const auto now = std::chrono::steady_clock::now();
     if (!force && lastSync.time_since_epoch().count() != 0 &&
         now - lastSync < std::chrono::milliseconds(500)) {
-        return false;
+        return;
     }
     lastSync = now;
-    return syncThreadInputDesktop();
+    syncThreadInputDesktop();
 }
 
 // Encodes an IBM PC AT Set-1 physical scan code in 1 byte (0 = unmapped):
@@ -206,20 +206,20 @@ void Input::handleWheel(double dxRaw, double dyRaw) {
     if (dy) mouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(dy));
     if (dx) mouse(MOUSEEVENTF_HWHEEL, 0, 0, static_cast<DWORD>(dx));
 }
-void Input::handleMagnify(std::string_view phase, bool hasPos, double x, double y, double amount) {
-    if (phase == "end") {
+void Input::handleMagnify(uint8_t phase, bool hasPos, double x, double y, double amount) {
+    if (phase == 2) {
         releaseMagnifyCtrl();
         magnifyActive_ = false;
         magnifyAccum_ = 0.0;
         return;
     }
-    if (phase != "begin" && phase != "change") return;
+    if (phase != 0 && phase != 1) return;
     if (hasPos && std::isfinite(x) && std::isfinite(y)) {
         mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             normCoord(x, bounds_.left, bounds_.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
             normCoord(y, bounds_.top, bounds_.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN));
     }
-    if (phase == "begin") {
+    if (phase == 0) {
         magnifyAccum_ = 0.0;
     }
     magnifyActive_ = true;
@@ -233,72 +233,12 @@ void Input::handleMagnify(std::string_view phase, bool hasPos, double x, double 
         if (delta) mouse(MOUSEEVENTF_WHEEL, 0, 0, static_cast<DWORD>(delta));
     }
 }
-// 将归一化触点坐标映射为物理屏幕像素并注入 Windows 原生触屏事件
-void Input::handleTouch(uint8_t phase, double xNorm, double yNorm) {
-    if (phase > 3) return;
-    const double cx = std::isfinite(xNorm) ? std::clamp(xNorm, 0.0, 1.0) : 0.0;
-    const double cy = std::isfinite(yNorm) ? std::clamp(yNorm, 0.0, 1.0) : 0.0;
-    const LONG px = bounds_.left + static_cast<LONG>(std::lround(cx * static_cast<double>(std::max<LONG>(0, bounds_.right - bounds_.left - 1))));
-    const LONG py = bounds_.top + static_cast<LONG>(std::lround(cy * static_cast<double>(std::max<LONG>(0, bounds_.bottom - bounds_.top - 1))));
-
-    auto inject = [&](POINT pt, POINTER_FLAGS flags, bool allowRecreate) {
-        if (sink_) return;
-        if (!touchDevice_) {
-            touchDevice_ = CreateSyntheticPointerDevice(PT_TOUCH, 2, POINTER_FEEDBACK_DEFAULT);
-            if (!touchDevice_) return;
-        }
-        POINTER_TYPE_INFO pti{};
-        pti.type = PT_TOUCH;
-        auto& contact = pti.touchInfo;
-        contact.pointerInfo.pointerType = PT_TOUCH;
-        contact.pointerInfo.pointerId = 0;
-        contact.pointerInfo.ptPixelLocation = pt;
-        contact.pointerInfo.pointerFlags = flags;
-        contact.touchFlags = TOUCH_FLAG_NONE;
-        contact.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
-        contact.orientation = 90;
-        contact.pressure = 32000;
-        contact.rcContact = {pt.x - 2, pt.y - 2, pt.x + 2, pt.y + 2};
-        if (!InjectSyntheticPointerInput(touchDevice_, &pti, 1) && allowRecreate) {
-            syncDesktop(true);
-            DestroySyntheticPointerDevice(touchDevice_);
-            touchDevice_ = CreateSyntheticPointerDevice(PT_TOUCH, 2, POINTER_FEEDBACK_DEFAULT);
-            if (touchDevice_) InjectSyntheticPointerInput(touchDevice_, &pti, 1);
-        }
-    };
-
-    if (phase == 0) { // down
-        if (touchDown_) {
-            inject(lastTouchPx_, POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false);
-        }
-        lastTouchPx_ = {px, py};
-        touchDown_ = true;
-        inject(lastTouchPx_, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, true);
-    } else if (phase == 1) { // move / keep-alive
-        if (!touchDown_) return;
-        lastTouchPx_ = {px, py};
-        inject(lastTouchPx_, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, false);
-    } else if (phase == 2) { // up
-        if (!touchDown_) return;
-        lastTouchPx_ = {px, py};
-        touchDown_ = false;
-        inject(lastTouchPx_, POINTER_FLAG_UP, false);
-    } else { // cancel
-        if (!touchDown_) return;
-        touchDown_ = false;
-        inject(lastTouchPx_, POINTER_FLAG_UP | POINTER_FLAG_CANCELED, false);
-    }
-}
 void Input::receiveBinary(const uint8_t* data, size_t len) {
     if (!data || len == 0) return;
     const uint8_t tag = data[0];
     std::lock_guard lock(mutex_);
     if (closed_) return;
-    if (!sink_ && syncDesktop() && touchDevice_) {
-        DestroySyntheticPointerDevice(touchDevice_);
-        touchDevice_ = nullptr;
-        touchDown_ = false;
-    }
+    if (!sink_) syncDesktop();
     switch (tag) {
     case 0x01: { // mousemove: type(u8=1), mods(u8), x(u16), y(u16), seq(u32)
         if (len != 10) return;
@@ -360,91 +300,46 @@ void Input::receiveBinary(const uint8_t* data, size_t len) {
         handleKey(code, tag == 0x05);
         break;
     }
-    case 0x07: { // touch: type(u8=7), phase(u8: 0=down,1=move,2=up,3=cancel), x(u16), y(u16)
-        if (len != 6) return;
+    case 0x07: { // text: type(u8=7), byteLen(u16le), utf8(text)
+        if (len < 3) return;
+        const uint16_t byteLen = readLE16(data + 1);
+        if (byteLen == 0 || len < static_cast<size_t>(3u + byteLen)) return;
+        const char* textPtr = reinterpret_cast<const char*>(data + 3);
+        const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, textPtr, static_cast<int>(byteLen), nullptr, 0);
+        if (size <= 0) return;
+        std::wstring chars(static_cast<size_t>(size), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, textPtr, static_cast<int>(byteLen), chars.data(), size) <= 0) return;
+        for (wchar_t c : chars) {
+            INPUT pair[2]{};
+            for (auto& event : pair) {
+                event.type = INPUT_KEYBOARD;
+                event.ki.wScan = c;
+                event.ki.dwFlags = KEYEVENTF_UNICODE;
+            }
+            pair[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+            sendInputs(2, pair);
+        }
+        break;
+    }
+    case 0x08: { // magnify: type(u8=8), phase(u8), flags(u8: bit0=hasPos), x(u16le), y(u16le), amount(f32le)
+        if (len != 11) return;
         const uint8_t phase = data[1];
-        const uint16_t xRaw = readLE16(data + 2);
-        const uint16_t yRaw = readLE16(data + 4);
-        handleTouch(phase, static_cast<double>(xRaw) / 65535.0, static_cast<double>(yRaw) / 65535.0);
+        const bool hasPos = (data[2] & 0x01u) != 0;
+        const uint16_t xRaw = readLE16(data + 3);
+        const uint16_t yRaw = readLE16(data + 5);
+        const float amount = readLEFloat(data + 7);
+        if (!std::isfinite(amount)) return;
+        handleMagnify(phase, hasPos,
+            static_cast<double>(xRaw) / 65535.0,
+            static_cast<double>(yRaw) / 65535.0,
+            static_cast<double>(amount));
         break;
     }
     default:
         break;
     }
 }
-void Input::receive(std::string_view message) {
-    if (message.size() > 8192) return;
-    auto doc = JsonDoc::parse(message);
-    auto e = doc.root();
-    if (!e.isObject()) return;
-    std::lock_guard lock(mutex_);
-    if (closed_) return;
-    if (!sink_ && syncDesktop() && touchDevice_) {
-        DestroySyntheticPointerDevice(touchDevice_);
-        touchDevice_ = nullptr;
-        touchDown_ = false;
-    }
-    auto type = e.str("type");
-    auto action = e.str("action");
-    if (type == "key") {
-        if (action == "down" || action == "up") {
-            handleKey(e.str("code"), action == "down");
-        }
-    } else if (type == "text") {
-        auto text = e.str("text");
-        int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), int(text.size()), nullptr, 0);
-        std::wstring chars(size, L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, text.data(), int(text.size()), chars.data(), size);
-        for (auto c : chars) {
-            INPUT pair[2]{};
-            for (auto& event : pair) { event.type = INPUT_KEYBOARD; event.ki.wScan = c; event.ki.dwFlags = KEYEVENTF_UNICODE; }
-            pair[1].ki.dwFlags |= KEYEVENTF_KEYUP;
-            sendInputs(2, pair);
-        }
-    } else if (type == "pointer" || type == "wheel") {
-        auto xv = e["x"], yv = e["y"];
-        if (!xv.isNum() || !yv.isNum()) return;
-        int64_t button = 0;
-        if (type == "pointer") {
-            if (action == "down" || action == "up") {
-                button = e.i64("button", 0);
-                if (button < 0 || button >= static_cast<int64_t>(kMouseButtonCount)) return;
-            }
-            const int64_t rawSeq = e.i64("seq", 0);
-            const uint32_t seq = rawSeq > 0 ? static_cast<uint32_t>(rawSeq) : 0;
-            if (seq != 0) {
-                if (action == "move" && hasPointerSeq_ && static_cast<int32_t>(seq - lastPointerSeq_) <= 0) return;
-                if (!hasPointerSeq_ || static_cast<int32_t>(seq - lastPointerSeq_) > 0) {
-                    lastPointerSeq_ = seq;
-                    hasPointerSeq_ = true;
-                }
-            }
-        }
-        mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            normCoord(xv.num(), bounds_.left, bounds_.right, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
-            normCoord(yv.num(), bounds_.top, bounds_.bottom, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN));
-        if (type == "wheel") {
-            handleWheel(e.num("dx", 0.), e.num("dy", 0.));
-        } else if (action == "down" || action == "up") {
-            mouseButton(static_cast<uint8_t>(button), action == "down");
-        }
-    } else if (type == "magnify") {
-        auto xv = e["x"], yv = e["y"];
-        const bool hasPos = xv.isNum() && yv.isNum();
-        handleMagnify(e.str("phase"), hasPos, hasPos ? xv.num() : 0.0, hasPos ? yv.num() : 0.0, e.num("amount", 0.0));
-    } else if (type == "touch") {
-        uint8_t phase = 255;
-        if (action == "down") phase = 0;
-        else if (action == "move") phase = 1;
-        else if (action == "up") phase = 2;
-        else if (action == "cancel") phase = 3;
-        if (phase <= 3) handleTouch(phase, e.num("x", 0.5), e.num("y", 0.5));
-    }
-}
 void Input::releaseLocked() {
-    if (touchDown_) {
-        handleTouch(3, 0.0, 0.0);
-    }
     for (unsigned w = 0; w < 4; ++w) {
         uint64_t bits = keys_[w];
         keys_[w] = 0;
@@ -470,9 +365,5 @@ void Input::close() {
     std::lock_guard lock(mutex_);
     closed_ = true;
     releaseLocked();
-    if (touchDevice_) {
-        DestroySyntheticPointerDevice(touchDevice_);
-        touchDevice_ = nullptr;
-    }
 }
 }

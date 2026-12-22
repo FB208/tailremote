@@ -88,6 +88,7 @@ size_t tr_wol_cache_load(tr_wol_cached_peer_t *out, size_t cap) {
         snprintf(entry.id, sizeof(entry.id), "%s", tr_jv_str(tr_jv_get(it, "id"), ""));
         snprintf(entry.dns, sizeof(entry.dns), "%s", tr_jv_str(tr_jv_get(it, "dns"), ""));
         snprintf(entry.name, sizeof(entry.name), "%s", tr_jv_str(tr_jv_get(it, "name"), ""));
+        snprintf(entry.host_name, sizeof(entry.host_name), "%s", tr_jv_str(tr_jv_get(it, "hostName"), ""));
         snprintf(entry.device_type, sizeof(entry.device_type), "%s",
                  tr_jv_str(tr_jv_get(it, "deviceType"), "desktop"));
         entry.updated_at = tr_jv_i64(tr_jv_get(it, "updatedAt"), 0);
@@ -132,6 +133,9 @@ static bool wol_cache_save_unlocked(const char *path,
         tr_jb_kv_str(&jb, "id", entries[i].id);
         tr_jb_kv_str(&jb, "dns", entries[i].dns);
         tr_jb_kv_str(&jb, "name", entries[i].name);
+        if (entries[i].host_name[0]) {
+            tr_jb_kv_str(&jb, "hostName", entries[i].host_name);
+        }
         tr_jb_kv_str(&jb, "deviceType",
                      entries[i].device_type[0] ? entries[i].device_type : "desktop");
         if (entries[i].updated_at > 0) {

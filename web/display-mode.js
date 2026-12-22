@@ -101,12 +101,22 @@ export function resolveOfferMaxSize(touchViewer, display = null, dataSaver = fal
       ? { maxWidth: shortCap, maxHeight: longCap }
       : { maxWidth: longCap, maxHeight: shortCap };
   }
-  const dpr = (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1;
-  const rawW = Math.floor(Math.round((typeof screen !== 'undefined' ? screen?.width || 0 : 0) * dpr) / 2) * 2;
-  const rawH = Math.floor(Math.round((typeof screen !== 'undefined' ? screen?.height || 0 : 0) * dpr) / 2) * 2;
+  const scr = typeof screen !== 'undefined' ? screen : null;
+  const win = typeof window !== 'undefined' ? window : null;
+  const dpr = win?.devicePixelRatio || 1;
+  const cssW = Math.max(scr?.width || 0, win?.innerWidth || 0);
+  const cssH = Math.max(scr?.height || 0, win?.innerHeight || 0);
+  const rawW = Math.floor(Math.round(cssW * dpr) / 2) * 2;
+  const rawH = Math.floor(Math.round(cssH * dpr) / 2) * 2;
   return Number.isFinite(rawW) && Number.isFinite(rawH) && rawW >= 320 && rawH >= 320
     ? { maxWidth: rawW, maxHeight: rawH }
     : null;
+}
+
+export function sameOfferMaxSize(a, b) {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.maxWidth === b.maxWidth && a.maxHeight === b.maxHeight;
 }
 
 export function displayModeControls(content, id, onChange, initialHost) {

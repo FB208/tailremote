@@ -202,29 +202,69 @@ static bool rect_contains(tr_rect_t r, double x, double y) {
     return x >= r.x && x <= (r.x + r.w) && y >= r.y && y <= (r.y + r.h);
 }
 
+int tr_panel_compute_shadow_pad(bool compositor_sized, bool server_decorations, bool is_omarchy_hypr) {
+    if (compositor_sized || server_decorations || is_omarchy_hypr) return 0;
+    return TR_SHADOW_PAD;
+}
+
+void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h) {
+    int w = TR_PANEL_DEFAULT_W;
+    int share_h = TR_QR_SIZE + 2 * TR_CARD_PAD;
+    if (st && st->share_tab == TR_TAB_DIRECT) {
+        share_h = st->direct_enabled ? (67 + TR_CARD_PAD + TR_QR_SIZE + TR_CARD_PAD) : 72;
+    }
+    int peers_y = 80 + share_h + 18 + 24;
+    int peers_h = 72;
+    if (st && st->peer_count > 0) {
+        size_t rows = st->peer_count;
+        if (rows > 16) rows = 16;
+        peers_h = (int)rows * TR_PEER_ROW_H + 2 * TR_PEERS_PAD_Y;
+    }
+    int h = peers_y + peers_h + 14 + TR_FOOTER_H;
+    if (h < TR_PANEL_MIN_H) h = TR_PANEL_MIN_H;
+    if (h > TR_PANEL_MAX_H) h = TR_PANEL_MAX_H;
+    if (out_w) *out_w = w;
+    if (out_h) *out_h = h;
+}
+
 void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout_t *l) {
     memset(l, 0, sizeof(*l));
     l->width = w;
     l->height = h;
 
+    double content_w = (w > TR_PANEL_MAX_W) ? (double)TR_PANEL_MAX_W : (double)w;
+    double content_h = (h > TR_PANEL_MAX_H) ? (double)TR_PANEL_MAX_H : (double)h;
+    double ox = floor(((double)w - content_w) * 0.5);
+    double oy = floor(((double)h - content_h) * 0.5);
+    if (ox < 0.0) ox = 0.0;
+    if (oy < 0.0) oy = 0.0;
+    l->content_x = ox;
+    l->content_y = oy;
+    l->content_w = content_w;
+    l->content_h = content_h;
+
     double m = (double)TR_OUTER_MARGIN;
-    double cw = (double)w - 2.0 * m;
+    double cw = content_w - 2.0 * m;
 
     /* 1. Fixed Header (46px): Left status pill | Center segmented tabs | Right close button */
-    l->header = (tr_rect_t){ 0.0, 0.0, (double)w, (double)TR_HEADER_H };
+    l->header = (tr_rect_t){ ox, oy, content_w, (double)TR_HEADER_H };
     double seg_w = 184.0;
     double seg_h = 26.0;
-    double seg_x = floor(((double)w - seg_w) * 0.5);
-    double seg_y = 10.0;
+    double seg_x = ox + floor((content_w - seg_w) * 0.5);
+    double seg_y = oy + 10.0;
     l->seg_track = (tr_rect_t){ seg_x, seg_y, seg_w, seg_h };
     l->tab_tailscale = (tr_rect_t){ seg_x + 2.0, seg_y + 2.0, 89.0, seg_h - 4.0 };
     l->tab_direct = (tr_rect_t){ seg_x + 93.0, seg_y + 2.0, 89.0, seg_h - 4.0 };
 
-    l->close_btn = (tr_rect_t){ (double)w - m - 26.0, 10.0, 26.0, 26.0 };
+    if (st && st->server_decorations) {
+        l->close_btn = (tr_rect_t){ 0.0, 0.0, 0.0, 0.0 };
+    } else {
+        l->close_btn = (tr_rect_t){ ox + content_w - m - 26.0, oy + 10.0, 26.0, 26.0 };
+    }
 
     /* 2. Share Section */
-    l->share_title_y = 54.0;
-    double share_y = 80.0;
+    l->share_title_y = oy + 54.0;
+    double share_y = oy + 80.0;
     double pad = (double)TR_CARD_PAD;
     double qr_sz = (double)TR_QR_SIZE;
     double share_h = qr_sz + 2.0 * pad; /* 120px: exact 16px top/bottom/right around 88px QR */
@@ -232,7 +272,7 @@ void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout
         /* Divider at y + 66.5 (bottom 67.0); QR zone below has exact 16px top/bottom/right around 88px QR */
         share_h = st->direct_enabled ? (67.0 + pad + qr_sz + pad) : 72.0;
     }
-    l->share_card = (tr_rect_t){ m, share_y, cw, share_h };
+    l->share_card = (tr_rect_t){ ox + m, share_y, cw, share_h };
 
     /* Tailscale Share Card controls */
     l->qr_badge = (tr_rect_t){
@@ -285,25 +325,25 @@ void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout
     };
 
     /* 3. Footer Bar (bottom 44px) */
-    l->footer = (tr_rect_t){ 0.0, (double)h - (double)TR_FOOTER_H, (double)w, (double)TR_FOOTER_H };
+    l->footer = (tr_rect_t){ ox, oy + content_h - (double)TR_FOOTER_H, content_w, (double)TR_FOOTER_H };
 
     /* 4. My Devices Section */
     l->peers_title_y = l->share_card.y + l->share_card.h + 18.0;
     double peers_y = l->peers_title_y + 24.0;
     double peers_h = l->footer.y - 14.0 - peers_y;
     if (peers_h < 72.0) peers_h = 72.0;
-    l->peers_card = (tr_rect_t){ m, peers_y, cw, peers_h };
+    l->peers_card = (tr_rect_t){ ox + m, peers_y, cw, peers_h };
 
     /* 5. Footer controls: Left version or update pill | Right Launch at Login checkbox */
     bool has_update = (st && st->update_available && st->update_latest[0]);
     l->footer_version = (tr_rect_t){
-        has_update ? m : (m - 6.0),
+        ox + (has_update ? m : (m - 6.0)),
         l->footer.y + ((double)TR_FOOTER_H - 24.0) * 0.5,
-        has_update ? 132.0 : 88.0, 24.0
+        88.0, 24.0
     };
     double login_w = 114.0;
     l->launch_login_hit = (tr_rect_t){
-        (double)w - m - login_w,
+        ox + content_w - m - login_w,
         l->footer.y + ((double)TR_FOOTER_H - 24.0) * 0.5,
         login_w, 24.0
     };
@@ -312,6 +352,25 @@ void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout
         l->footer.y + ((double)TR_FOOTER_H - 15.0) * 0.5,
         15.0, 15.0
     };
+
+    if (st && st->update_sheet_open) {
+        double sw = content_w - 48.0;
+        if (sw > 344.0) sw = 344.0;
+        if (sw < 280.0) sw = 280.0;
+        double sh = 244.0;
+        if (sh > content_h - 64.0) sh = content_h - 64.0;
+        double sx = floor(ox + (content_w - sw) * 0.5);
+        double sy = floor(oy + (content_h - sh) * 0.5);
+        l->update_sheet_card = (tr_rect_t){ sx, sy, sw, sh };
+
+        double pad_s = 18.0;
+        double btn_h = 32.0;
+        double now_w = 122.0;
+        double later_w = 84.0;
+        double btn_y = sy + sh - pad_s - btn_h;
+        l->update_sheet_now_btn = (tr_rect_t){ sx + sw - pad_s - now_w, btn_y, now_w, btn_h };
+        l->update_sheet_later_btn = (tr_rect_t){ l->update_sheet_now_btn.x - 10.0 - later_w, btn_y, later_w, btn_h };
+    }
 }
 
 tr_rect_t tr_panel_peer_row_rect(const tr_layout_t *l, size_t idx, double scroll_y) {
@@ -354,7 +413,28 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                            double scroll_y, double x, double y) {
     tr_hit_t h = { TR_HIT_NONE, -1 };
 
-    if (rect_contains(l->close_btn, x, y)) {
+    if (x < 0.0 || y < 0.0 || x > (double)l->width || y > (double)l->height) {
+        return h;
+    }
+
+    if (st->update_sheet_open) {
+        if (rect_contains(l->update_sheet_now_btn, x, y)) {
+            h.kind = TR_HIT_UPDATE_SHEET_NOW;
+            return h;
+        }
+        if (rect_contains(l->update_sheet_later_btn, x, y)) {
+            h.kind = TR_HIT_UPDATE_SHEET_LATER;
+            return h;
+        }
+        if (rect_contains(l->update_sheet_card, x, y)) {
+            h.kind = TR_HIT_UPDATE_SHEET_CARD;
+            return h;
+        }
+        h.kind = TR_HIT_UPDATE_SHEET_BACKDROP;
+        return h;
+    }
+
+    if (!st->server_decorations && l->close_btn.w > 0.0 && rect_contains(l->close_btn, x, y)) {
         h.kind = TR_HIT_CLOSE_BTN;
         return h;
     }
@@ -366,7 +446,7 @@ tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
         h.kind = TR_HIT_TAB_DIRECT;
         return h;
     }
-    if (rect_contains(l->header, x, y)) {
+    if (!st->server_decorations && rect_contains(l->header, x, y)) {
         h.kind = TR_HIT_HEADER_DRAG;
         return h;
     }

@@ -256,7 +256,10 @@ extension HostHTTPServerTests {
     }
 
     func testHTTPTransferPacerConcurrentMultiConnectionStress() async throws {
-        let pacer = HTTPTransferPacer()
+        let clockOffset = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+        let pacer = HTTPTransferPacer(nowNs: {
+            DispatchTime.now().uptimeNanoseconds &+ clockOffset.withLock { $0 }
+        })
         let directory = uploads!
         let downloadURL = root.appendingPathComponent("stress-download.bin")
         try await withServer(
@@ -282,9 +285,10 @@ extension HostHTTPServerTests {
             let toggleTask = Task {
                 pacer.sessionStarted()
                 pacer.noteCongestion()
-                try? await Task.sleep(for: .milliseconds(550))
+                try? await Task.sleep(for: .milliseconds(60))
+                clockOffset.withLock { $0 += HTTPTransferPacer.decreaseCooldownNs }
                 pacer.noteCongestion() // halves to 1 MB/s
-                try? await Task.sleep(for: .milliseconds(450))
+                try? await Task.sleep(for: .milliseconds(60))
                 pacer.sessionEnded()   // releases to unlimited
             }
 

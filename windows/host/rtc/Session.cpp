@@ -1,5 +1,4 @@
 #include "Session.h"
-#include "Json.h"
 #include "media/TimerResolution.h"
 #include "Service.h"
 #include "TailHTTP.h"
@@ -156,47 +155,40 @@ void Session::onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len) 
     auto* self = static_cast<Session*>(ud);
     if (!data || len == 0 || self->closed_.load(std::memory_order_acquire)) return;
     self->peerEventCount_.fetch_add(1, std::memory_order_relaxed);
-    if (data[0] != '{') {
-        if (data[0] >= 0x01 && data[0] <= 0x07) {
-            self->input_.receiveBinary(data, len);
-            return;
-        }
-        std::string_view msg(reinterpret_cast<const char*>(data), len);
-        if (msg == "request-keyframe") {
-            const uint64_t now = GetTickCount64();
-            uint64_t prev = self->lastKeyframeReqMs_.load(std::memory_order_relaxed);
-            while (prev == 0 || (now >= prev && (now - prev) >= 300ULL)) {
-                const uint64_t next = now == 0 ? 1ULL : now;
-                if (self->lastKeyframeReqMs_.compare_exchange_weak(
-                        prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                    self->stats->forceKeyFrame.store(true, std::memory_order_release);
-                    break;
-                }
-            }
-            return;
-        }
+    if (data[0] >= 0x01 && data[0] <= 0x08) {
+        self->input_.receiveBinary(data, len);
         return;
     }
     std::string_view msg(reinterpret_cast<const char*>(data), len);
-    if (msg.find("\"sas\"") != std::string_view::npos) {
-        if (auto doc = JsonDoc::parse(msg); doc && doc["type"].str() == "sas") {
-            const uint64_t now = GetTickCount64();
-            uint64_t prev = self->lastSasReqMs_.load(std::memory_order_relaxed);
-            while (prev == 0 || (now >= prev && (now - prev) >= 500ULL)) {
-                const uint64_t next = now == 0 ? 1ULL : now;
-                if (self->lastSasReqMs_.compare_exchange_weak(
-                        prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                    self->input_.release();
-                    const bool ok = triggerRemoteSas();
-                    self->sendMessage(ok ? R"({"type":"sas-result","ok":true})"
-                                         : R"({"type":"sas-result","ok":false})");
-                    break;
-                }
+    if (msg == "request-keyframe") {
+        const uint64_t now = GetTickCount64();
+        uint64_t prev = self->lastKeyframeReqMs_.load(std::memory_order_relaxed);
+        while (prev == 0 || (now >= prev && (now - prev) >= 300ULL)) {
+            const uint64_t next = now == 0 ? 1ULL : now;
+            if (self->lastKeyframeReqMs_.compare_exchange_weak(
+                    prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                self->stats->forceKeyFrame.store(true, std::memory_order_release);
+                break;
             }
-            return;
         }
+        return;
     }
-    self->input_.receive(msg);
+    if (msg == "sas") {
+        const uint64_t now = GetTickCount64();
+        uint64_t prev = self->lastSasReqMs_.load(std::memory_order_relaxed);
+        while (prev == 0 || (now >= prev && (now - prev) >= 500ULL)) {
+            const uint64_t next = now == 0 ? 1ULL : now;
+            if (self->lastSasReqMs_.compare_exchange_weak(
+                    prev, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                self->input_.release();
+                const bool ok = triggerRemoteSas();
+                const uint8_t frame[2] = {0x14u, ok ? uint8_t{1} : uint8_t{0}};
+                self->sendBinary(frame, sizeof(frame));
+                break;
+            }
+        }
+        return;
+    }
 }
 
 void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, CaptureFitPolicy fitPolicy, bool hdr) {
@@ -225,11 +217,17 @@ void Session::startVideoLocked(VideoCodec codec, H264Profile h264Profile, Captur
         [this](RECT b) { input_.setBounds(b); },
         [this] { closeSession(); },
         [this](bool embedded) {
-            sendMessage(embedded ? R"({"type":"cursor-embedded","embedded":true})"
-                                 : R"({"type":"cursor-embedded","embedded":false})");
+            const uint8_t frame[2] = {0x10u, embedded ? uint8_t{1} : uint8_t{0}};
+            sendBinary(frame, sizeof(frame));
         },
         [this](const char* shape) {
-            sendMessage(std::string(R"({"type":"cursor-shape","cursor":")") + shape + R"("})");
+            if (!shape) return;
+            const size_t slen = std::min<size_t>(std::strlen(shape), 255u);
+            std::vector<uint8_t> frame(2u + slen);
+            frame[0] = 0x11u;
+            frame[1] = static_cast<uint8_t>(slen);
+            if (slen > 0) std::memcpy(frame.data() + 2, shape, slen);
+            sendBinary(frame);
         },
         hdr);
     std::lock_guard lock(videoMutex_);
@@ -465,6 +463,15 @@ void Session::displayChanged() {
 void Session::sendMessage(const std::string& text) {
     if (!transport_ || !dcOpen_.load(std::memory_order_acquire)) return;
     tailrtc_send_datachannel(transport_, text.data(), text.size());
+}
+
+void Session::sendBinary(const uint8_t* data, size_t len) {
+    if (!transport_ || !dcOpen_.load(std::memory_order_acquire) || !data || len == 0) return;
+    tailrtc_send_datachannel_binary(transport_, data, len);
+}
+
+void Session::sendBinary(const std::vector<uint8_t>& data) {
+    sendBinary(data.data(), data.size());
 }
 
 bool Session::expired() const {

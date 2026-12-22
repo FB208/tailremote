@@ -2,6 +2,7 @@
 
 #include "tr_input.h"
 #include "input/tr_input_hypr.h"
+#include "input/tr_input_portal.h"
 #include "input/tr_input_xkb.h"
 
 #include <errno.h>
@@ -21,6 +22,7 @@
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
+#include "xdg-output-unstable-v1-client-protocol.h"
 
 enum {
     TR_XKB_MOD_SHIFT = 1u << 0,
@@ -53,7 +55,9 @@ typedef struct tr_input_output {
     uint32_t global_name;
     uint32_t version;
     struct wl_output *output;
+    struct zxdg_output_v1 *xdg_output;
     char name[64];
+    char xdg_name[64];
 } tr_input_output_t;
 
 struct tr_input {
@@ -67,6 +71,7 @@ struct tr_input {
     bool seat_bound;
     bool seat_kbd_added;
     struct wl_compositor *compositor;
+    struct zxdg_output_manager_v1 *xdg_output_mgr;
 
     struct zwlr_virtual_pointer_manager_v1 *vptr_mgr;
     uint32_t vptr_mgr_version;
@@ -98,6 +103,7 @@ struct tr_input {
     bool magnify_synth_ctrl;
     tr_xkb_t xkb;
     tr_input_hypr_t hypr;
+    tr_input_portal_t portal;
 };
 
 extern const struct wl_keyboard_listener tr_input_keyboard_listener;
@@ -111,3 +117,11 @@ int tr_input_upload_xkb_keymap(struct tr_input *in);
 void tr_input_push_modifiers_locked(struct tr_input *in, uint32_t dep, uint32_t lat,
                                     uint32_t lock, uint32_t grp, bool force);
 bool tr_input_set_magnify_ctrl_locked(struct tr_input *in, bool active);
+void tr_input_bind_output_locked(struct tr_input *in, struct wl_registry *registry,
+                                 uint32_t name, uint32_t version);
+void tr_input_bind_xdg_output_mgr_locked(struct tr_input *in, struct wl_registry *registry,
+                                         uint32_t name, uint32_t version);
+void tr_input_remove_output_locked(struct tr_input *in, uint32_t name,
+                                   void (*on_bound_removed)(struct tr_input *));
+tr_input_output_t *tr_input_find_target_output_locked(struct tr_input *in);
+void tr_input_destroy_outputs_locked(struct tr_input *in);

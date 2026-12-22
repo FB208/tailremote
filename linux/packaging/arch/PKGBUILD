@@ -5,13 +5,15 @@ pkgdesc="Pure-C11 remote desktop host for Hyprland, Omarchy & Wayland over Tails
 arch=('x86_64' 'aarch64')
 url="https://github.com/LewisOrton/tailremote"
 license=('AGPL-3.0-only')
-depends=('wayland' 'libpipewire' 'wl-clipboard' 'curl' 'openssl')
+depends=('wayland' 'libpipewire' 'libei' 'wl-clipboard' 'curl' 'openssl')
 makedepends=('cmake' 'ninja' 'gcc' 'pkgconf' 'wayland-protocols' 'python' 'nodejs')
+checkdepends=('x264')
 optdepends=(
     'hyprland: Wayland desktop capture and input integration'
     'libnotify: desktop notifications via notify-send'
     'waybar: Omarchy status bar module'
     'tailscale: Tailnet HTTPS access'
+    'x264: software H.264 encoder fallback'
 )
 install=tailremote.install
 options=('!debug')
@@ -50,9 +52,6 @@ package() {
     install -dm755 "${pkgdir}/usr/share/icons/hicolor/scalable/apps"
     ln -s /usr/share/tailremote/web/icon.svg \
         "${pkgdir}/usr/share/icons/hicolor/scalable/apps/tailremote.svg"
-    install -dm755 "${pkgdir}/usr/share/icons/hicolor/180x180/apps"
-    ln -s /usr/share/tailremote/web/icon-180.png \
-        "${pkgdir}/usr/share/icons/hicolor/180x180/apps/tailremote.png"
     install -dm755 "${pkgdir}/usr/share/licenses/${pkgname}"
     ln -sf /usr/share/licenses/spdx/AGPL-3.0-only.txt \
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"

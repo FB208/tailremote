@@ -458,6 +458,34 @@ void tailrtc_set_bitrate_limits(tailrtc_t *rtc, uint32_t min_bps, uint32_t max_b
     tailrtc_wake_io_thread(rtc);
 }
 
+static int generate_session_answer(const tailrtc_t *rtc,
+                                   const tailrtc_sdp_offer_t *offer,
+                                   int accept_audio,
+                                   int accept_application,
+                                   const char *const *host_ips,
+                                   size_t host_ip_count,
+                                   char *answer_buf,
+                                   size_t answer_cap)
+{
+    tailrtc_sdp_answer_params_t ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.offer = offer;
+    ap.local_ufrag = rtc->local_ufrag;
+    ap.local_pwd = rtc->local_pwd;
+    ap.local_fingerprint = tailrtc_dtls_fingerprint(rtc->dtls);
+    ap.local_is_dtls_server = rtc->local_is_dtls_server;
+    ap.video_ssrc = rtc->video_ssrc;
+    ap.rtx_ssrc = rtc->rtx_ssrc;
+    ap.audio_ssrc = rtc->audio_ssrc;
+    ap.accept_audio = accept_audio;
+    ap.accept_application = accept_application;
+    ap.sdp_version = rtc->sdp_version;
+    ap.local_port = rtc->local_port;
+    ap.host_ips = host_ips;
+    ap.host_ip_count = host_ip_count;
+    return tailrtc_sdp_generate_answer(&ap, answer_buf, answer_cap);
+}
+
 int tailrtc_handle_offer(tailrtc_t *rtc,
                          const char *offer_sdp,
                          const char *const *host_ips,
@@ -540,6 +568,11 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
         atomic_store_explicit(&rtc->audio_enabled, 1, memory_order_release);
     }
 
+    if (rtc->sctp) {
+        tailrtc_sctp_destroy(rtc->sctp);
+        rtc->sctp = NULL;
+    }
+
     if (rtc->offer.has_application) {
         uint32_t max_dc = rtc->offer.max_message_size ? rtc->offer.max_message_size : 65536u;
         if (max_dc > TAILRTC_SCTP_MAX_MSG_SIZE) {
@@ -573,27 +606,21 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
                            rtc->offer.remote_fingerprint,
                            tailrtc_dtls_udp_send_cb,
                            rtc) != 0) {
+        if (rtc->sctp) {
+            tailrtc_sctp_destroy(rtc->sctp);
+            rtc->sctp = NULL;
+        }
         return -4;
     }
 
-    tailrtc_sdp_answer_params_t ap;
-    memset(&ap, 0, sizeof(ap));
-    ap.offer = &rtc->offer;
-    ap.local_ufrag = rtc->local_ufrag;
-    ap.local_pwd = rtc->local_pwd;
-    ap.local_fingerprint = tailrtc_dtls_fingerprint(rtc->dtls);
-    ap.local_is_dtls_server = rtc->local_is_dtls_server;
-    ap.video_ssrc = rtc->video_ssrc;
-    ap.rtx_ssrc = rtc->rtx_ssrc;
-    ap.audio_ssrc = rtc->audio_ssrc;
-    ap.accept_audio = audio_enabled;
-    ap.accept_application = rtc->offer.has_application ? 1 : 0;
-    ap.sdp_version = rtc->sdp_version;
-    ap.local_port = rtc->local_port;
-    ap.host_ips = host_ips;
-    ap.host_ip_count = host_ip_count;
-
-    if (tailrtc_sdp_generate_answer(&ap, answer_buf, answer_cap) != 0) {
+    if (generate_session_answer(rtc, &rtc->offer, audio_enabled,
+                                rtc->offer.has_application ? 1 : 0,
+                                host_ips, host_ip_count,
+                                answer_buf, answer_cap) != 0) {
+        if (rtc->sctp) {
+            tailrtc_sctp_destroy(rtc->sctp);
+            rtc->sctp = NULL;
+        }
         return -5;
     }
 
@@ -667,24 +694,10 @@ int tailrtc_renegotiate_offer(tailrtc_t *rtc,
     rtc->sdp_version++;
 
     int audio_enabled = tailrtc_sdp_audio_send_enabled(&new_offer);
-    tailrtc_sdp_answer_params_t ap;
-    memset(&ap, 0, sizeof(ap));
-    ap.offer = &new_offer;
-    ap.local_ufrag = rtc->local_ufrag;
-    ap.local_pwd = rtc->local_pwd;
-    ap.local_fingerprint = tailrtc_dtls_fingerprint(rtc->dtls);
-    ap.local_is_dtls_server = rtc->local_is_dtls_server;
-    ap.video_ssrc = rtc->video_ssrc;
-    ap.rtx_ssrc = rtc->rtx_ssrc;
-    ap.audio_ssrc = rtc->audio_ssrc;
-    ap.accept_audio = audio_enabled;
-    ap.accept_application = (new_offer.has_application && rtc->sctp != NULL) ? 1 : 0;
-    ap.sdp_version = rtc->sdp_version;
-    ap.local_port = rtc->local_port;
-    ap.host_ips = host_ips;
-    ap.host_ip_count = host_ip_count;
-
-    if (tailrtc_sdp_generate_answer(&ap, answer_buf, answer_cap) != 0) {
+    if (generate_session_answer(rtc, &new_offer, audio_enabled,
+                                (new_offer.has_application && rtc->sctp != NULL) ? 1 : 0,
+                                host_ips, host_ip_count,
+                                answer_buf, answer_cap) != 0) {
         return -5;
     }
 

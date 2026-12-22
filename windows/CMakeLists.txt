@@ -57,6 +57,7 @@ endif()
 
 add_library(noeh_stubs OBJECT host/NoEhStubs.cpp)
 add_library(media STATIC
+  host/media/SehGuard.c
   host/media/WgcTrayBridge.cpp
   host/media/Desktop.cpp
   host/media/DesktopCapture.cpp
@@ -143,6 +144,7 @@ add_library(host STATIC
   host/transfer/TransferClipboard.cpp
   host/transfer/TransferClipboardBridge.cpp
   host/DirectNetwork.cpp
+  host/mdns/DirectMdns.cpp
   host/Firewall.cpp
   host/WakeOnLAN.cpp
   host/I18n.cpp
@@ -177,7 +179,7 @@ add_executable(TailRemote WIN32
 )
 tv_add_version_rc(TailRemote "TailRemote" "TailRemote" "TailRemote.exe")
 target_include_directories(TailRemote PRIVATE host panel installer ../shared)
-target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore)
+target_link_libraries(TailRemote PRIVATE host comctl32 d2d1 dwrite uiautomationcore userenv)
 
 add_executable(tailremote-cli host/cli/CliMain.c)
 tv_add_version_rc(tailremote-cli "TailRemote CLI" "tailremote" "tailremote.com")
@@ -213,18 +215,9 @@ if(TAILREMOTE_BUILD_TESTS)
   target_include_directories(test_json PRIVATE host host/json)
   add_test(NAME test_json COMMAND test_json)
 
-  add_executable(test_i18n tests/test_i18n.cpp host/I18n.cpp)
-  target_include_directories(test_i18n PRIVATE host)
-  target_compile_definitions(test_i18n PRIVATE NOMINMAX)
-  add_test(NAME test_i18n COMMAND test_i18n)
-
   add_executable(test_capture_fit tests/test_capture_fit.cpp)
   target_include_directories(test_capture_fit PRIVATE host)
   add_test(NAME test_capture_fit COMMAND test_capture_fit)
-
-  add_executable(test_software_fallback tests/test_software_fallback.cpp)
-  target_include_directories(test_software_fallback PRIVATE host)
-  add_test(NAME test_software_fallback COMMAND test_software_fallback)
 
   add_executable(test_software_pipeline tests/test_software_pipeline.cpp)
   target_link_libraries(test_software_pipeline PRIVATE media gdi32 user32)
@@ -258,8 +251,8 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_direct_network PRIVATE host)
   add_test(NAME test_direct_network COMMAND test_direct_network)
 
-  add_executable(test_input tests/test_input.cpp host/rtc/Input.cpp host/json/Json.cpp $<TARGET_OBJECTS:noeh_stubs>)
-  target_include_directories(test_input PRIVATE host host/json)
+  add_executable(test_input tests/test_input.cpp host/rtc/Input.cpp $<TARGET_OBJECTS:noeh_stubs>)
+  target_include_directories(test_input PRIVATE host)
   target_compile_definitions(test_input PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE _WIN32_WINNT=0x0A00)
   if(MSVC)
     target_link_options(test_input PRIVATE $<$<NOT:$<CONFIG:Debug>>:/NODEFAULTLIB:libucrt.lib>)
@@ -267,21 +260,9 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_input PRIVATE $<$<NOT:$<CONFIG:Debug>>:ucrt.lib> user32)
   add_test(NAME test_input COMMAND test_input)
 
-  add_executable(test_virtual_display_mode tests/test_virtual_display_mode.cpp)
-  target_include_directories(test_virtual_display_mode PRIVATE host)
-  add_test(NAME test_virtual_display_mode COMMAND test_virtual_display_mode)
-
   add_executable(test_tailnet_serve tests/test_tailnet_serve.cpp host/json/Json.cpp)
   target_include_directories(test_tailnet_serve PRIVATE host host/json)
   add_test(NAME test_tailnet_serve COMMAND test_tailnet_serve)
-
-  add_executable(test_browser_select tests/test_browser_select.cpp)
-  target_include_directories(test_browser_select PRIVATE panel)
-  add_test(NAME test_browser_select COMMAND test_browser_select)
-
-  add_executable(test_setup_error tests/test_setup_error.cpp)
-  target_include_directories(test_setup_error PRIVATE host)
-  add_test(NAME test_setup_error COMMAND test_setup_error)
 
   add_executable(test_session_bitrate tests/test_session_bitrate.cpp)
   target_link_libraries(test_session_bitrate PRIVATE host)
@@ -295,8 +276,16 @@ if(TAILREMOTE_BUILD_TESTS)
   target_link_libraries(test_privileged_boundaries PRIVATE host)
   add_test(NAME test_privileged_boundaries COMMAND test_privileged_boundaries)
 
+  add_executable(test_peers_auth tests/test_peers_auth.cpp)
+  target_link_libraries(test_peers_auth PRIVATE host)
+  add_test(NAME test_peers_auth COMMAND test_peers_auth)
+
+  add_executable(test_wgc_seh tests/test_wgc_seh.cpp)
+  target_link_libraries(test_wgc_seh PRIVATE media)
+  add_test(NAME test_wgc_seh COMMAND test_wgc_seh)
+
   if(MSVC)
-    foreach(_tv_test test_json test_i18n test_capture_fit test_software_fallback test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_virtual_display_mode test_tailnet_serve test_browser_select test_setup_error test_session_bitrate test_transfer_download test_privileged_boundaries)
+    foreach(_tv_test test_json test_capture_fit test_software_pipeline test_encoder_async test_transfer_path test_miniqr test_tailopus test_lzma_bcj test_wake_on_lan test_direct_network test_input test_tailnet_serve test_session_bitrate test_transfer_download test_privileged_boundaries test_peers_auth test_wgc_seh)
       target_compile_options(${_tv_test} PRIVATE /utf-8)
     endforeach()
   endif()

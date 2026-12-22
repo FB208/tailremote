@@ -26,6 +26,7 @@ typedef struct {
     char id[128];
     char dns[256];
     char name[128];
+    char host_name[128];
     char device_type[32];
     tr_lan_iface_t lans[TR_WOL_MAX_PEER_LANS];
     size_t lan_count;

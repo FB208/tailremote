@@ -1,4 +1,5 @@
 #include "PanelState.h"
+#include <cstdio>
 
 namespace panel_ui {
 
@@ -506,19 +507,54 @@ void discardPanelTarget() {
     theme.hwndRT.Reset();
 }
 
+static void logPanelRenderFallback(const char *reason, HRESULT hr) {
+    char msg[128]{};
+    std::snprintf(msg, sizeof(msg), "TailRemote panel: %s (0x%08lX)\n", reason, static_cast<unsigned long>(hr));
+    OutputDebugStringA(msg);
+}
+
+static bool createPanelRenderTarget(const RECT &client) {
+    if (!theme.d2dFactory || client.right <= 0 || client.bottom <= 0)
+        return false;
+    auto createForMode = [&](PanelRenderMode mode) -> HRESULT {
+        theme.hwndRT.Reset();
+        const D2D1_RENDER_TARGET_TYPE targetType =
+            mode == PanelRenderMode::Software ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_DEFAULT;
+        auto props = D2D1::RenderTargetProperties(
+            targetType, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
+        auto hwndProps = D2D1::HwndRenderTargetProperties(window, D2D1::SizeU(client.right, client.bottom));
+        return theme.d2dFactory->CreateHwndRenderTarget(props, hwndProps, &theme.hwndRT);
+    };
+
+    const PanelRenderMode mode = theme.renderTargetPolicy.preferredMode();
+    HRESULT hr = createForMode(mode);
+    if (FAILED(hr) || !theme.hwndRT) {
+        if (theme.renderTargetPolicy.onCreateFailure(mode)) {
+            logPanelRenderFallback("CreateHwndRenderTarget failed, using software renderer", hr);
+            hr = createForMode(PanelRenderMode::Software);
+            if (FAILED(hr) || !theme.hwndRT) {
+                theme.hwndRT.Reset();
+                logPanelRenderFallback("software CreateHwndRenderTarget failed", hr);
+                return false;
+            }
+        } else {
+            theme.hwndRT.Reset();
+            logPanelRenderFallback("software CreateHwndRenderTarget failed", hr);
+            return false;
+        }
+    }
+    theme.drawingPanel = true;
+    applyTextRenderingParams();
+    return true;
+}
+
 void paint() {
     PAINTSTRUCT ps{};
     BeginPaint(window, &ps);
     RECT client{};
     GetClientRect(window, &client);
-    if (!theme.hwndRT && theme.d2dFactory && client.right && client.bottom) {
-        auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
-        auto hwndProps = D2D1::HwndRenderTargetProperties(window, D2D1::SizeU(client.right, client.bottom));
-        theme.d2dFactory->CreateHwndRenderTarget(props, hwndProps, &theme.hwndRT);
-        theme.drawingPanel = true;
-        applyTextRenderingParams();
-    }
+    if (!theme.hwndRT)
+        createPanelRenderTarget(client);
     if (auto *rt = theme.hwndRT.Get()) {
         theme.drawingPanel = true;
         rt->BeginDraw();
@@ -603,9 +639,18 @@ void paint() {
                       segSelected, line, highContrast ? 1.f : darkMode ? .85f : .45f);
         for (int id : {StatusLabel, TabTailscale, TabDirect, WinMinBtn, WinCloseBtn, FooterVersion, RemoteUnlock, Login})
             drawControl(id);
-        if (rt->EndDraw() == D2DERR_RECREATE_TARGET) {
+        const HRESULT endHr = rt->EndDraw();
+        if (SUCCEEDED(endHr)) {
+            theme.renderTargetPolicy.onDrawSuccess();
+        } else {
+            bool switchedToSoftware = false;
+            const bool shouldRepaint =
+                theme.renderTargetPolicy.onDrawFailure(endHr == D2DERR_RECREATE_TARGET, &switchedToSoftware);
+            if (switchedToSoftware)
+                logPanelRenderFallback("EndDraw failed, switching to software renderer", endHr);
             discardPanelTarget();
-            InvalidateRect(window, nullptr, FALSE);
+            if (shouldRepaint)
+                InvalidateRect(window, nullptr, FALSE);
         }
     }
     theme.drawingPanel = false;

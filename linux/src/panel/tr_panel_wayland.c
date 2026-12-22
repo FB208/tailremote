@@ -1,4 +1,5 @@
 #include "tr_panel_internal.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
 
 #include <errno.h>
@@ -9,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
-#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -110,93 +110,40 @@ static bool shm_buf_ensure(tr_wl_panel_t *p, tr_shm_buf_t *b, int phys_w, int ph
     return true;
 }
 
-static void rearm_theme_watch(tr_wl_panel_t *p) {
-    if (p->inotify_fd < 0 || !p->config_base[0]) return;
-    if (p->wd_theme >= 0) {
-        inotify_rm_watch(p->inotify_fd, p->wd_theme);
-        p->wd_theme = -1;
+void tr_panel_apply_window_geometry_and_input(tr_wl_panel_t *p) {
+    if (!p || !p->surface) return;
+    int pad = p->state.shadow_pad;
+    if (p->xdg_surface) {
+        xdg_surface_set_window_geometry(p->xdg_surface, pad, pad, p->width, p->height);
     }
-    char theme_dir[PATH_MAX];
-    snprintf(theme_dir, sizeof(theme_dir), "%s/omarchy/current/theme", p->config_base);
-    p->wd_theme = inotify_add_watch(
-        p->inotify_fd, theme_dir,
-        IN_MODIFY | IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE_SELF | IN_MOVE_SELF);
-}
-
-static void rearm_current_watch(tr_wl_panel_t *p) {
-    if (p->inotify_fd < 0 || !p->config_base[0]) return;
-    if (p->wd_current >= 0) {
-        inotify_rm_watch(p->inotify_fd, p->wd_current);
-        p->wd_current = -1;
-    }
-    char current_dir[PATH_MAX];
-    snprintf(current_dir, sizeof(current_dir), "%s/omarchy/current", p->config_base);
-    p->wd_current = inotify_add_watch(
-        p->inotify_fd, current_dir,
-        IN_CREATE | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB | IN_DELETE);
-}
-
-static void init_omarchy_watch(tr_wl_panel_t *p) {
-    p->inotify_fd = -1;
-    p->wd_current = -1;
-    p->wd_theme = -1;
-
-    if (!tr_omarchy_resolve_base(p->config_base, sizeof(p->config_base))) {
-        return;
-    }
-
-    p->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (p->inotify_fd < 0) return;
-
-    rearm_current_watch(p);
-    rearm_theme_watch(p);
-}
-
-static void handle_omarchy_inotify(tr_wl_panel_t *p) {
-    if (p->inotify_fd < 0) return;
-    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
-    bool changed = false;
-    for (;;) {
-        ssize_t n = read(p->inotify_fd, buf, sizeof(buf));
-        if (n <= 0) break;
-        changed = true;
-    }
-    if (!changed) return;
-
-    char resolved_base[PATH_MAX];
-    if (tr_omarchy_resolve_base(resolved_base, sizeof(resolved_base)) &&
-        strcmp(resolved_base, p->config_base) != 0) {
-        snprintf(p->config_base, sizeof(p->config_base), "%s", resolved_base);
-        rearm_current_watch(p);
-    }
-    rearm_theme_watch(p);
-    tr_omarchy_theme_t next;
-    memset(&next, 0, sizeof(next));
-    if (p->cfg.theme_path && p->cfg.theme_path[0]) {
-        (void)tr_omarchy_read_theme_file(p->cfg.theme_path, NULL, &next);
+    if (pad > 0 && p->compositor) {
+        struct wl_region *reg = wl_compositor_create_region(p->compositor);
+        if (reg) {
+            wl_region_add(reg, pad, pad, p->width, p->height);
+            wl_surface_set_input_region(p->surface, reg);
+            wl_region_destroy(reg);
+        }
     } else {
-        (void)tr_omarchy_read_theme(&next);
+        wl_surface_set_input_region(p->surface, NULL);
     }
-    p->theme = next;
-    tr_panel_build_palette(&p->theme, &p->pal);
-    p->dirty = true;
 }
 
 static void draw_and_commit(tr_wl_panel_t *p) {
     if (!p->configured || !p->surface || !p->shm) return;
 
-    int phys_w = p->width * p->scale;
-    int phys_h = p->height * p->scale;
+    int pad = p->state.shadow_pad;
+    int surf_w = p->width + 2 * pad;
+    int surf_h = p->height + 2 * pad;
+    int phys_w = 0, phys_h = 0;
+    double sx = 1.0, sy = 1.0;
+    bool use_viewport = false;
+    tr_panel_compute_buffer_size(surf_w, surf_h, p->scale, p->scale_120,
+                                 p->viewport != NULL,
+                                 &phys_w, &phys_h, &sx, &sy, &use_viewport);
     tr_shm_buf_t *slot = !p->bufs[0].busy ? &p->bufs[0]
-                       : !p->bufs[1].busy ? &p->bufs[1]
-                                          : NULL;
-    if (!slot) {
-        /* Both buffers are busy; keep dirty=true until wl_buffer.release. */
-        return;
-    }
-    if (!shm_buf_ensure(p, slot, phys_w, phys_h)) {
-        return;
-    }
+                       : !p->bufs[1].busy ? &p->bufs[1] : NULL;
+    if (!slot || !shm_buf_ensure(p, slot, phys_w, phys_h)) return;
+    if (pad > 0) memset(slot->data, 0, slot->size);
 
     cairo_surface_t *surf = p->gfx.image_surface_create_for_data(
         slot->data, TR_CAIRO_FORMAT_ARGB32, phys_w, phys_h, phys_w * 4);
@@ -208,16 +155,17 @@ static void draw_and_commit(tr_wl_panel_t *p) {
         return;
     }
 
-    tr_panel_render(&p->gfx, cr, p->scale, &p->layout, &p->pal, &p->state,
+    tr_panel_render(&p->gfx, cr, sx, sy, &p->layout, &p->pal, &p->state,
                     p->scroll_y, p->hovered, p->pressed, tr_panel_monotonic_ms());
     p->gfx.surface_flush(surf);
     p->gfx.destroy(cr);
     p->gfx.surface_destroy(surf);
 
     slot->busy = true;
-    wl_surface_set_buffer_scale(p->surface, p->scale);
+    tr_panel_apply_window_geometry_and_input(p);
+    tr_panel_apply_surface_scale(p, use_viewport);
     wl_surface_attach(p->surface, slot->buffer, 0, 0);
-    wl_surface_damage(p->surface, 0, 0, p->width, p->height);
+    wl_surface_damage(p->surface, 0, 0, surf_w, surf_h);
     wl_surface_commit(p->surface);
     p->dirty = false;
 }
@@ -309,7 +257,9 @@ void tr_panel_poll_refresh_result(tr_wl_panel_t *p) {
 
     if (snap) {
         if (p->refresh_start_gen == p->refresh_gen) {
+            bool keep_autostart = p->state.launch_at_login;
             tr_panel_merge_live_state(&p->state, snap);
+            if (p->autostart_thread_active) p->state.launch_at_login = keep_autostart;
             tr_panel_relayout(p);
         }
         free(snap);
@@ -339,6 +289,128 @@ void tr_panel_cleanup_refresh(tr_wl_panel_t *p) {
     p->refresh_queued = false;
 }
 
+bool tr_panel_wayland_connect(tr_wl_panel_t *p) {
+    if (!p) return false;
+    if (p->width <= 0) p->width = TR_PANEL_DEFAULT_W;
+    if (p->height <= 0) p->height = TR_PANEL_DEFAULT_H;
+    if (p->scale <= 0) p->scale = 1;
+    p->is_hypr_session = tr_panel_is_omarchy_session();
+
+    p->display = wl_display_connect(NULL);
+    if (!p->display) {
+        fprintf(stderr, "Could not connect to Wayland display (is WAYLAND_DISPLAY set?).\n");
+        return false;
+    }
+
+    p->registry = wl_display_get_registry(p->display);
+    wl_registry_add_listener(p->registry, &tr_panel_registry_listener, p);
+    wl_display_roundtrip(p->display);
+    wl_display_roundtrip(p->display);
+
+    if (!p->compositor || !p->shm || !p->wm_base) {
+        fprintf(stderr, "Wayland compositor missing required globals (compositor/shm/xdg_wm_base).\n");
+        return false;
+    }
+    return true;
+}
+
+bool tr_panel_wayland_create_window(tr_wl_panel_t *p) {
+    if (!p || !p->display || !p->compositor || !p->wm_base) return false;
+
+    p->surface = wl_compositor_create_surface(p->compositor);
+    if (!p->surface) return false;
+    wl_surface_add_listener(p->surface, &tr_panel_surface_listener, p);
+    tr_panel_fractional_attach(p);
+
+    p->xdg_surface = xdg_wm_base_get_xdg_surface(p->wm_base, p->surface);
+    if (!p->xdg_surface) return false;
+    xdg_surface_add_listener(p->xdg_surface, &tr_panel_xdg_surface_listener, p);
+
+    p->xdg_toplevel = xdg_surface_get_toplevel(p->xdg_surface);
+    if (!p->xdg_toplevel) return false;
+    xdg_toplevel_add_listener(p->xdg_toplevel, &tr_panel_xdg_toplevel_listener, p);
+    xdg_toplevel_set_title(p->xdg_toplevel, "TailRemote");
+    xdg_toplevel_set_app_id(p->xdg_toplevel, "tailremote");
+    p->pref_w = 0;
+    p->pref_h = 0;
+    tr_panel_sync_size_limits(p);
+    p->state.shadow_pad = tr_panel_compute_shadow_pad(p->compositor_sized,
+                                                      p->state.server_decorations,
+                                                      p->is_hypr_session);
+    if (p->layout.width != p->width || p->layout.height != p->height) {
+        tr_panel_compute_layout(p->width, p->height, &p->state, &p->layout);
+    }
+
+    if (p->decoration_mgr) {
+        p->toplevel_decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(
+            p->decoration_mgr, p->xdg_toplevel);
+        if (p->toplevel_decoration) {
+            zxdg_toplevel_decoration_v1_add_listener(
+                p->toplevel_decoration, &tr_panel_decoration_listener, p);
+            zxdg_toplevel_decoration_v1_set_mode(
+                p->toplevel_decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_CLIENT_SIDE);
+        }
+    }
+
+    wl_surface_commit(p->surface);
+    wl_display_flush(p->display);
+    return true;
+}
+
+void tr_panel_wayland_destroy_window(tr_wl_panel_t *p) {
+    if (!p) return;
+    shm_buf_destroy(&p->bufs[0]);
+    shm_buf_destroy(&p->bufs[1]);
+    if (p->toplevel_decoration) { zxdg_toplevel_decoration_v1_destroy(p->toplevel_decoration); p->toplevel_decoration = NULL; }
+    if (p->xdg_toplevel) { xdg_toplevel_destroy(p->xdg_toplevel); p->xdg_toplevel = NULL; }
+    if (p->xdg_surface) { xdg_surface_destroy(p->xdg_surface); p->xdg_surface = NULL; }
+    tr_panel_fractional_detach(p);
+    if (p->surface) { wl_surface_destroy(p->surface); p->surface = NULL; }
+}
+
+void tr_panel_wayland_disconnect(tr_wl_panel_t *p) {
+    if (!p) return;
+    tr_panel_wayland_destroy_window(p);
+    if (p->cursor_surface) {
+        wl_surface_destroy(p->cursor_surface);
+        p->cursor_surface = NULL;
+    }
+    if (p->cursor_theme && p->gfx.has_wlcursor) {
+        p->gfx.wl_cursor_theme_destroy(p->cursor_theme);
+        p->cursor_theme = NULL;
+    }
+    if (p->pointer) {
+        wl_pointer_destroy(p->pointer);
+        p->pointer = NULL;
+    }
+    if (p->keyboard) {
+        wl_keyboard_destroy(p->keyboard);
+        p->keyboard = NULL;
+    }
+    if (p->seat) {
+        wl_seat_destroy(p->seat);
+        p->seat = NULL;
+    }
+    for (size_t i = 0; i < p->output_count; ++i) {
+        if (p->outputs[i].output) {
+            wl_output_destroy(p->outputs[i].output);
+            p->outputs[i].output = NULL;
+        }
+    }
+    p->output_count = 0;
+    if (p->decoration_mgr) { zxdg_decoration_manager_v1_destroy(p->decoration_mgr); p->decoration_mgr = NULL; }
+    tr_panel_fractional_disconnect(p);
+    if (p->wm_base) { xdg_wm_base_destroy(p->wm_base); p->wm_base = NULL; }
+    if (p->shm) { wl_shm_destroy(p->shm); p->shm = NULL; }
+    if (p->compositor) { wl_compositor_destroy(p->compositor); p->compositor = NULL; }
+    if (p->registry) { wl_registry_destroy(p->registry); p->registry = NULL; }
+    if (p->display) {
+        wl_display_flush(p->display);
+        wl_display_disconnect(p->display);
+        p->display = NULL;
+    }
+}
+
 int tr_panel_run(const tr_panel_config_t *cfg) {
     tr_wl_panel_t p;
     memset(&p, 0, sizeof(p));
@@ -349,6 +421,7 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
     p.running = true;
     p.inotify_fd = -1;
     p.wake_evfd = -1;
+    p.wd_omarchy = -1;
     p.wd_current = -1;
     p.wd_theme = -1;
 
@@ -357,29 +430,15 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
         return 1;
     }
 
-    p.display = wl_display_connect(NULL);
-    if (!p.display) {
-        fprintf(stderr, "Could not connect to Wayland display (is WAYLAND_DISPLAY set?).\n");
-        tr_panel_gfx_unload(&p.gfx);
-        return 1;
-    }
-
-    p.registry = wl_display_get_registry(p.display);
-    wl_registry_add_listener(p.registry, &tr_panel_registry_listener, &p);
-    wl_display_roundtrip(p.display);
-    wl_display_roundtrip(p.display); /* receive wl_output scale + wl_seat caps */
-
-    if (!p.compositor || !p.shm || !p.wm_base) {
-        fprintf(stderr, "Wayland compositor missing required globals (compositor/shm/xdg_wm_base).\n");
+    if (!tr_panel_wayland_connect(&p)) {
+        if (!p.display) {
+            tr_panel_gfx_unload(&p.gfx);
+            return 1;
+        }
         goto cleanup;
     }
 
-    /* Load initial theme + state */
-    if (p.cfg.theme_path && p.cfg.theme_path[0]) {
-        (void)tr_omarchy_read_theme_file(p.cfg.theme_path, NULL, &p.theme);
-    } else {
-        (void)tr_omarchy_read_theme(&p.theme);
-    }
+    tr_panel_load_theme(p.cfg.theme_path, &p.theme);
     tr_panel_build_palette(&p.theme, &p.pal);
     p.state.has_ai_cli = tr_omarchy_detect_ai_cli(p.state.ai_cli_name, sizeof(p.state.ai_cli_name));
     if (p.cfg.fuzz_steps == 0 && tr_settings_load_share_tab_is_direct()) {
@@ -389,12 +448,9 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
     if (pthread_mutex_init(&p.wake_mu, NULL) == 0) {
         p.wake_mu_init = true;
     }
-    if (pthread_mutex_init(&p.update_mu, NULL) == 0) {
-        p.update_mu_init = true;
-    }
-    if (pthread_mutex_init(&p.refresh_mu, NULL) == 0) {
-        p.refresh_mu_init = true;
-    }
+    if (pthread_mutex_init(&p.update_mu, NULL) == 0) p.update_mu_init = true;
+    if (pthread_mutex_init(&p.autostart_mu, NULL) == 0) p.autostart_mu_init = true;
+    if (pthread_mutex_init(&p.refresh_mu, NULL) == 0) p.refresh_mu_init = true;
     const char *no_probe_env = getenv("TAILREMOTE_PANEL_NO_PEER_PROBE");
     bool enable_peer_probe = (p.cfg.fuzz_steps == 0) && (!no_probe_env || no_probe_env[0] == '\0');
     if (enable_peer_probe) {
@@ -410,33 +466,24 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
     } else {
         tr_panel_init_state_defaults(&p.state);
     }
+    tr_panel_apply_preview_update_sheet(&p.state, p.cfg.preview_update_sheet);
+    tr_panel_preferred_size(&p.state, &p.width, &p.height);
     tr_panel_compute_layout(p.width, p.height, &p.state, &p.layout);
     p.last_refresh_ms = tr_panel_monotonic_ms();
     if (p.cfg.fuzz_steps == 0) {
         tr_panel_start_refresh_async(&p);
     }
-    init_omarchy_watch(&p);
+    tr_panel_theme_watch_init(&p);
 
     if (p.gfx.has_wlcursor) {
         p.cursor_theme = p.gfx.wl_cursor_theme_load(NULL, 24, p.shm);
+        p.cursor_scale = 1;
         p.cursor_surface = wl_compositor_create_surface(p.compositor);
     }
 
-    p.surface = wl_compositor_create_surface(p.compositor);
-    wl_surface_add_listener(p.surface, &tr_panel_surface_listener, &p);
-
-    p.xdg_surface = xdg_wm_base_get_xdg_surface(p.wm_base, p.surface);
-    xdg_surface_add_listener(p.xdg_surface, &tr_panel_xdg_surface_listener, &p);
-
-    p.xdg_toplevel = xdg_surface_get_toplevel(p.xdg_surface);
-    xdg_toplevel_add_listener(p.xdg_toplevel, &tr_panel_xdg_toplevel_listener, &p);
-    xdg_toplevel_set_title(p.xdg_toplevel, "TailRemote");
-    xdg_toplevel_set_app_id(p.xdg_toplevel, "tailremote");
-    xdg_toplevel_set_min_size(p.xdg_toplevel, TR_PANEL_MIN_W, TR_PANEL_MIN_H);
-    xdg_toplevel_set_max_size(p.xdg_toplevel, TR_PANEL_MAX_W, TR_PANEL_MAX_H);
-
-    wl_surface_commit(p.surface);
-    wl_display_flush(p.display);
+    if (!tr_panel_wayland_create_window(&p)) {
+        goto cleanup;
+    }
 
     g_panel_stop = 0;
     struct sigaction sa;
@@ -545,6 +592,7 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
         tr_panel_poll_pending_clips(&p, now, &any_clip_pending);
         tr_panel_poll_wake_result(&p, now);
         tr_panel_poll_update_result(&p);
+        tr_panel_poll_autostart_result(&p);
 
         /* Harvest async peer probe results & kick periodic discovery */
         tr_panel_poll_peer_probe_result(&p);
@@ -640,7 +688,7 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
         }
 
         if (inotify_idx >= 0 && (pfds[inotify_idx].revents & POLLIN)) {
-            handle_omarchy_inotify(&p);
+            tr_panel_theme_watch_handle(&p);
         }
         if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) {
             uint64_t val = 0;
@@ -652,6 +700,7 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
 cleanup:
     tr_panel_cleanup_pending_clips(&p);
     tr_panel_cleanup_refresh(&p);
+    tr_panel_cleanup_autostart(&p);
     tr_panel_cleanup_update(&p);
     tr_panel_cleanup_wake(&p);
     if (p.probe_thread_active) {
@@ -663,25 +712,12 @@ cleanup:
         pthread_mutex_destroy(&p.probe_mu);
         p.probe_mu_init = false;
     }
-    if (p.inotify_fd >= 0) close(p.inotify_fd);
-    shm_buf_destroy(&p.bufs[0]);
-    shm_buf_destroy(&p.bufs[1]);
-    if (p.xdg_toplevel) xdg_toplevel_destroy(p.xdg_toplevel);
-    if (p.xdg_surface) xdg_surface_destroy(p.xdg_surface);
-    if (p.surface) wl_surface_destroy(p.surface);
-    if (p.cursor_surface) wl_surface_destroy(p.cursor_surface);
-    if (p.cursor_theme && p.gfx.has_wlcursor) p.gfx.wl_cursor_theme_destroy(p.cursor_theme);
-    if (p.pointer) wl_pointer_destroy(p.pointer);
-    if (p.keyboard) wl_keyboard_destroy(p.keyboard);
-    if (p.seat) wl_seat_destroy(p.seat);
-    for (size_t i = 0; i < p.output_count; ++i) {
-        if (p.outputs[i].output) wl_output_destroy(p.outputs[i].output);
+    if (p.wake_evfd >= 0) {
+        close(p.wake_evfd);
+        p.wake_evfd = -1;
     }
-    if (p.wm_base) xdg_wm_base_destroy(p.wm_base);
-    if (p.shm) wl_shm_destroy(p.shm);
-    if (p.compositor) wl_compositor_destroy(p.compositor);
-    if (p.registry) wl_registry_destroy(p.registry);
-    if (p.display) wl_display_disconnect(p.display);
+    if (p.inotify_fd >= 0) close(p.inotify_fd);
+    tr_panel_wayland_disconnect(&p);
     tr_panel_gfx_unload(&p.gfx);
     return 0;
 }

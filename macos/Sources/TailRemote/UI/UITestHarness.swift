@@ -60,8 +60,9 @@ enum UITestHarness {
     private static func checkInvariants(_ win: HubWindow, _ tag: String) {
         check(win.contentView != nil, tag)
         let cs = win.contentRect(forFrameRect: win.frame).size
-        check(cs.width >= HubTheme.windowWidth - 1 && cs.width <= HubTheme.windowWidth + 1, tag)
-        check(cs.height >= HubTheme.minHeight - 1 && cs.height <= HubTheme.maxManualHeight + 1, tag)
+        let details = "\(tag) content=\(Int(cs.width))x\(Int(cs.height)) frame=\(win.frame)"
+        check(cs.width >= HubTheme.windowWidth - 1 && cs.width <= HubTheme.windowWidth + 1, details)
+        check(cs.height >= HubTheme.minHeight - 1 && cs.height <= HubTheme.maxManualHeight + 1, details)
     }
 
     private static func makePeers() -> [DesktopPeer] {
@@ -234,6 +235,7 @@ enum UITestHarness {
 
         _ = delegate.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
         pump(0.03)
+        win.layoutIfNeeded()
         check(win.isVisible, "smoke-reopen")
         checkInvariants(win, "smoke-reopen-bounds")
 
@@ -247,7 +249,6 @@ enum UITestHarness {
             NonModalAlert.dismiss(tag: "launch-at-login-error")
             NonModalAlert.dismiss(tag: "remote-unlock-error")
             model.serviceHooks = originalHooks
-            model.refreshLocal()
             NSPasteboard.general.clearContents()
             if let savedPasteboard {
                 NSPasteboard.general.setString(savedPasteboard, forType: .string)
@@ -280,7 +281,7 @@ enum UITestHarness {
         check(vc.launchAtLoginCheckbox.state == .off && vc.remoteUnlockCheckbox.state == .off, "smoke-service-initial")
 
         vc.launchAtLoginCheckbox.performClick(nil)
-        pumpUntil { NonModalAlert.activeAlert(tag: "launch-at-login-error") != nil }
+        pumpUntil(timeout: 3.0) { NonModalAlert.activeAlert(tag: "launch-at-login-error") != nil }
         guard let launchAlert = NonModalAlert.activeAlert(tag: "launch-at-login-error") else {
             fail("smoke-launch-alert-missing")
         }
@@ -291,9 +292,13 @@ enum UITestHarness {
         check(launchCopied.contains("SMAppServiceErrorDomain (1)") && launchCopied.contains("status=notRegistered"), "smoke-launch-ai-payload")
 
         launchStatus = .requiresApproval
+        win.makeKeyAndOrderFront(nil)
         vc.launchAtLoginCheckbox.performClick(nil)
-        pumpUntil { launchAlert.informativeText == AppLanguage.t("alert.loginItemRequiresApproval") }
-        check(launchAlert.informativeText == AppLanguage.t("alert.loginItemRequiresApproval"), "smoke-launch-alert-updated")
+        pumpUntil(timeout: 3.0) { launchAlert.informativeText == AppLanguage.t("alert.loginItemRequiresApproval") }
+        check(
+            launchAlert.informativeText == AppLanguage.t("alert.loginItemRequiresApproval"),
+            "smoke-launch-alert-updated (got: \(launchAlert.informativeText))"
+        )
         check(launchAlert.buttons.count > 1 && launchAlert.buttons[1].isEnabled, "smoke-launch-copy-reenabled")
         check(NonModalAlert.clickButton(tag: "launch-at-login-error", index: 1), "smoke-launch-copy-ai-updated")
         let launchUpdatedCopied = NSPasteboard.general.string(forType: .string) ?? ""
@@ -302,7 +307,7 @@ enum UITestHarness {
         NonModalAlert.dismiss(tag: "launch-at-login-error")
 
         vc.remoteUnlockCheckbox.performClick(nil)
-        pumpUntil { NonModalAlert.activeAlert(tag: "remote-unlock-error") != nil }
+        pumpUntil(timeout: 3.0) { NonModalAlert.activeAlert(tag: "remote-unlock-error") != nil }
         guard let daemonAlert = NonModalAlert.activeAlert(tag: "remote-unlock-error") else {
             fail("smoke-daemon-alert-missing")
         }

@@ -471,6 +471,14 @@ final class MediaTransportTests: XCTestCase {
                 playout.goertzelRight660, playout.goertzelRight1000
             )
         )
+        XCTAssertTrue(
+            playout.isStereoSeparated,
+            String(
+                format: "Expected stereo channel separation in playout (rmsL=%.3f rmsR=%.3f L440=%.4f R660=%.4f)",
+                playout.rmsLeft, playout.rmsRight,
+                playout.goertzelLeft440, playout.goertzelRight660
+            )
+        )
         XCTAssertGreaterThan(framesAfterReneg, framesBeforeReneg + 10, "Video stalled during/after late audio renegotiation")
 
         recordScore(String(
