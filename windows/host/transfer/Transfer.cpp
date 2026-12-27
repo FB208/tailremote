@@ -318,18 +318,30 @@ bool canonicalizeRealDirectory(const std::wstring& raw, std::wstring& outCanonic
     }
 
     wchar_t finalBuf[MAX_PATH * 4]{};
-    const DWORD len = GetFinalPathNameByHandleW(h, finalBuf, static_cast<DWORD>(std::size(finalBuf)), FILE_NAME_NORMALIZED);
+    const DWORD len = GetFinalPathNameByHandleW(
+        h, finalBuf, static_cast<DWORD>(std::size(finalBuf)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     CloseHandle(h);
     if (len == 0 || len >= std::size(finalBuf)) return false;
 
-    std::wstring canon(finalBuf, len);
-    if (canon.rfind(L"\\\\?\\", 0) == 0) canon.erase(0, 4);
-    while (canon.size() > 3 && canon.back() == L'\\') canon.pop_back();
+    return transfer_detail::normalizeCanonicalDirectoryPath(std::wstring_view(finalBuf, len), outCanonical);
+}
+
+} // namespace
+
+namespace transfer_detail {
+
+bool normalizeCanonicalDirectoryPath(std::wstring_view finalPath, std::wstring& outCanonical) {
+    if (finalPath.find(L'/') != std::wstring_view::npos) return false;
+    std::wstring canon = fs::stripExtendedPathPrefix(finalPath);
+    if (canon.empty() || hasWinParentTraversal(canon)) return false;
+    const bool isDriveRooted =
+        canon.size() >= 3 && fs::isDriveLetter(canon[0]) && canon[1] == L':' && canon[2] == L'\\';
+    if (!isDriveRooted && !fs::isValidUncPath(canon)) return false;
     outCanonical = std::move(canon);
     return true;
 }
 
-} // namespace
+} // namespace transfer_detail
 
 Transfer::Transfer(const std::wstring& fixtureDirectory)
     : fixtureDirectory_(fixtureDirectory), lastSeq_(GetClipboardSequenceNumber()) {

@@ -600,12 +600,171 @@ def run_direct_touch_thumb_zoom_and_bounce_check(
         raise RuntimeError(f"Letterbox thumb zoom emitted remote clicks: {cdp.evaluate('window.__directInputEvents', sid)!r}")
 
 
+def run_windows_virtual_match_screen_check(
+    cdp: Any,
+    base_url: str,
+    status_state: dict[str, Any],
+    mode_requests: list[tuple[str, dict[str, Any]]],
+    wait_until: Any,
+    win_modes: list[dict[str, int]],
+) -> None:
+    """Verify Windows Match Screen stays available for unlisted custom virtual display sizes while preserving physical checks."""
+    prev_status, prev_modes = dict(status_state), list(win_modes)
+    target_id, sid = open_cdp_target(cdp)
+    try:
+        cdp.call("Page.addScriptToEvaluateOnNewDocument", {
+            "source": """(() => {
+              window.__trWinVdd = { sw: 1920, sh: 1080, dpr: 1 };
+              Object.defineProperty(window, 'screen', {
+                configurable: true,
+                get: () => ({ width: window.__trWinVdd.sw, height: window.__trWinVdd.sh, availWidth: window.__trWinVdd.sw, availHeight: window.__trWinVdd.sh }),
+              });
+              Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: () => window.__trWinVdd.dpr });
+            })();""",
+        }, session_id=sid)
+
+        def set_metrics(w: int, h: int, dpr: float) -> None:
+            cdp.evaluate(f"window.__trWinVdd = {{ sw: {w}, sh: {h}, dpr: {dpr} }}; window.dispatchEvent(new Event('resize'));", sid)
+
+        def read_ui() -> dict[str, Any]:
+            return cdp.evaluate(
+                """(() => {
+                  const b = document.querySelector('#panel [data-match]');
+                  const actions = document.querySelector('#panel .modeActions');
+                  const sel = document.querySelector('#panel select');
+                  const dot = document.getElementById('displayMismatchDot');
+                  return {
+                    hidden: Boolean(b?.hidden), disabled: Boolean(b?.disabled),
+                    label: b?.textContent?.trim() || '', actionsHidden: Boolean(actions?.hidden),
+                    selectValue: sel?.value || '', dotHidden: Boolean(dot?.hidden),
+                  };
+                })()""",
+                sid,
+            )
+
+        win_modes[:] = [{"width": 1920, "height": 1080}, {"width": 2560, "height": 1440}]
+        status_state.clear()
+        status_state.update({
+            "name": "win-vdd-host", "platform": "windows", "codecs": ["H264"],
+            "screenRecording": True, "accessibility": True, "virtualDisplays": True,
+            "virtualDisplayDriverInstalled": True, "displayModes": True, "sameDevice": False,
+            "displays": [{"id": "win-vdd-1", "name": "Virtual Display", "width": 1920, "height": 1080,
+                          "pixelWidth": 1920, "pixelHeight": 1080, "primary": True, "isVirtual": True, "canRestore": False}],
+            "language": "en", "update": None,
+        })
+
+        # 1) Unlisted custom viewer size A (1470x956 @ 2x -> 2940x1912) on Windows virtual display + delayed stale /modes rejection
+        cdp.call("Page.navigate", {"url": f"{base_url}/display/win-vdd-1"}, session_id=sid)
+        wait_until(
+            lambda: cdp.evaluate("document.readyState === 'complete' && location.pathname === '/display/win-vdd-1' && document.getElementById('displayButton')?.textContent?.trim() === 'Virtual Display'", sid),
+            "Timed out loading win-vdd-1",
+        )
+        set_metrics(1470, 956, 2)
+        cdp.evaluate(
+            """(() => {
+              const origFetch = window.fetch.bind(window);
+              let held = false;
+              window.fetch = (input, init) => {
+                const url = typeof input === 'string' ? input : input?.url || '';
+                if (!held && url.endsWith('/api/displays/win-vdd-1/modes')) {
+                  held = true;
+                  return new Promise((_, reject) => { window.__rejectStaleModes = () => reject(new Error('stale modes failure')); });
+                }
+                return origFetch(input, init);
+              };
+            })()""",
+            sid,
+        )
+        cdp.evaluate("document.getElementById('displayButton').click()", sid)
+        wait_until(lambda: not read_ui()["hidden"] and not read_ui()["disabled"], lambda: f"Windows VDD Match Screen (A): {read_ui()!r}")
+        if read_ui() != {"hidden": False, "disabled": False, "label": "Match my screen (2940 × 1912)", "actionsHidden": False, "selectValue": "1920 × 1080", "dotHidden": False}:
+            raise RuntimeError(f"Unexpected Windows VDD pre-match state (A): {read_ui()!r}")
+        mode_requests.clear()
+        cdp.evaluate("document.querySelector('#panel [data-match]').click()", sid)
+        wait_until(lambda: len(mode_requests) >= 1 and read_ui()["disabled"], lambda: f"Windows VDD POST (A): {read_ui()!r}")
+        cdp.evaluate("window.__rejectStaleModes?.(); new Promise((r) => setTimeout(r, 0))", sid)
+        if not cdp.evaluate("document.querySelector('#panel [data-message]')?.hidden === true", sid):
+            raise RuntimeError("Delayed stale /modes rejection displayed obsolete error message")
+        if mode_requests[-1][0] != "/api/displays/win-vdd-1/mode" or mode_requests[-1][1].get("width") != 2940 or mode_requests[-1][1].get("height") != 1912:
+            raise RuntimeError(f"Unexpected Windows VDD POST payload (A): {mode_requests[-1]!r}")
+        if read_ui() != {"hidden": False, "disabled": True, "label": "Matched (2940 × 1912)", "actionsHidden": False, "selectValue": "2940 × 1912", "dotHidden": True}:
+            raise RuntimeError(f"Unexpected Windows VDD post-match state (A): {read_ui()!r}")
+
+        # 2) Switch to second unlisted odd-pixel size B (393x852 @ 3x -> 1178x2556) while /modes drops size A
+        win_modes[:] = [{"width": 1920, "height": 1080}, {"width": 2560, "height": 1440}]
+        cdp.evaluate("document.getElementById('panel')?.close?.()", sid)
+        set_metrics(393, 852, 3)
+        cdp.evaluate("document.getElementById('displayButton').click()", sid)
+        wait_until(lambda: not read_ui()["hidden"] and not read_ui()["disabled"], lambda: f"Windows VDD Match Screen (B): {read_ui()!r}")
+        if read_ui() != {"hidden": False, "disabled": False, "label": "Match my screen (1178 × 2556)", "actionsHidden": False, "selectValue": "2940 × 1912", "dotHidden": False}:
+            raise RuntimeError(f"Unexpected Windows VDD pre-match state (B): {read_ui()!r}")
+        mode_requests.clear()
+        cdp.evaluate("document.querySelector('#panel [data-match]').click()", sid)
+        wait_until(lambda: len(mode_requests) >= 1 and read_ui()["disabled"], lambda: f"Windows VDD POST (B): {read_ui()!r}")
+        if mode_requests[-1][0] != "/api/displays/win-vdd-1/mode" or mode_requests[-1][1].get("width") != 1178 or mode_requests[-1][1].get("height") != 2556:
+            raise RuntimeError(f"Unexpected Windows VDD POST payload (B): {mode_requests[-1]!r}")
+        if read_ui() != {"hidden": False, "disabled": True, "label": "Matched (1178 × 2556)", "actionsHidden": False, "selectValue": "1178 × 2556", "dotHidden": True}:
+            raise RuntimeError(f"Unexpected Windows VDD post-match state (B): {read_ui()!r}")
+
+        # 3) Switch back from B (1178x2556) to A (2940x1912) after /modes drops A
+        win_modes[:] = [{"width": 1178, "height": 2556}, {"width": 1920, "height": 1080}, {"width": 2560, "height": 1440}]
+        cdp.evaluate("document.getElementById('panel')?.close?.()", sid)
+        set_metrics(1470, 956, 2)
+        cdp.evaluate("document.getElementById('displayButton').click()", sid)
+        wait_until(lambda: not read_ui()["hidden"] and not read_ui()["disabled"], lambda: f"Windows VDD Match Screen (B->A): {read_ui()!r}")
+        if read_ui() != {"hidden": False, "disabled": False, "label": "Match my screen (2940 × 1912)", "actionsHidden": False, "selectValue": "1178 × 2556", "dotHidden": False}:
+            raise RuntimeError(f"Unexpected Windows VDD pre-match state (B->A): {read_ui()!r}")
+        mode_requests.clear()
+        cdp.evaluate("document.querySelector('#panel [data-match]').click()", sid)
+        wait_until(lambda: len(mode_requests) >= 1 and read_ui()["disabled"], lambda: f"Windows VDD POST (B->A): {read_ui()!r}")
+        if mode_requests[-1][0] != "/api/displays/win-vdd-1/mode" or mode_requests[-1][1].get("width") != 2940 or mode_requests[-1][1].get("height") != 1912:
+            raise RuntimeError(f"Unexpected Windows VDD POST payload (B->A): {mode_requests[-1]!r}")
+        if read_ui() != {"hidden": False, "disabled": True, "label": "Matched (2940 × 1912)", "actionsHidden": False, "selectValue": "2940 × 1912", "dotHidden": True}:
+            raise RuntimeError(f"Unexpected Windows VDD post-match state (B->A): {read_ui()!r}")
+
+        # 4) Clamp [640x480, 8192x8192], and degenerate 0x0 / out-of-range (>32768) targets stay hidden on Windows virtual display
+        set_metrics(500, 400, 1)
+        wait_until(lambda: not read_ui()["hidden"] and read_ui()["label"] == "Match my screen (640 × 480)", lambda: f"Min clamp target mismatch: {read_ui()!r}")
+        set_metrics(10000, 9000, 1)
+        wait_until(lambda: not read_ui()["hidden"] and read_ui()["label"] == "Match my screen (8192 × 8192)", lambda: f"Max clamp target mismatch: {read_ui()!r}")
+        set_metrics(0, 0, 1)
+        wait_until(lambda: read_ui()["hidden"] and read_ui()["actionsHidden"], lambda: f"0x0 target did not hide Match Screen: {read_ui()!r}")
+        set_metrics(40000, 20000, 1)
+        wait_until(lambda: read_ui()["hidden"] and read_ui()["actionsHidden"], lambda: f"Out-of-range target did not hide Match Screen: {read_ui()!r}")
+
+        # 5) Windows physical display preserves enumerated-mode checks (unlisted hidden, listed visible)
+        status_state["displays"] = [{"id": "win-phys-1", "name": "Physical Monitor", "width": 1920, "height": 1080,
+                                     "pixelWidth": 1920, "pixelHeight": 1080, "primary": True, "isVirtual": False, "canRestore": False}]
+        cdp.call("Page.navigate", {"url": f"{base_url}/display/win-phys-1"}, session_id=sid)
+        wait_until(
+            lambda: cdp.evaluate("document.readyState === 'complete' && location.pathname === '/display/win-phys-1' && document.getElementById('displayButton')?.textContent?.trim() === 'Physical Monitor'", sid),
+            "Timed out loading win-phys-1",
+        )
+        set_metrics(1470, 956, 2)
+        cdp.evaluate("document.getElementById('displayButton').click()", sid)
+        wait_until(lambda: cdp.evaluate("Boolean(document.getElementById('panel')?.open && document.querySelector('#panel select')?.options.length >= 2)", sid), "Timed out loading win-phys-1 modes")
+        if not read_ui()["hidden"] or not read_ui()["actionsHidden"]:
+            raise RuntimeError(f"Unlisted target should stay hidden on Windows physical display: {read_ui()!r}")
+        set_metrics(1280, 720, 2)
+        wait_until(lambda: not read_ui()["hidden"] and not read_ui()["disabled"], lambda: f"Listed 2560x1440 hidden on physical display: {read_ui()!r}")
+        if read_ui()["label"] != "Match my screen (2560 × 1440)":
+            raise RuntimeError(f"Unexpected Windows physical Match Screen label: {read_ui()!r}")
+    finally:
+        close_cdp_target(cdp, target_id, sid)
+        status_state.clear()
+        status_state.update(prev_status)
+        win_modes[:] = prev_modes
+
+
 def run_desktop_and_orientation_checks(
     cdp: Any,
     base_url: str,
     status_state: dict[str, Any],
     mode_requests: list[tuple[str, dict[str, Any]]],
     wait_until: Any,
+    win_modes: list[dict[str, int]] | None = None,
 ) -> None:
     run_match_screen_orientation_check(cdp, base_url, status_state, mode_requests, wait_until)
     run_desktop_actual_scaling_check(cdp, base_url, status_state, wait_until)
+    if win_modes is not None:
+        run_windows_virtual_match_screen_check(cdp, base_url, status_state, mode_requests, wait_until, win_modes)

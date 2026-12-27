@@ -98,6 +98,6 @@ def run_video_cadence_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
     max_gap_ms = max(max_interframe_ms, max_window_gap_ms)
     fps = (len(deltas) * 1000.0 / span_ms) if span_ms > 0 else 0.0
 
-    passed = presented >= 15 and bool(deltas) and max_gap_ms <= 500.0
+    passed = presented >= 40 and bool(deltas) and p95_gap_ms <= 100.0 and max_gap_ms <= 500.0
     detail = f"frames={presented}, fps={fps:.1f}, p95_gap={p95_gap_ms:.1f}ms, max_gap={max_gap_ms:.1f}ms"
     return CheckResult("4b. Video Cadence", passed, detail)

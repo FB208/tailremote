@@ -314,11 +314,50 @@ static void testConfigureServeBoundary() {
     }
 }
 
+static void testCandidateIpsOrderingAndFallback() {
+    const auto ordered = orderCandidateIps({
+        "",
+        "fd7a:115c:a1e0::10",
+        "100.64.0.10",
+        "fd7a:115c:a1e0::10",
+        "100.64.0.10",
+        "100.64.0.11",
+    });
+    CHECK(ordered.size() == 3);
+    CHECK(ordered[0] == "100.64.0.10");
+    CHECK(ordered[1] == "100.64.0.11");
+    CHECK(ordered[2] == "fd7a:115c:a1e0::10");
+
+    Tailnet dual;
+    dual.ip = "100.64.0.10";
+    dual.selfIps = {"fd7a:115c:a1e0::10", "100.64.0.10"};
+    const auto dualCands = dual.candidateIps();
+    CHECK(dualCands.size() == 2);
+    CHECK(dualCands[0] == "100.64.0.10");
+    CHECK(dualCands[1] == "fd7a:115c:a1e0::10");
+
+    Tailnet v6Only;
+    v6Only.selfIps = {"fd7a:115c:a1e0::10"};
+    const auto v6Cands = v6Only.candidateIps();
+    CHECK(v6Cands.size() == 1);
+    CHECK(v6Cands[0] == "fd7a:115c:a1e0::10");
+
+    Tailnet testModeFallback;
+    testModeFallback.ip = "127.0.0.1";
+    const auto fbCands = testModeFallback.candidateIps();
+    CHECK(fbCands.size() == 1);
+    CHECK(fbCands[0] == "127.0.0.1");
+
+    Tailnet emptyNet;
+    CHECK(emptyNet.candidateIps().empty());
+}
+
 int main() {
     testCurrentAndStaleOwnMappings();
     testConflictsAndPublicFunnel();
     testTailscaleCliFromServiceBinaryPath();
     testConfigureServeBoundary();
+    testCandidateIpsOrderingAndFallback();
     std::printf("test_tailnet_serve: %d checks passed\n", g_checks);
     return 0;
 }

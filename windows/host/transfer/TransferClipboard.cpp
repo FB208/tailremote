@@ -426,9 +426,9 @@ std::vector<uint8_t> makeClipboardRichFrame() {
     return {0x15u};
 }
 
-// 构造被控端剪贴板图片就绪的单字节二进制通知帧（0x17）
+// 构造被控端剪贴板图片就绪的单字节二进制通知帧（0x7F，避让上游 0x17 文本焦点帧）
 std::vector<uint8_t> makeClipboardImageFrame() {
-    return {0x17u};
+    return {0x7Fu};
 }
 
 } // namespace

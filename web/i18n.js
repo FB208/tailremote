@@ -1,4 +1,4 @@
-export const I18N_VERSION = '7cb0cf01a6ff';
+export const I18N_VERSION = '6f046e375764';
 
 export const SUPPORTED_LOCALES = [
   'en',
@@ -42,8 +42,8 @@ const EN_DICT = {
   "keys.hide": "Hide keyboard",
   "conn.connecting": "Connecting to your desktop…",
   "conn.connectingTo": "Connecting to {name}…",
-  "conn.authPrompt": "Enter access token to connect",
-  "conn.authPlaceholder": "Access token",
+  "conn.authPrompt": "Enter access code to connect",
+  "conn.authPlaceholder": "Access code",
   "conn.connect": "Connect",
   "conn.badToken": "Incorrect passcode.",
   "conn.switchDirection": "Disconnect and switch",
@@ -62,11 +62,20 @@ const EN_DICT = {
   "conn.displayGone": "This display is no longer connected.",
   "conn.needScreenPerm": "Enable Screen Recording on the host to view its desktop.",
   "conn.noDisplay": "No display connected on this device.",
+  "conn.desktopUnavailable": "Sign in to your Linux desktop to start streaming.",
+  "conn.desktopRoot": "Sign in to your Linux desktop and run TailRemote as your regular user instead of root.",
   "conn.activeOtherTab": "This display is active in another tab.",
-  "conn.noWebRTC": "This browser does not support WebRTC.",
+  "conn.noWebRTC": "This browser cannot show the remote desktop. Try another browser.",
   "conn.directionSwitched": "Control switched to the other desktop.",
   "conn.lost": "Connection lost.",
-  "conn.sessionLocked": "Windows is locked. Unlock it on the host or enable Remote Unlock.",
+  "unlock.title": "Unlock your desktop",
+  "unlock.password": "Password",
+  "unlock.submit": "Unlock",
+  "unlock.incorrect": "Incorrect password. Try again.",
+  "unlock.limited": "Too many attempts. Try again in a minute.",
+  "unlock.failed": "Could not unlock. Try again.",
+  "unlock.unavailable": "Unlock this desktop on the host.",
+  "conn.sessionLocked": "The host is locked. Unlock it on the host, then reconnect.",
   "conn.reverseControl": "{name} is controlling this device. Switching will disconnect its remote desktop sessions with this device.",
   "conn.kept": "Existing connection kept.",
   "toolbar.aria": "Desktop controls",
@@ -115,22 +124,9 @@ const EN_DICT = {
   "panel.uploadFolder": "Upload folder",
   "sas.requiresUnlock": "Enable Remote Unlock in the Windows TailRemote app to send Ctrl+Alt+Del.",
   "panel.advanced": "Advanced & diagnostics",
-  "panel.codec": "Codec",
-  "panel.hdr": "HDR",
   "panel.swapCtrlCmd": "Swap Ctrl / Cmd",
-  "panel.automatic": "Automatic",
-  "panel.automaticCodec": "Automatic ({codec})",
   "panel.relayFixAction": "Copy AI fix prompt",
   "panel.relayFixCopied": "Copied",
-  "wol.section": "Offline devices on this LAN",
-  "wol.offline": "Offline",
-  "wol.wake": "Wake",
-  "time.justNow": "just now",
-  "time.minAgo": "{n}m ago",
-  "time.hourAgo": "{n}h ago",
-  "time.dayAgo": "{n}d ago",
-  "wol.sentVia": "Wake packet sent via {host}",
-  "wol.failed": "Could not wake device",
   "panel.relayFixPrompt": "Read https://tailremote.com/SKILL.md and diagnose why TailRemote on {host} is relayed via {path}{detail}, then help me switch to a direct P2P connection.",
   "mode.retina": "Retina",
   "mode.retinaAria": "Retina scaling",
@@ -142,6 +138,7 @@ const EN_DICT = {
   "mode.matchPhysicalTitle": "Change the resolution on the host Mac’s monitor",
   "mode.restore": "Restore",
   "mode.useVirtual": "Use a virtual display",
+  "mode.noPhysicalMonitor": "No physical monitor detected. Add a virtual display to match this screen.",
   "mode.hostResolution": "Host resolution",
   "transfer.uploadFailed": "Upload failed.",
   "transfer.networkError": "Network error during upload.",
@@ -468,6 +465,11 @@ export function initLanguage() {
 }
 
 export function localizeError(raw, code, status) {
+  if (code?.startsWith('unlock-')) {
+    const key = code.slice(7);
+    return t('unlock.' + (key === 'password' ? 'password' : ['incorrect', 'limited', 'unavailable'].includes(key) ? key : 'failed'));
+  }
+  if (code === 'no-physical-monitor') return t('mode.noPhysicalMonitor');
   if (code === 'vdd-not-installed') {
     return "Virtual display isn't installed yet. Add it in TailRemote on Windows.";
   }
@@ -478,6 +480,9 @@ export function localizeError(raw, code, status) {
     return t('conn.sessionLocked');
   }
   const msg = typeof raw === 'string' ? raw.trim() : '';
+  if (/^could not identify physical monitor\.?$/i.test(msg)) {
+    return t('mode.noPhysicalMonitor');
+  }
   if (!msg) return status ? 'Request failed. Please try again.' : 'File upload failed.';
   if (/\bsha-?256\b/i.test(msg) || /\b[0-9a-f]{64}\b/i.test(msg)) {
     return 'Could not verify the downloaded file. Please try again.';
@@ -494,7 +499,7 @@ export function localizeError(raw, code, status) {
     .trim();
   if (
     !cleaned ||
-    /\b(?:coregraphics|cgerror|kcgerror|osstatus|hresult|nserror|nscocoaerrordomain|errno)\b/i.test(cleaned) ||
+    /\b(?:coregraphics|cgerror|kcgerror|osstatus|hresult|nserror|nscocoaerrordomain|errno|webrtc|ice|sdp|hevc|h26[45]|decoder|decode|gpu|domexception|typeerror|invalidstateerror|operationerror|notallowederror|networkerror)\b/i.test(cleaned) ||
     /\b0x[0-9a-f]{4,}\b/i.test(cleaned)
   ) {
     return 'The host could not complete the request. Please try again.';

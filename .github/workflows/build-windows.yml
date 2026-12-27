@@ -12,6 +12,7 @@ on:
       - 'scripts/minify-web.py'
       - 'scripts/minify_web_assets.py'
       - 'tests/windows/**'
+      - 'tests/media/**'
       - '.github/workflows/build-windows.yml'
   pull_request:
     branches:
@@ -24,6 +25,7 @@ on:
       - 'scripts/minify-web.py'
       - 'scripts/minify_web_assets.py'
       - 'tests/windows/**'
+      - 'tests/media/**'
       - '.github/workflows/build-windows.yml'
   workflow_dispatch:
 
@@ -54,7 +56,7 @@ jobs:
       - name: Install esbuild for AST web minification
         shell: pwsh
         run: |
-          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION"
+          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION" terser@5.44.1
           $npmRoot = (npm root -g).Trim()
           $resolved = $null
           foreach ($cand in @(
@@ -102,6 +104,8 @@ jobs:
       - name: Run Windows unit and HTTP contract tests
         shell: pwsh
         run: |
+          python -m pip install --disable-pip-version-check -r windows/requirements-release.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release dependency installation failed' }
           ctest --test-dir "${{ steps.build.outputs.build_dir }}" -C Release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw 'Windows unit tests failed' }
           $httpHost = Join-Path "${{ steps.build.outputs.out_dir }}" 'tailremote-http-test.exe'
@@ -115,6 +119,8 @@ jobs:
         shell: pwsh
         run: |
           ./windows/release.ps1 -Architecture x64 -Version "${{ steps.meta.outputs.version }}" -Cache "${{ steps.meta.outputs.cache }}" -SkipBuild
+          python windows/tests/verify_packaged_release.py "dist/TailRemote-${{ steps.meta.outputs.version }}-windows-x64-setup.exe" "dist/TailRemote-${{ steps.meta.outputs.version }}-windows-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaged release verification failed' }
 
       - name: Upload unsigned Windows x64 binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

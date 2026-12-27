@@ -137,8 +137,8 @@ size_t tr_vaapi_pack_h264_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
 
     if (profile_idc == 100) {
         bs_put_ue(&bs, 1); /* chroma_format_idc = 4:2:0 */
-        bs_put_ue(&bs, 0); /* bit_depth_luma_minus8 */
-        bs_put_ue(&bs, 0); /* bit_depth_chroma_minus8 */
+        bs_put_ue(&bs, enc->hdr ? 2 : 0); /* bit_depth_luma_minus8 */
+        bs_put_ue(&bs, enc->hdr ? 2 : 0); /* bit_depth_chroma_minus8 */
         bs_put_bits(&bs, 0, 1); /* qpprime_y_zero_transform_bypass_flag */
         bs_put_bits(&bs, 0, 1); /* seq_scaling_matrix_present_flag */
     }
@@ -264,11 +264,11 @@ size_t tr_vaapi_pack_h264_slice_hdr(const tr_vaapi_ctx_t *enc, bool is_idr,
     return pack_slice_annexb(&bs, hdr, 1, out, out_cap, out_bits);
 }
 
-static void bs_put_hevc_ptl(tr_bs_t *bs, uint8_t level_idc) {
+static void bs_put_hevc_ptl(tr_bs_t *bs, uint8_t level_idc, bool hdr) {
     bs_put_bits(bs, 0, 2); /* general_profile_space */
     bs_put_bits(bs, 0, 1); /* general_tier_flag = Main */
-    bs_put_bits(bs, 1, 5); /* general_profile_idc = Main */
-    bs_put_bits(bs, 1U << 30, 32); /* general_profile_compatibility_flag[1] */
+    bs_put_bits(bs, hdr ? 2 : 1, 5);
+    bs_put_bits(bs, 1U << (hdr ? 29 : 30), 32);
     bs_put_bits(bs, 1, 1); /* general_progressive_source_flag */
     bs_put_bits(bs, 0, 1); /* general_interlaced_source_flag */
     bs_put_bits(bs, 1, 1); /* general_non_packed_constraint_flag */
@@ -289,7 +289,7 @@ size_t tr_vaapi_pack_hevc_vps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     bs_put_bits(&bs, 0, 3);      /* vps_max_sub_layers_minus1 */
     bs_put_bits(&bs, 1, 1);      /* vps_temporal_id_nesting_flag */
     bs_put_bits(&bs, 0xFFFFU, 16); /* vps_reserved_0xffff_16bits */
-    bs_put_hevc_ptl(&bs, enc->level_idc);
+    bs_put_hevc_ptl(&bs, enc->level_idc, enc->hdr);
     bs_put_bits(&bs, 0, 1);      /* vps_sub_layer_ordering_info_present_flag */
     bs_put_ue(&bs, 1);           /* vps_max_dec_pic_buffering_minus1[0] */
     bs_put_ue(&bs, 0);           /* vps_max_num_reorder_pics[0] */
@@ -311,7 +311,7 @@ size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     bs_put_bits(&bs, 0, 4); /* sps_video_parameter_set_id */
     bs_put_bits(&bs, 0, 3); /* sps_max_sub_layers_minus1 */
     bs_put_bits(&bs, 1, 1); /* sps_temporal_id_nesting_flag */
-    bs_put_hevc_ptl(&bs, enc->level_idc);
+    bs_put_hevc_ptl(&bs, enc->level_idc, enc->hdr);
     bs_put_ue(&bs, 0); /* sps_seq_parameter_set_id */
     bs_put_ue(&bs, 1); /* chroma_format_idc = 4:2:0 */
     uint32_t coded_w = enc->aligned_w;
@@ -328,8 +328,8 @@ size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
         bs_put_ue(&bs, (coded_h - enc->enc_h) / 2U);
     }
 
-    bs_put_ue(&bs, 0); /* bit_depth_luma_minus8 */
-    bs_put_ue(&bs, 0); /* bit_depth_chroma_minus8 */
+    bs_put_ue(&bs, enc->hdr ? 2 : 0); /* bit_depth_luma_minus8 */
+    bs_put_ue(&bs, enc->hdr ? 2 : 0); /* bit_depth_chroma_minus8 */
     bs_put_ue(&bs, 4); /* log2_max_pic_order_cnt_lsb_minus4 */
     bs_put_bits(&bs, 0, 1); /* sps_sub_layer_ordering_info_present_flag */
     bs_put_ue(&bs, 1); /* sps_max_dec_pic_buffering_minus1[0] */
@@ -365,9 +365,9 @@ size_t tr_vaapi_pack_hevc_sps(const tr_vaapi_ctx_t *enc, uint8_t *out, size_t ou
     bs_put_bits(&bs, 5, 3); /* video_format = unspecified */
     bs_put_bits(&bs, 0, 1); /* video_full_range_flag = 0 (limited) */
     bs_put_bits(&bs, 1, 1); /* colour_description_present_flag */
-    bs_put_bits(&bs, 1, 8); /* colour_primaries = BT.709 */
-    bs_put_bits(&bs, 13, 8); /* transfer_characteristics = sRGB */
-    bs_put_bits(&bs, 1, 8); /* matrix_coefficients = BT.709 */
+    bs_put_bits(&bs, enc->hdr ? 9 : 1, 8);
+    bs_put_bits(&bs, enc->hdr ? 16 : 13, 8);
+    bs_put_bits(&bs, enc->hdr ? 9 : 1, 8);
     bs_put_bits(&bs, 0, 1); /* chroma_loc_info_present_flag */
     bs_put_bits(&bs, 0, 1); /* neutral_chroma_indication_flag */
     bs_put_bits(&bs, 0, 1); /* field_seq_flag */

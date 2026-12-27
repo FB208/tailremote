@@ -4,6 +4,32 @@ const CLIENT_ID_KEY = 'tailremote.clientId';
 const CLIENT_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
 let cachedClientId = '';
 
+function resolveStorage(kind) {
+  if (kind === 'localStorage') return localStorage;
+  if (kind === 'sessionStorage') return sessionStorage;
+  return null;
+}
+
+export function readStorage(kind, key) {
+  try {
+    return resolveStorage(kind)?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeStorage(kind, key, value) {
+  try {
+    resolveStorage(kind)?.setItem(key, value);
+  } catch {}
+}
+
+export function removeStorage(kind, key) {
+  try {
+    resolveStorage(kind)?.removeItem(key);
+  } catch {}
+}
+
 function generateClientId() {
   const c = globalThis.crypto;
   if (c?.randomUUID) return c.randomUUID();

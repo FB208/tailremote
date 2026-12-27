@@ -299,4 +299,135 @@ final class WakeOnLANTests: XCTestCase {
         XCTAssertEqual(SettingsStore.loadSkippedUpdateVersion(from: url), "1.2.3")
         XCTAssertEqual(WakeOnLAN.loadCachedPeers(from: url)["node-1"]?.mac, "10:20:30:40:50:60")
     }
+
+    func testOverlappingSubnetsMatchingAndRouting() throws {
+        let local25 = LANInterface(name: "en0", mac: "AA:11:22:33:44:01", ip: "192.168.1.10", broadcast: "192.168.1.127", subnet: "192.168.1.0/25")
+        let local24 = LANInterface(name: "en1", mac: "AA:11:22:33:44:02", ip: "192.168.1.11", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")
+        let targetIn25 = LANInterface(name: "en0", mac: "12:34:56:78:9A:01", ip: "192.168.1.50", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")
+        let targetOut25 = LANInterface(name: "en0", mac: "12:34:56:78:9A:02", ip: "192.168.1.200", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")
+        let target25On24 = LANInterface(name: "en0", mac: "12:34:56:78:9A:03", ip: "192.168.1.50", broadcast: "192.168.1.127", subnet: "192.168.1.0/25")
+        let targetNoIP24 = LANInterface(name: "en0", mac: "12:34:56:78:9A:04", ip: "", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")
+        let targetNoIP25 = LANInterface(name: "en0", mac: "12:34:56:78:9A:05", ip: "", broadcast: "192.168.1.255", subnet: "192.168.1.0/25")
+        let relay24 = DesktopPeer(
+            id: "node-relay",
+            name: "Relay Host",
+            available: true,
+            url: URL(string: "https://relay-host.tailnet.ts.net:7443"),
+            lan: [local24]
+        )
+
+        // Predicate checks: unequal overlapping prefixes, absent IP, malformed IP, multiple local interfaces
+        XCTAssertEqual(WakeOnLAN.findMatchingLAN(interfaces: [local25], subnet: "192.168.1.0/24", ip: "192.168.1.50"), local25)
+        XCTAssertNil(WakeOnLAN.findMatchingLAN(interfaces: [local25], subnet: "192.168.1.0/24", ip: "192.168.1.200"))
+        XCTAssertNil(WakeOnLAN.findMatchingLAN(interfaces: [local25], subnet: "192.168.1.0/24", ip: nil))
+        XCTAssertEqual(WakeOnLAN.findMatchingLAN(interfaces: [local25], subnet: "192.168.1.0/25", ip: nil), local25)
+        XCTAssertNil(WakeOnLAN.findMatchingLAN(interfaces: [local25], subnet: "192.168.1.0/25", ip: "not-an-ip"))
+        XCTAssertNil(WakeOnLAN.findMatchingLAN(interfaces: [local25], subnet: "not-a-cidr", ip: nil))
+        XCTAssertEqual(WakeOnLAN.findMatchingLAN(interfaces: [local25, local24], subnet: "192.168.1.0/24", ip: "192.168.1.200"), local24)
+
+        // 1. Local /25 -> reachable target .50 (cached .255): wakes locally with matched .127 broadcast
+        var sentLocal: (String, String?)?
+        let r1 = try WakeOnLAN.wakeInterfaces(
+            [targetIn25], onlinePeers: [relay24], localDeviceName: "Mac", localLANs: [local25],
+            localSender: { mac, bcast in sentLocal = (mac, bcast) },
+            relaySender: { _, _, _ in XCTFail("Should not relay reachable target"); return "" }
+        )
+        XCTAssertEqual(r1, WakeResult(mac: targetIn25.mac, via: "Mac", relayed: false))
+        XCTAssertEqual(sentLocal?.1, "192.168.1.127")
+
+        // 2. Local /25 -> unreachable target .200: relays to /24 peer with nil broadcast (omits cached .255)
+        var relayedBcast: String? = "sentinel"
+        let r2 = try WakeOnLAN.wakeInterfaces(
+            [targetOut25], onlinePeers: [relay24], localDeviceName: "Mac", localLANs: [local25],
+            localSender: { _, _ in XCTFail("Should not wake .200 locally on /25") },
+            relaySender: { _, _, bcast in relayedBcast = bcast; return "Relay Host" }
+        )
+        XCTAssertEqual(r2, WakeResult(mac: targetOut25.mac, via: "Relay Host", relayed: true))
+        XCTAssertNil(relayedBcast)
+
+        // 3. Explicit broadcastOverride is forwarded to relay when set
+        relayedBcast = nil
+        _ = try WakeOnLAN.wakeInterfaces(
+            [targetOut25], broadcastOverride: "192.168.1.255", onlinePeers: [relay24],
+            localDeviceName: "Mac", localLANs: [local25],
+            localSender: { _, _ in XCTFail("Should not wake .200 locally on /25") },
+            relaySender: { _, _, bcast in relayedBcast = bcast; return "Relay Host" }
+        )
+        XCTAssertEqual(relayedBcast, "192.168.1.255")
+
+        // 4. Reverse overlap: local /24 -> target .50 (cached /25, .127) wakes locally with .255
+        sentLocal = nil
+        _ = try WakeOnLAN.wakeInterfaces(
+            [target25On24], onlinePeers: [], localDeviceName: "Mac", localLANs: [local24],
+            localSender: { mac, bcast in sentLocal = (mac, bcast) },
+            relaySender: { _, _, _ in XCTFail("Should wake locally on /24"); return "" }
+        )
+        XCTAssertEqual(sentLocal?.1, "192.168.1.255")
+
+        // 5. Absent target IP: /24 does not match local /25 (relays); /25 matches local /25 with .127
+        relayedBcast = "sentinel"
+        let r5a = try WakeOnLAN.wakeInterfaces(
+            [targetNoIP24], onlinePeers: [relay24], localDeviceName: "Mac", localLANs: [local25],
+            localSender: { _, _ in XCTFail("Absent IP /24 must not match local /25") },
+            relaySender: { _, _, bcast in relayedBcast = bcast; return "Relay Host" }
+        )
+        XCTAssertTrue(r5a.relayed)
+        XCTAssertNil(relayedBcast)
+
+        sentLocal = nil
+        let r5b = try WakeOnLAN.wakeInterfaces(
+            [targetNoIP25], onlinePeers: [], localDeviceName: "Mac", localLANs: [local25],
+            localSender: { mac, bcast in sentLocal = (mac, bcast) },
+            relaySender: { _, _, _ in XCTFail("Absent IP /25 must match local /25"); return "" }
+        )
+        XCTAssertFalse(r5b.relayed)
+        XCTAssertEqual(sentLocal?.1, "192.168.1.127")
+
+        // 6. Multiple local interfaces: .200 skips /25 en0 and uses /24 en1 (.255)
+        sentLocal = nil
+        _ = try WakeOnLAN.wakeInterfaces(
+            [targetOut25], onlinePeers: [], localDeviceName: "Mac", localLANs: [local25, local24],
+            localSender: { mac, bcast in sentLocal = (mac, bcast) },
+            relaySender: { _, _, _ in XCTFail("Should match second local interface"); return "" }
+        )
+        XCTAssertEqual(sentLocal?.1, "192.168.1.255")
+
+        // 7. Default local sender uses supplied localLANs snapshot and rejects foreign explicit override with 400 without relay fallthrough
+        do {
+            _ = try WakeOnLAN.wakeInterfaces(
+                [targetIn25], broadcastOverride: "192.168.1.255", onlinePeers: [relay24],
+                localDeviceName: "Mac", localLANs: [local25],
+                relaySender: { _, _, _ in XCTFail("Foreign explicit override must not fall through to relay"); return "" }
+            )
+            XCTFail("Expected HTTP 400 for foreign explicit broadcast override")
+        } catch let err as PlatformError {
+            XCTAssertEqual(err.status, 400)
+        }
+    }
+
+    @MainActor
+    func testWakeablePeersPayloadUsesMatchedLocalBroadcast() {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wol-status-\(UUID().uuidString)")
+        let url = dir.appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let reachable = DesktopPeer(
+            id: "node-in", name: "Reachable", available: true, deviceType: "desktop",
+            url: URL(string: "https://reachable.tailnet.ts.net:7443"),
+            lan: [LANInterface(name: "en0", mac: "12:34:56:78:9A:11", ip: "192.168.1.50", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")]
+        )
+        let unreachable = DesktopPeer(
+            id: "node-out", name: "Unreachable", available: true, deviceType: "desktop",
+            url: URL(string: "https://unreachable.tailnet.ts.net:7443"),
+            lan: [LANInterface(name: "en0", mac: "12:34:56:78:9A:22", ip: "192.168.1.200", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")]
+        )
+        WakeOnLAN.cacheOnlinePeers([reachable, unreachable], to: url)
+
+        let local25 = LANInterface(name: "en0", mac: "AA:11:22:33:44:01", ip: "192.168.1.10", broadcast: "192.168.1.127", subnet: "192.168.1.0/25")
+        let host = HostController()
+        let payload = host.wakeablePeersPayload(localLANs: [local25], wolCacheURL: url)
+        XCTAssertEqual(payload.count, 1)
+        XCTAssertEqual(payload.first?["id"] as? String, "node-in")
+        XCTAssertEqual(payload.first?["broadcast"] as? String, "192.168.1.127")
+    }
 }

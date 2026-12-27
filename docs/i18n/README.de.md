@@ -47,16 +47,16 @@
 Lass es von deinem KI-Agenten installieren:
 
 ```text
-Lies https://tailremote.com/SKILL.md und installiere TailRemote auf diesem Rechner.
+Lies https://tailremote.com/SKILL.md und installiere TailRemote auf diesem Rechner
 ```
 
 Oder auf dem traditionellen Weg:
 
 | Plattform | Voraussetzungen | Direkter Download |
 | :--- | :--- | :--- |
-| **macOS** | macOS 13.0+ (Apple Silicon) | [TailRemote-arm64.dmg](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-arm64.dmg) (0,57 MB) · [R2-Mirror](https://dl.tailremote.com/releases/latest/TailRemote-arm64.dmg) |
+| **macOS** | macOS 13.0+ (Apple Silicon) | [TailRemote-arm64.dmg](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-arm64.dmg) (0,51 MB) · [R2-Mirror](https://dl.tailremote.com/releases/latest/TailRemote-arm64.dmg) |
 | **Windows** | Windows 10 / 11 (x64) | [TailRemote-windows-x64-setup.exe](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-windows-x64-setup.exe) (0,53 MB) · [Portable .zip](https://github.com/LewisOrton/tailremote/releases/latest/download/TailRemote-windows-x64.zip) · [R2-Mirror](https://dl.tailremote.com/releases/latest/TailRemote-windows-x64-setup.exe) |
-| **Linux** | Wayland · Arch (x86_64) · Ubuntu / Debian (amd64 / arm64) | [Arch `.pkg.tar.zst` & Ubuntu/Debian `.deb`](https://github.com/LewisOrton/tailremote/releases/latest) (~0,30 MB) · [Support-Matrix](../../linux/README.md) |
+| **Linux** | Wayland · Arch (x86_64) · Ubuntu / Debian (amd64 / arm64) | [Arch `.pkg.tar.zst` & Ubuntu/Debian `.deb`](https://github.com/LewisOrton/tailremote/releases/latest) (~0,33 MB) · [Support-Matrix](../../linux/README.md) |
 
 1. **Host installieren** - unter macOS **TailRemote.app** in `/Applications` ziehen und **Bildschirmaufnahme** sowie **Bedienungshilfen** erlauben; unter Windows das Installationsprogramm ausführen (siehe [windows/README.md](../../windows/README.md)); unter Linux (Wayland) das `.pkg.tar.zst`- oder `.deb`-Paket installieren und `tailremote-host.service` aktivieren (vollständige Support-Matrix in [linux/README.md](../../linux/README.md)).
 2. **HTTPS-Zertifikate** („HTTPS Certificates“) in deiner [Tailscale Admin Console](https://login.tailscale.com/admin/dns) aktivieren - oder TailRemote in den **LAN / VPN**-Modus für lokale Netze, Headscale, NetBird, ZeroTier oder eigenes WireGuard schalten.
@@ -116,10 +116,11 @@ Oder auf dem traditionellen Weg:
 
 <br />
 
-- **Eigene reine C-WebRTC-Engine (`TailRTC`)** - Ersetzt Googles mehrere MB großes `libwebrtc` durch einen schlanken C11-Stack ([`tailrtc/`](../../tailrtc/README.md)) mit Hardware-HEVC/H.264-Video (`VideoToolbox`, NVENC, AMF, QuickSync, VA-API), Opus-Audio (Apple `AudioToolbox` auf macOS, integriertes `TailOpus` auf Windows & Linux), Überlastkontrolle und Datenkanälen. Verkleinert die signierte macOS `.dmg` auf **`0,57 MB`**.
+- **Eigene reine C-WebRTC-Engine (`TailRTC`)** - Ersetzt Googles mehrere MB großes `libwebrtc` durch einen schlanken C11-Stack ([`tailrtc/`](../../tailrtc/README.md)) mit Hardware-HEVC/H.264-Video (`VideoToolbox`, NVENC, AMF, QuickSync, VA-API), Opus-Audio (Apple `AudioToolbox` auf macOS, integriertes `TailOpus` auf Windows & Linux), Überlastkontrolle und Datenkanälen. Verkleinert die signierte macOS `.dmg` auf **`0,51 MB`**.
 - **Native Hosts ohne Frameworks** - Direkt gegen OS-APIs geschrieben: reines AppKit + `Network.framework` auf macOS, reines Win32/Direct2D + Winsock2 auf Windows (`0,53 MB` Installer) sowie eine native C11-Wayland-Hub-UI, PipeWire-Audio, Wayland-/Portal-Capture & -Eingabe, Zwischenablage, automatisches Display-Aufwecken & Ruhezustandssperre und Wake-on-LAN unter Linux ([linux/README.md](../../linux/README.md)). Kein WebView, kein FFmpeg, keine externen DLLs.
 - **Für Desktop und Touch gebaut** - Öffnet auf macOS und Windows rahmenlose Desktop-Fenster bzw. unter Linux die native Wayland-Hub-UI; auf Smartphones und Tablets bietet TailRemote einen flüssigen lokalen Cursor, schwebende Touch-Steuerung mit einhändigem Halten-und-Ziehen, OS-abhängige Modifikatortasten (`⌘ ⌃ ⌥ ⇧` / `Ctrl Win Alt`), die Stream-Modi **`Maxxing`** / **`Datensparmodus`** sowie 3-Zonen-Drag-and-Drop (**Downloads**, **Desktop**, **Zwischenablage**).
-- **Virtuelle Bildschirme & Fernentsperrung** - Native HiDPI-Retina-Bildschirme auf Headless-Macs, 1-Klick-Installation des Open-Source-VDD auf Windows mit SHA-256-Prüfung, native virtuelle Bildschirme unter Linux (Hyprland, Sway, GNOME und KDE Plasma 6) sowie ein winziger lokaler `SMAppService`-LaunchDaemon / Windows-Dienst für Sperrbildschirm- und UAC-Eingaben.
+- **Virtuelle Bildschirme & Fernentsperrung** - Native HiDPI-Retina-Bildschirme auf Headless-Macs, 1-Klick-Installation des Open-Source-VDD auf Windows mit SHA-256-Prüfung, native virtuelle Bildschirme unter Linux (Hyprland, Sway, GNOME und KDE Plasma 6) sowie ein winziger lokaler `SMAppService`-LaunchDaemon / Windows-Dienst für Sperrbildschirm (Ctrl+Alt+Del), UAC-Abfragen und Programme mit Administratorrechten wie den Task-Manager.
+- **Für reale Grenzfälle gebaut** - Bidirektionale Zwischenablage und Streaming-Drag-and-Drop-Dateiübertragung direkt per P2P ohne Cloud-Relay, präzise Koordinatenabbildung bei gemischtem DPI und Multi-Monitor-Setups, vollständige CJK-IME- und plattformübergreifende Tastenbelegung, automatischer Software-H.264-Fallback auf älteren oder GPU-losen Hosts sowie TWCC-Staukontrolle mit automatischer Wiederverbindung bei Paketverlust.
 
 <br />
 

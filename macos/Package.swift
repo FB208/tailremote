@@ -2,36 +2,6 @@
 import Foundation
 import PackageDescription
 
-let skipWebRTC = ProcessInfo.processInfo.environment["TAILREMOTE_SKIP_WEBRTC"] == "1"
-let localWebRTCPath = ProcessInfo.processInfo.environment["TAILREMOTE_WEBRTC_LOCAL_PATH"]
-
-var packageDeps: [Package.Dependency] = []
-var packageTargets: [Target] = []
-let webrtcDep: Target.Dependency?
-
-func resolveBinaryTargetPath(_ rawPath: String) -> String {
-    guard rawPath.hasPrefix("/") else { return rawPath }
-    let baseComponents = URL(fileURLWithPath: #filePath).deletingLastPathComponent().standardizedFileURL.pathComponents
-    let targetComponents = URL(fileURLWithPath: rawPath).standardizedFileURL.pathComponents
-    var common = 0
-    while common < baseComponents.count && common < targetComponents.count && baseComponents[common] == targetComponents[common] {
-        common += 1
-    }
-    let up = Array(repeating: "..", count: baseComponents.count - common)
-    let down = targetComponents[common...]
-    return (up + down).joined(separator: "/")
-}
-
-if skipWebRTC {
-    webrtcDep = nil
-} else if let localWebRTCPath, !localWebRTCPath.isEmpty {
-    packageTargets.append(.binaryTarget(name: "WebRTC", path: resolveBinaryTargetPath(localWebRTCPath)))
-    webrtcDep = "WebRTC"
-} else {
-    packageDeps.insert(.package(url: "https://github.com/stasel/WebRTC.git", exact: "158.0.0"), at: 0)
-    webrtcDep = .product(name: "WebRTC", package: "WebRTC")
-}
-
 let tailrtcRoot = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .deletingLastPathComponent()
@@ -82,38 +52,28 @@ let mbedtlsSSLLib = dtlsServerOnly
     ? "\(mbedtlsPrefix)/lib/libmbedtls_srv.a"
     : "\(mbedtlsPrefix)/lib/libmbedtls.a"
 
-packageTargets.append(contentsOf: [
-    .target(
-        name: "CTailRTC",
-        cSettings: [
-            .unsafeFlags(cTailRTCCFlags)
-        ],
-        linkerSettings: [
-            .unsafeFlags([
-                mbedtlsSSLLib,
-                "\(mbedtlsPrefix)/lib/libmbedx509.a",
-                "\(mbedtlsPrefix)/lib/libmbedcrypto.a"
-            ]),
-            .linkedFramework("Security"),
-            .linkedFramework("CoreFoundation")
-        ]
-    ),
-    .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
-    .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "VirtualDisplay"]),
-    .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
-])
-
-if let webrtcDep {
-    packageTargets.append(contentsOf: [
-        .target(name: "RTCAudioDeviceSupport", dependencies: [webrtcDep]),
-        .testTarget(name: "MediaTransportTests", dependencies: ["TailRemote", "RTCAudioDeviceSupport", webrtcDep])
-    ])
-}
-
 let package = Package(
     name: "TailRemote",
     platforms: [.macOS(.v13)],
     products: [.executable(name: "TailRemote", targets: ["TailRemote"])],
-    dependencies: packageDeps,
-    targets: packageTargets
+    targets: [
+        .target(
+            name: "CTailRTC",
+            cSettings: [
+                .unsafeFlags(cTailRTCCFlags)
+            ],
+            linkerSettings: [
+                .unsafeFlags([
+                    mbedtlsSSLLib,
+                    "\(mbedtlsPrefix)/lib/libmbedx509.a",
+                    "\(mbedtlsPrefix)/lib/libmbedcrypto.a"
+                ]),
+                .linkedFramework("Security"),
+                .linkedFramework("CoreFoundation")
+            ]
+        ),
+        .target(name: "VirtualDisplay", linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]),
+        .executableTarget(name: "TailRemote", dependencies: ["CTailRTC", "VirtualDisplay"]),
+        .testTarget(name: "HostHTTPServerTests", dependencies: ["TailRemote"])
+    ]
 )

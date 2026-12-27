@@ -51,7 +51,7 @@ package_tar_xz() {
         return 0
     fi
     COPYFILE_DISABLE=1 tar -C "$(dirname "$app")" -cf - "$(basename "$app")" \
-        | xz --arm64 --lzma2=preset=9e > "$tar_xz_path"
+        | xz --arm64 --lzma2=preset=9e,lc=2,lp=2 > "$tar_xz_path"
 }
 
 verify_codesign_metadata() {
@@ -82,6 +82,9 @@ ln -s /Applications "$staging/Applications"
 
 hdiutil create -volname "TailRemote" -srcfolder "$staging" -fs HFS+ -fsargs "-c c=64,a=16,e=16" -layout NONE -ov -format ULMO "$dmg_path" >/dev/null
 rm -rf "$staging"
+if [[ "$arch" == "arm64" ]]; then
+    python3 repack-dmg.py "$dmg_path" "$app/Contents/MacOS/TailRemote"
+fi
 
 codesign --force --sign "$SIGN_IDENTITY" --timestamp "$dmg_path"
 
@@ -101,6 +104,8 @@ xcrun stapler validate "$dmg_path"
 spctl -a -t open --context context:primary-signature -vvv "$dmg_path"
 
 ditto -c -k --norsrc --noextattr --keepParent "$app" "$zip_path"
+python3 repack-zip.py "$zip_path"
+unzip -t "$zip_path"
 package_tar_xz
 
 echo "Notarized and verified:"

@@ -423,6 +423,72 @@ inline bool writeFileAtomicExclusive(const std::wstring& targetPath,
     return true;
 }
 
+inline constexpr const wchar_t* kProtectedInstallDirSddl =
+    L"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+inline constexpr const wchar_t* kProtectedInstallFileSddl =
+    L"O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;BU)";
+
+inline bool applyProtectedInstallSecurity(const std::wstring& path,
+                                          bool expectDirectory,
+                                          DWORD* winErrOut = nullptr) {
+    if (winErrOut) *winErrOut = 0;
+    if (path.empty() || isPathOrAncestorReparsePoint(path)) {
+        if (winErrOut) *winErrOut = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
+    enableProcessPrivilege(SE_RESTORE_NAME);
+
+    const wchar_t* sddl = expectDirectory ? kProtectedInstallDirSddl : kProtectedInstallFileSddl;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr)) {
+        if (winErrOut) *winErrOut = GetLastError();
+        return false;
+    }
+
+    HANDLE handle = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        LocalFree(sd);
+        if (winErrOut) *winErrOut = err;
+        return false;
+    }
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != expectDirectory) {
+        CloseHandle(handle);
+        LocalFree(sd);
+        if (winErrOut) *winErrOut = ERROR_ACCESS_DENIED;
+        return false;
+    }
+
+    PSID ownerSid = nullptr;
+    BOOL ownerDefaulted = FALSE;
+    PACL dacl = nullptr;
+    BOOL daclPresent = FALSE;
+    BOOL daclDefaulted = FALSE;
+    bool ok = GetSecurityDescriptorOwner(sd, &ownerSid, &ownerDefaulted) && ownerSid != nullptr &&
+              GetSecurityDescriptorDacl(sd, &daclPresent, &dacl, &daclDefaulted) && daclPresent && dacl != nullptr;
+    DWORD secErr = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok) {
+        secErr = SetSecurityInfo(
+            handle, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            ownerSid, nullptr, dacl, nullptr);
+        ok = (secErr == ERROR_SUCCESS);
+    }
+
+    CloseHandle(handle);
+    LocalFree(sd);
+    if (!ok && winErrOut) *winErrOut = secErr;
+    return ok;
+}
+
 inline bool isTrustedServicePrincipal(PSID sid) {
     if (!sid || !IsValidSid(sid)) return false;
     if (IsWellKnownSid(sid, WinLocalSystemSid) || IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) return true;

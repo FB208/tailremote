@@ -63,7 +63,6 @@ export function createZoom(stage, video) {
   function getBottomSlack() {
     if (!isTouchMode() || !viewport) return 0;
     if (cachedBottomSlack !== null) return cachedBottomSlack;
-    const maxSlack = Math.max(72, viewport.height * 0.25);
     const viewBottom = viewport.top + viewport.height;
     let inset = 0;
     if (mouseDockEl && !mouseDockEl.hidden && !mouseDockEl.classList.contains('dock-hidden')) {
@@ -74,7 +73,7 @@ export function createZoom(stage, video) {
       const r = dockKeyboardEl.getBoundingClientRect();
       if (r.height > 0) inset = Math.max(inset, viewBottom - r.top);
     }
-    cachedBottomSlack = inset > 0 ? Math.max(72, Math.min(maxSlack, inset + 12)) : 72;
+    cachedBottomSlack = Math.max(viewport.height / 3, inset > 0 ? inset + 12 : 72);
     return cachedBottomSlack;
   }
 

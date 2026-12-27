@@ -100,6 +100,8 @@ try {
     if (-not $pythonExe) {
         throw "A working Python 3 interpreter is required to minify Web assets and package Windows release artifacts."
     }
+    & $pythonExe @pythonArgs -m pip install --disable-pip-version-check -r "$PSScriptRoot/requirements-release.txt"
+    if ($LASTEXITCODE -ne 0) { throw 'Windows release dependency installation failed' }
     if (Test-Path -LiteralPath $minifyScript) {
         & $pythonExe @pythonArgs $minifyScript (Join-Path $bundle 'Web')
         if ($LASTEXITCODE -ne 0) { throw 'Web asset minification failed' }
@@ -110,76 +112,8 @@ try {
     }
     $zipPath=Join-Path (Resolve-Path $OutputDir).Path "TailRemote-$Version-windows-$Architecture.zip"
     if(Test-Path -LiteralPath $zipPath){ Remove-Item -LiteralPath $zipPath -Force }
-    if ($pythonExe) {
-        $zipScript = @'
-import os, struct, sys, zipfile, zlib
-
-root, dst = sys.argv[1], sys.argv[2]
-base = os.path.dirname(root)
-files = [
-    (os.path.join(dp, fn), os.path.relpath(os.path.join(dp, fn), base).replace("\\", "/"))
-    for dp, _, fs in os.walk(root)
-    for fn in sorted(fs)
-]
-
-zopfli_raw = None
-try:
-    import zopfli.zlib as _zz
-    zopfli_raw = lambda b: _zz.compress(b, numiterations=5)[2:-4]
-except Exception:
-    try:
-        import zopfli.deflate as _zd
-        zopfli_raw = lambda b: _zd.compress(b, numiterations=5)
-    except Exception:
-        zopfli_raw = None
-
-if zopfli_raw is None:
-    with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for full, arc in files:
-            z.write(full, arc)
-else:
-    entries = []
-    with open(dst, "wb") as out:
-        for full, arc in files:
-            with open(full, "rb") as f:
-                data = f.read()
-            zi = zipfile.ZipInfo.from_file(full, arc)
-            zi.compress_type = zipfile.ZIP_DEFLATED
-            zi.CRC = zlib.crc32(data) & 0xFFFFFFFF
-            zi.file_size = len(data)
-            comp = zopfli_raw(data)
-            zi.compress_size = len(comp)
-            zi.header_offset = out.tell()
-            out.write(zi.FileHeader(zip64=False))
-            out.write(comp)
-            entries.append(zi)
-        cd_offset = out.tell()
-        for zi in entries:
-            fname = zi.filename.encode("utf-8") if zi.flag_bits & 0x800 else zi.filename.encode("cp437")
-            dt = zi.date_time
-            dosdate = (dt[0] - 1980) << 9 | dt[1] << 5 | dt[2]
-            dostime = dt[3] << 11 | dt[4] << 5 | (dt[5] // 2)
-            out.write(struct.pack(
-                "<4sHHHHHHIIIHHHHHII",
-                b"PK\x01\x02", (zi.create_system << 8) | zi.create_version, zi.extract_version,
-                zi.flag_bits, zi.compress_type, dostime, dosdate,
-                zi.CRC, zi.compress_size, zi.file_size,
-                len(fname), len(zi.extra), len(zi.comment),
-                0, zi.internal_attr, zi.external_attr, zi.header_offset
-            ))
-            out.write(fname + zi.extra + zi.comment)
-        cd_size = out.tell() - cd_offset
-        out.write(struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, len(entries), len(entries), cd_size, cd_offset, 0))
-    with zipfile.ZipFile(dst, "r") as z:
-        bad = z.testzip()
-        if bad is not None:
-            raise RuntimeError(f"ZIP integrity check failed on {bad}")
-'@
-        & $pythonExe @pythonArgs -c $zipScript $bundle $zipPath
-        if ($LASTEXITCODE -ne 0) { throw "Failed to create ZIP archive at $zipPath" }
-    } else {
-        Compress-Archive -Path $bundle -DestinationPath $zipPath -CompressionLevel Optimal
-    }
+    & $pythonExe @pythonArgs "$PSScriptRoot/package_payload.py" zip $bundle $zipPath
+    if ($LASTEXITCODE -ne 0) { throw "Zopfli 15 ZIP packaging failed (Python zopfli module required)." }
     Write-Output $zipPath
 
     $setupSrc=Join-Path $out 'TailRemote.Setup.exe'
@@ -201,69 +135,10 @@ public static class TailRemoteResEmbed {
 }
 "@
         }
-        if (-not $pythonExe) {
-            throw "Python is required to build and compress the setup.exe payload with BCJ x86 + LZMA1."
-        }
-        $lzmaPath=Join-Path $stage 'payload.trl1'
-        $lzmaScript = @'
-import hashlib, io, lzma, os, struct, sys, tarfile
-
-bundle_dir, dst_path = sys.argv[1], sys.argv[2]
-base_dir = os.path.dirname(bundle_dir)
-
-files = []
-for dp, _, fs in os.walk(bundle_dir):
-    for fn in fs:
-        full = os.path.join(dp, fn)
-        arc = os.path.relpath(full, base_dir).replace("\\", "/")
-        if len(arc.encode("utf-8")) >= 100:
-            raise RuntimeError(f"Staged tar path exceeds ustar 99-byte limit: {arc!r}")
-        ext = os.path.splitext(fn)[1].lower()
-        is_pe = ext in (".exe", ".com", ".dll")
-        files.append((0 if is_pe else 1, ext, arc, full))
-
-files.sort(key=lambda item: (item[0], item[1], item[2]))
-
-tar_buf = io.BytesIO()
-with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-    for _, _, arc, full in files:
-        with open(full, "rb") as f:
-            data = f.read()
-        ti = tarfile.TarInfo(name=arc)
-        ti.size = len(data)
-        ti.mode = 0o644
-        ti.uid = 0
-        ti.gid = 0
-        ti.uname = ""
-        ti.gname = ""
-        ti.mtime = 0
-        tf.addfile(ti, io.BytesIO(data))
-
-raw = tar_buf.getvalue()
-if not raw or len(raw) > 128 * 1024 * 1024:
-    raise RuntimeError(f"Invalid payload.tar size: {len(raw)}")
-raw_sha256 = hashlib.sha256(raw).hexdigest()
-
-lc, lp, pb = 3, 0, 1
-dict_size = 16 * 1024 * 1024
-filters = [
-    {"id": lzma.FILTER_X86},
-    {"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "lc": lc, "lp": lp, "pb": pb, "dict_size": dict_size},
-]
-comp = lzma.compress(raw, format=lzma.FORMAT_RAW, filters=filters)
-decomp = lzma.decompress(comp, format=lzma.FORMAT_RAW, filters=filters)
-if hashlib.sha256(decomp).hexdigest() != raw_sha256 or decomp != raw:
-    raise RuntimeError("LZMA1+BCJ round-trip SHA-256 verification failed")
-
-prop = lc + lp * 9 + pb * 45
-header = struct.pack("<4sBIQ", b"TRL1", prop, dict_size, len(raw))
-with open(dst_path, "wb") as f:
-    f.write(header)
-    f.write(comp)
-'@
-        & $pythonExe @pythonArgs -c $lzmaScript $bundle $lzmaPath
+        $lzmaPath=Join-Path $stage 'payload.trl2'
+        & $pythonExe @pythonArgs "$PSScriptRoot/package_payload.py" payload $bundle $lzmaPath
         if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $lzmaPath)) {
-            throw "Failed to build and compress solid tar payload with BCJ x86 + LZMA1"
+            throw "TRL2 payload compression or round-trip verification failed"
         }
         $payloadBytes=[System.IO.File]::ReadAllBytes($lzmaPath)
         $hUpd=[TailRemoteResEmbed]::BeginUpdateResourceW($setupStage, $false)

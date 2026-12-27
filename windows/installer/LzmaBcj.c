@@ -55,7 +55,7 @@ static uint64_t read_u64_le(const uint8_t *p) {
 
 int TrLzmaParseHeader(const uint8_t *src, size_t srcSize, TrLzmaHeader *hdr) {
     if (!src || !hdr || srcSize < TR_LZMA_HEADER_SIZE + 5u) return 0;
-    if (src[0] != 'T' || src[1] != 'R' || src[2] != 'L' || src[3] != '1') return 0;
+    if (src[0] != 'T' || src[1] != 'R' || src[2] != 'L' || (src[3] != '1' && src[3] != '2')) return 0;
 
     uint8_t prop = src[4];
     if (prop >= 9u * 5u * 5u) return 0;
@@ -78,6 +78,34 @@ int TrLzmaParseHeader(const uint8_t *src, size_t srcSize, TrLzmaHeader *hdr) {
     hdr->dictSize = dictSize;
     hdr->uncompressedSize = uncompressedSize;
     hdr->probsBytes = numProbs * sizeof(uint16_t);
+    if (src[3] == '2') {
+        if (srcSize < 53u) return 0;
+        uint32_t count = read_u32_le(src + 49);
+        if (count > (srcSize - 53u) / 8u || count > uncompressedSize / 12u) return 0;
+        size_t header = 53u + (size_t)count * 8u;
+        uint64_t raw = 0, packed = header;
+        for (unsigned i = 0; i < 3; ++i) {
+            uint32_t n = read_u32_le(src + 17u + i * 4u);
+            if (i && (n & 3u)) return 0;
+            raw += n;
+        }
+        if (raw != uncompressedSize) return 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            uint32_t n = read_u32_le(src + 29u + i * 4u);
+            if (n < 5u) return 0;
+            packed += n;
+        }
+        if (packed != srcSize) return 0;
+        size_t end = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            size_t off = read_u32_le(src + 53u + i * 8u);
+            uint32_t n = read_u32_le(src + 57u + i * 8u);
+            if (!n || off < end || off > uncompressedSize ||
+                n > (uncompressedSize - off) / 12u) return 0;
+            end = off + (size_t)n * 12u;
+        }
+        hdr->probsBytes += (size_t)raw;
+    }
     return 1;
 }
 
@@ -209,17 +237,11 @@ void TrBcjX86Decode(uint8_t *data, size_t size) {
     }
 }
 
-int TrLzmaBcjDecode(const uint8_t *src, size_t srcSize,
-                    uint8_t *outBuf, size_t outSize,
-                    void *probsBuf, size_t probsBytes) {
-    TrLzmaHeader hdr;
-    if (!TrLzmaParseHeader(src, srcSize, &hdr)) return 0;
+static int lzma_decode(const uint8_t *stream, size_t streamSize,
+                       const TrLzmaHeader *header, uint8_t *outBuf,
+                       void *probsBuf, int strict) {
+    TrLzmaHeader hdr = *header;
     if (!outBuf || !probsBuf) return 0;
-    if (outSize < (size_t)hdr.uncompressedSize) return 0;
-    if (probsBytes < hdr.probsBytes) return 0;
-
-    const uint8_t *stream = src + TR_LZMA_HEADER_SIZE;
-    size_t streamSize = srcSize - TR_LZMA_HEADER_SIZE;
     if (streamSize < 5u || stream[0] != 0u) return 0;
 
     RangeDecoder rc;
@@ -246,7 +268,8 @@ int TrLzmaBcjDecode(const uint8_t *src, size_t srcSize,
     size_t targetSize = (size_t)hdr.uncompressedSize;
     size_t outPos = 0u;
 
-    while (outPos < targetSize) {
+    int ended = 0;
+    while (outPos < targetSize || strict) {
         if (rc.err) return 0;
         uint32_t posState = (uint32_t)outPos & posMask;
 
@@ -272,6 +295,7 @@ int TrLzmaBcjDecode(const uint8_t *src, size_t srcSize,
                 sym = (sym << 1) | rc_bit(&rc, &litProbs[sym]);
             }
             if (rc.err) return 0;
+            if (outPos == targetSize) return 0;
             outBuf[outPos++] = (uint8_t)sym;
 
             if (state < 4u) state = 0u;
@@ -299,6 +323,7 @@ int TrLzmaBcjDecode(const uint8_t *src, size_t srcSize,
                         rep0 += rc_direct_bits(&rc, numDirectBits - LZMA_NUM_ALIGN_BITS) << LZMA_NUM_ALIGN_BITS;
                         rep0 += rc_bit_tree_rev(&rc, &probs[LZMA_PROB_ALIGN], LZMA_NUM_ALIGN_BITS);
                         if (rep0 == 0xFFFFFFFFu) {
+                            ended = 1;
                             break; /* End-of-stream marker */
                         }
                     }
@@ -310,6 +335,7 @@ int TrLzmaBcjDecode(const uint8_t *src, size_t srcSize,
                         if (rc.err) return 0;
                         size_t realDist = (size_t)rep0 + 1u;
                         if (realDist > outPos || realDist > (size_t)hdr.dictSize) return 0;
+                        if (outPos == targetSize) return 0;
                         outBuf[outPos] = outBuf[outPos - realDist];
                         outPos++;
                         state = (state < 7u) ? 9u : 11u;
@@ -347,6 +373,99 @@ int TrLzmaBcjDecode(const uint8_t *src, size_t srcSize,
     }
 
     if (rc.err || outPos != targetSize) return 0;
-    TrBcjX86Decode(outBuf, targetSize);
+    if (strict && (!ended || rc.pos != rc.end || rc.code != 0)) return 0;
     return 1;
+}
+
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) p[i] = (uint8_t)(v >> (8u * i));
+}
+
+/* BCJ2 stream model and big endian addresses: 7-Zip, Igor Pavlov, public domain. */
+static int bcj2_decode(uint8_t *out, size_t size, const uint8_t *streams[4],
+                       const size_t sizes[4]) {
+    uint16_t probs[258];
+    size_t pos[3] = {0, 0, 0}, written = 0;
+    uint8_t prev = 0;
+    RangeDecoder rc;
+    if (sizes[3] < 5 || streams[3][0] != 0) return 0;
+    rc.in = streams[3]; rc.pos = 5; rc.end = sizes[3];
+    rc.range = 0xffffffffu; rc.err = 0;
+    rc.code = ((uint32_t)rc.in[1] << 24) | ((uint32_t)rc.in[2] << 16) |
+              ((uint32_t)rc.in[3] << 8) | rc.in[4];
+    if (rc.code == 0xffffffffu) return 0;
+    for (unsigned i = 0; i < 258; ++i) probs[i] = 1024;
+    while (pos[0] < sizes[0]) {
+        if (written == size) return 0;
+        uint8_t b = streams[0][pos[0]++];
+        out[written++] = b;
+        int marker = b == 0xe8 || b == 0xe9 || (prev == 0x0f && (b & 0xf0) == 0x80);
+        unsigned model = b == 0xe8 ? 2u + prev : (b == 0xe9 ? 1u : 0u);
+        prev = b;
+        if (marker && rc_bit(&rc, &probs[model])) {
+            unsigned st = b == 0xe8 ? 1u : 2u;
+            if (sizes[st] - pos[st] < 4u || size - written < 4u) return 0;
+            const uint8_t *p = streams[st] + pos[st];
+            uint32_t v = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                         ((uint32_t)p[2] << 8) | p[3];
+            v -= (uint32_t)(written + 4u);
+            write_u32_le(out + written, v);
+            written += 4u; pos[st] += 4u; prev = (uint8_t)(v >> 24);
+        }
+        if (rc.err) return 0;
+    }
+    return written == size && pos[1] == sizes[1] && pos[2] == sizes[2] &&
+           rc.pos == rc.end && rc.code == 0;
+}
+
+int TrLzmaBcjDecode(const uint8_t *src, size_t srcSize,
+                    uint8_t *outBuf, size_t outSize,
+                    void *probsBuf, size_t probsBytes) {
+    TrLzmaHeader hdr;
+    if (!TrLzmaParseHeader(src, srcSize, &hdr) || !outBuf || !probsBuf ||
+        ((uintptr_t)probsBuf & 1u) || outSize < hdr.uncompressedSize ||
+        probsBytes < hdr.probsBytes) return 0;
+    if (src[3] == '1') {
+        if (!lzma_decode(src + 17u, srcSize - 17u, &hdr, outBuf, probsBuf, 0)) return 0;
+        TrBcjX86Decode(outBuf, (size_t)hdr.uncompressedSize);
+        return 1;
+    }
+    uint32_t count = read_u32_le(src + 49u);
+    size_t offset = 53u + (size_t)count * 8u;
+    uint8_t *scratch = (uint8_t *)probsBuf + hdr.probsBytes - (size_t)hdr.uncompressedSize;
+    const uint8_t *streams[4];
+    size_t sizes[4];
+    TrLzmaHeader part = hdr;
+    part.probsBytes -= (size_t)hdr.uncompressedSize;
+    for (unsigned i = 0; i < 4; ++i) {
+        size_t packed = read_u32_le(src + 29u + i * 4u);
+        if (i < 3) {
+            sizes[i] = read_u32_le(src + 17u + i * 4u);
+            part.uncompressedSize = sizes[i];
+            if (!lzma_decode(src + offset, packed, &part, scratch, probsBuf, 1)) return 0;
+            streams[i] = scratch;
+            scratch += sizes[i];
+        } else {
+            sizes[i] = packed;
+            streams[i] = src + offset;
+        }
+        offset += packed;
+    }
+    if (!bcj2_decode(outBuf, (size_t)hdr.uncompressedSize, streams, sizes)) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *p = outBuf + read_u32_le(src + 53u + i * 8u);
+        uint32_t n = read_u32_le(src + 57u + i * 8u), begin = 0, unwind = 0;
+        for (uint32_t j = 0; j < n; ++j, p += 12) {
+            begin += read_u32_le(p);
+            uint32_t end = begin + read_u32_le(p + 4);
+            unwind += read_u32_le(p + 8);
+            write_u32_le(p, begin); write_u32_le(p + 4, end); write_u32_le(p + 8, unwind);
+        }
+    }
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < (size_t)hdr.uncompressedSize; ++i) {
+        crc ^= outBuf[i];
+        for (unsigned j = 0; j < 8; ++j) crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+    }
+    return (crc ^ 0xffffffffu) == read_u32_le(src + 45u);
 }

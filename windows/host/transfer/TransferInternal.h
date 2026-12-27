@@ -36,6 +36,7 @@ std::string extractOpenClipboardPng();
 
 bool clipboardTempDir(std::wstring& out, std::string* err = nullptr);
 bool isReparsePoint(const std::wstring& p);
+bool normalizeCanonicalDirectoryPath(std::wstring_view finalPath, std::wstring& outCanonical);
 std::string randomToken();
 
 } // namespace tv::transfer_detail

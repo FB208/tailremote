@@ -222,10 +222,10 @@ static void on_xdg_surface_configure(void *data, struct xdg_surface *surface, ui
         if (p->state.server_decorations != ssd) {
             p->state.server_decorations = ssd;
             if (ssd) {
-                if (p->hovered.kind == TR_HIT_CLOSE_BTN || p->hovered.kind == TR_HIT_HEADER_DRAG) {
+                if (p->hovered.kind == TR_HIT_CLOSE_BTN) {
                     p->hovered = (tr_hit_t){ TR_HIT_NONE, -1 };
                 }
-                if (p->pressed.kind == TR_HIT_CLOSE_BTN || p->pressed.kind == TR_HIT_HEADER_DRAG) {
+                if (p->pressed.kind == TR_HIT_CLOSE_BTN) {
                     p->pressed = (tr_hit_t){ TR_HIT_NONE, -1 };
                 }
             }
@@ -233,7 +233,9 @@ static void on_xdg_surface_configure(void *data, struct xdg_surface *surface, ui
         }
     }
     p->configured = true;
-    p->dirty = true;
+    if (!p->suspended) {
+        p->dirty = true;
+    }
 }
 
 const struct xdg_surface_listener tr_panel_xdg_surface_listener = {
@@ -276,10 +278,28 @@ static bool toplevel_states_constrained(struct wl_array *states) {
     return false;
 }
 
+static bool toplevel_states_suspended(struct wl_array *states) {
+    if (!states) return false;
+    uint32_t *s;
+    wl_array_for_each(s, states) {
+        if (*s == 9U) return true;
+    }
+    return false;
+}
+
 static void on_xdg_toplevel_configure(void *data, struct xdg_toplevel *toplevel,
                                       int32_t width, int32_t height, struct wl_array *states) {
     (void)toplevel;
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
+    bool was_suspended = p->suspended;
+    bool now_suspended = toplevel_states_suspended(states);
+    p->suspended = now_suspended;
+    if (now_suspended && p->frame_cb) {
+        wl_callback_destroy(p->frame_cb);
+        p->frame_cb = NULL;
+    } else if (was_suspended && !now_suspended) {
+        p->dirty = true;
+    }
     bool was_cs = p->compositor_sized;
     if (width > 0 || height > 0) {
         int nw = p->width;
@@ -314,9 +334,29 @@ static void on_xdg_toplevel_close(void *data, struct xdg_toplevel *toplevel) {
     p->running = false;
 }
 
+#ifdef XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION
+static void on_xdg_toplevel_configure_bounds(void *data, struct xdg_toplevel *toplevel,
+                                             int32_t width, int32_t height) {
+    (void)data; (void)toplevel; (void)width; (void)height;
+}
+#endif
+
+#ifdef XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION
+static void on_xdg_toplevel_wm_capabilities(void *data, struct xdg_toplevel *toplevel,
+                                            struct wl_array *capabilities) {
+    (void)data; (void)toplevel; (void)capabilities;
+}
+#endif
+
 const struct xdg_toplevel_listener tr_panel_xdg_toplevel_listener = {
     .configure = on_xdg_toplevel_configure,
     .close = on_xdg_toplevel_close,
+#ifdef XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION
+    .configure_bounds = on_xdg_toplevel_configure_bounds,
+#endif
+#ifdef XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION
+    .wm_capabilities = on_xdg_toplevel_wm_capabilities,
+#endif
 };
 
 static void on_toplevel_decoration_configure(void *data,
@@ -407,8 +447,20 @@ static void on_pointer_leave(void *data, struct wl_pointer *pointer, uint32_t se
     (void)pointer; (void)serial; (void)surface;
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
     p->ptr_inside = false;
+    p->scroll_dragging = false;
     p->hovered = (tr_hit_t){ TR_HIT_NONE, -1 };
     p->pressed = (tr_hit_t){ TR_HIT_NONE, -1 };
+    p->dirty = true;
+}
+
+static void drag_scrollbar(tr_wl_panel_t *p) {
+    tr_rect_t track, thumb;
+    if (p->state.update_sheet_open || !tr_panel_scrollbar(&p->layout, p->scroll_y, &track, &thumb)) {
+        p->scroll_dragging = false;
+        return;
+    }
+    double fraction = (p->ptr_y - p->scroll_drag_offset - track.y) / (track.h - thumb.h);
+    p->scroll_y = fmax(0.0, fmin(1.0, fraction)) * tr_panel_max_content_scroll(&p->layout);
     p->dirty = true;
 }
 
@@ -418,6 +470,7 @@ static void on_pointer_motion(void *data, struct wl_pointer *pointer, uint32_t t
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
     p->ptr_x = wl_fixed_to_double(sx) - (double)p->state.shadow_pad;
     p->ptr_y = wl_fixed_to_double(sy) - (double)p->state.shadow_pad;
+    if (p->scroll_dragging) drag_scrollbar(p);
     tr_hit_t nh = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
     if (!hit_equal(nh, p->hovered)) {
         p->hovered = nh;
@@ -433,14 +486,40 @@ static void on_pointer_button(void *data, struct wl_pointer *pointer, uint32_t s
     if (button != BTN_LEFT) return;
 
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+        tr_rect_t track, thumb;
+        if (!p->state.update_sheet_open && tr_panel_scrollbar(&p->layout, p->scroll_y, &track, &thumb) &&
+            p->ptr_x >= track.x - 3.0 && p->ptr_x <= track.x + track.w + 3.0 &&
+            p->ptr_y >= track.y && p->ptr_y <= track.y + track.h) {
+            p->scroll_dragging = true;
+            p->scroll_drag_offset = p->ptr_y >= thumb.y && p->ptr_y <= thumb.y + thumb.h
+                ? p->ptr_y - thumb.y : thumb.h * 0.5;
+            p->pressed = (tr_hit_t){ TR_HIT_NONE, -1 };
+            drag_scrollbar(p);
+            return;
+        }
         tr_hit_t h = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
-        if (h.kind == TR_HIT_HEADER_DRAG && p->xdg_toplevel && p->seat) {
+        if ((h.kind == TR_HIT_HEADER_DRAG || h.kind == TR_HIT_NONE) && p->xdg_toplevel && p->seat) {
+            if (p->state.port_editing) {
+                p->state.port_editing = false;
+                p->state.port_err = false;
+                p->dirty = true;
+            }
+            if (p->focused.kind != TR_HIT_NONE) {
+                p->focused = (tr_hit_t){ TR_HIT_NONE, -1 };
+                p->dirty = true;
+            }
             xdg_toplevel_move(p->xdg_toplevel, p->seat, serial);
             return;
         }
+        p->focused = (tr_hit_t){ TR_HIT_NONE, -1 };
         p->pressed = h;
         p->dirty = true;
     } else if (state == WL_POINTER_BUTTON_STATE_RELEASED) {
+        if (p->scroll_dragging) {
+            p->scroll_dragging = false;
+            p->dirty = true;
+            return;
+        }
         tr_hit_t h = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
         tr_hit_t was = p->pressed;
         p->pressed = (tr_hit_t){ TR_HIT_NONE, -1 };
@@ -455,15 +534,19 @@ static void on_pointer_axis(void *data, struct wl_pointer *pointer, uint32_t tim
                             uint32_t axis, wl_fixed_t value) {
     (void)pointer; (void)time;
     tr_wl_panel_t *p = (tr_wl_panel_t *)data;
-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL || p->state.update_sheet_open ||
+        p->ptr_x < p->layout.body_viewport.x ||
+        p->ptr_x >= p->layout.body_viewport.x + p->layout.body_viewport.w ||
+        p->ptr_y < p->layout.body_viewport.y || p->ptr_y >= p->layout.footer.y) return;
     double delta = wl_fixed_to_double(value) * 2.2;
-    double max_sc = tr_panel_max_peers_scroll(&p->layout, p->state.peer_count);
+    double max_sc = tr_panel_max_content_scroll(&p->layout);
     double ns = p->scroll_y + delta;
     if (ns < 0.0) ns = 0.0;
     if (ns > max_sc) ns = max_sc;
-    if (fabs(ns - p->scroll_y) > 0.25) {
+    if (ns != p->scroll_y) {
         p->scroll_y = ns;
         p->hovered = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
+        update_cursor_shape(p, hit_is_interactive(p->hovered));
         p->dirty = true;
     }
 }
@@ -493,7 +576,9 @@ static void on_keyboard_keymap(void *data, struct wl_keyboard *kbd, uint32_t for
 
 static void on_keyboard_enter(void *data, struct wl_keyboard *kbd, uint32_t serial,
                               struct wl_surface *surface, struct wl_array *keys) {
-    (void)data; (void)kbd; (void)serial; (void)surface; (void)keys;
+    (void)kbd; (void)serial; (void)surface; (void)keys;
+    tr_wl_panel_t *p = (tr_wl_panel_t *)data;
+    if (p->cfg.fuzz_steps <= 0) tr_panel_start_refresh_async(p);
 }
 
 static void on_keyboard_leave(void *data, struct wl_keyboard *kbd, uint32_t serial,
@@ -557,6 +642,11 @@ static void on_keyboard_key(void *data, struct wl_keyboard *kbd, uint32_t serial
             }
             return;
         }
+    }
+
+    if (tr_panel_focus_key(p, key)) {
+        update_cursor_shape(p, hit_is_interactive(p->hovered));
+        return;
     }
 
     /* Standard XKB modifier masks: Ctrl = bit 2 (0x4), Super/Meta = bit 6 (0x40) */
@@ -640,7 +730,12 @@ static void on_registry_global(void *data, struct wl_registry *reg, uint32_t nam
     } else if (strcmp(iface, wl_shm_interface.name) == 0) {
         p->shm = (struct wl_shm *)wl_registry_bind(reg, name, &wl_shm_interface, 1);
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
-        p->wm_base = (struct xdg_wm_base *)wl_registry_bind(reg, name, &xdg_wm_base_interface, 1);
+        uint32_t max_v = 1;
+#ifdef XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION
+        max_v = XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION;
+#endif
+        uint32_t v = (version < max_v) ? version : max_v;
+        p->wm_base = (struct xdg_wm_base *)wl_registry_bind(reg, name, &xdg_wm_base_interface, v);
         xdg_wm_base_add_listener(p->wm_base, &g_wm_base_listener, p);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !p->decoration_mgr) {
         p->decoration_mgr = (struct zxdg_decoration_manager_v1 *)wl_registry_bind(

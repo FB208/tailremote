@@ -6,6 +6,13 @@
 
 namespace tv::vdd::policy {
 
+constexpr int virtualPixelSide(int logical, bool hiDPI, int minimum) {
+    const int limit = hiDPI ? 4096 : 8192;
+    const int side = logical > limit ? 8192 : logical < minimum / (hiDPI ? 2 : 1)
+        ? minimum : logical * (hiDPI ? 2 : 1);
+    return side & ~1;
+}
+
 constexpr uint32_t kDnHasProblem = 0x00000400u; // DN_HAS_PROBLEM
 constexpr uint32_t kCmProbDisabled = 22u;       // CM_PROB_DISABLED
 
@@ -98,10 +105,9 @@ inline std::string formatHexCode(uint32_t code) {
 
 inline std::string formatAuthenticodeFailureError(uint32_t status) {
     if (isTrustFailureCode(status)) {
-        return "Virtual Display Driver certificate is not trusted by Windows (" + formatHexCode(status) +
-               "). Update Windows root certificates and try again.";
+        return "Windows does not trust the Virtual Display Driver certificate. Update Windows and try again.";
     }
-    return "Virtual Display Driver Authenticode signature check failed (" + formatHexCode(status) + ").";
+    return "Windows could not verify the Virtual Display Driver signature.";
 }
 
 inline std::string formatAuthenticodeFailureDetail(const char* fileName, uint32_t status) {
@@ -116,21 +122,9 @@ inline std::string formatInstallExitError(uint32_t exitCode) {
         return "Virtual Display Driver installed, but failed to apply the requested display mode.";
     }
     if (isTrustFailureCode(exitCode)) {
-        return "Virtual Display Driver certificate is not trusted by Windows (" + formatHexCode(exitCode) +
-               "). Update Windows root certificates and try again.";
+        return "Windows does not trust the Virtual Display Driver certificate. Update Windows and try again.";
     }
-    if (exitCode >= 0x80000000u) {
-        return "Virtual Display Driver installation failed (" + formatHexCode(exitCode) + ").";
-    }
-    if (isPackedVddExit(exitCode)) {
-        char buf[128]{};
-        std::snprintf(buf, sizeof(buf), "Virtual Display Driver installation failed during %s (error %u).",
-                      installStageName(unpackVddExitStage(exitCode)), unpackVddExitWinErr(exitCode));
-        return buf;
-    }
-    char buf[96]{};
-    std::snprintf(buf, sizeof(buf), "Virtual Display Driver installation failed (code %u).", exitCode);
-    return buf;
+    return "Could not install the Virtual Display Driver.";
 }
 
 inline std::string formatInstallFailureDetail(InstallStage stage, uint32_t winErr, bool pnpRan, uint32_t pnpCode) {

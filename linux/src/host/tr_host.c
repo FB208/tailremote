@@ -244,13 +244,26 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
     pthread_mutex_lock(&host->mu);
     for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
         tr_session_t *s = host->sessions[i];
-        if (!s || atomic_load(&s->connected)) continue;
+        if (!s) continue;
+        pthread_mutex_lock(&s->media_mu);
+        if (s->cap && !tr_capture_is_active(s->cap)) {
+            snprintf(s->last_error, sizeof(s->last_error), "Wayland capture stopped");
+            atomic_store(&s->startup_failed, true);
+        }
+        pthread_mutex_unlock(&s->media_mu);
+        if (atomic_load(&s->connected) && !atomic_load(&s->startup_failed)) continue;
         uint64_t disc = atomic_load(&s->disconnected_ms);
         bool expired = false;
         if (disc > 0) {
             expired = (now >= disc && (now - disc) >= TR_SESSION_REAP_DISCONN_MS);
         } else {
             expired = (now >= s->created_ms && (now - s->created_ms) >= TR_SESSION_CONNECT_TIMEOUT_MS);
+        }
+        if (atomic_load(&s->startup_failed)) {
+            pthread_mutex_lock(&s->media_mu);
+            snprintf(host->last_session_error, sizeof(host->last_session_error), "%s", s->last_error);
+            pthread_mutex_unlock(&s->media_mu);
+            expired = true;
         }
         if (expired) {
             host->sessions[i] = NULL;
@@ -276,98 +289,6 @@ void tr_host_reap_stale_sessions(tr_host_t *host) {
     }
 }
 
-static bool refresh_tailscale_state(tr_host_t *host, bool force_query) {
-    if (!host || host->cfg.direct_mode) return false;
-
-    pthread_mutex_lock(&host->mu);
-    bool stopping = host->stopping;
-    bool serve_started = host->serve_started;
-    bool no_serve = host->cfg.no_serve;
-    uint16_t bound_port = host->http ? tailhttp_port(host->http) : host->cfg.port;
-    uint16_t https_port = host->cfg.https_port;
-    bool was_ready = host->ts.running && host->ts.url[0] != '\0' &&
-                     (no_serve || serve_started) && host->ts.error[0] == '\0';
-    pthread_mutex_unlock(&host->mu);
-
-    if (stopping) return false;
-    if (was_ready && !force_query) return false;
-
-    tr_ts_status_t fresh;
-    tr_tailscale_query(&fresh, https_port);
-    if (fresh.running && fresh.url[0] == '\0' && fresh.error[0] == '\0') {
-        snprintf(fresh.error, sizeof(fresh.error), "Tailscale MagicDNS URL unavailable");
-    }
-
-    pthread_mutex_lock(&host->mu);
-    stopping = host->stopping;
-    serve_started = host->serve_started;
-    pthread_mutex_unlock(&host->mu);
-    if (stopping) return false;
-
-    if (fresh.running && fresh.url[0] != '\0') {
-        if (!no_serve && !serve_started) {
-            char serr[256] = {0};
-            int serve_rc = tr_tailscale_serve_start(bound_port, https_port, serr, sizeof(serr));
-
-            char prev_err[sizeof(host->ts.error)];
-            const char *cur_err = serr[0] ? serr : "tailscale serve failed";
-            pthread_mutex_lock(&host->mu);
-            if (host->stopping) {
-                pthread_mutex_unlock(&host->mu);
-                if (serve_rc == 0) {
-                    tr_tailscale_serve_stop(https_port);
-                }
-                return false;
-            }
-            snprintf(prev_err, sizeof(prev_err), "%s", host->ts.error);
-            host->ts = fresh;
-            if (fresh.hostname[0]) {
-                snprintf(host->hostname, sizeof(host->hostname), "%s", fresh.hostname);
-            }
-            if (serve_rc == 0) {
-                host->serve_started = true;
-                host->serve_owned = true;
-                snprintf(host->url, sizeof(host->url), "%s", fresh.url);
-                pthread_mutex_unlock(&host->mu);
-                if (!was_ready) {
-                    char note[384];
-                    snprintf(note, sizeof(note), "Listening at %s", fresh.url);
-                    tr_omarchy_notify("TailRemote ready", note);
-                }
-                return false;
-            }
-            snprintf(host->ts.error, sizeof(host->ts.error), "%s", cur_err);
-            host->serve_started = false;
-            snprintf(host->url, sizeof(host->url), "http://127.0.0.1:%u", (unsigned)bound_port);
-            pthread_mutex_unlock(&host->mu);
-            tr_serve_log_error_if_changed(stderr, prev_err, cur_err);
-            return true;
-        }
-
-        pthread_mutex_lock(&host->mu);
-        if (!host->stopping) {
-            host->ts = fresh;
-            snprintf(host->url, sizeof(host->url), "%s", fresh.url);
-            if (fresh.hostname[0]) {
-                snprintf(host->hostname, sizeof(host->hostname), "%s", fresh.hostname);
-            }
-        }
-        pthread_mutex_unlock(&host->mu);
-        return false;
-    }
-
-    pthread_mutex_lock(&host->mu);
-    if (!host->stopping) {
-        host->ts = fresh;
-        host->serve_started = false;
-        snprintf(host->url, sizeof(host->url), "http://127.0.0.1:%u", (unsigned)bound_port);
-        if (fresh.hostname[0]) {
-            snprintf(host->hostname, sizeof(host->hostname), "%s", fresh.hostname);
-        }
-    }
-    pthread_mutex_unlock(&host->mu);
-    return true;
-}
 
 static void cleanup_idle_virtual_display(tr_host_t *host) {
     if (!host) return;
@@ -387,10 +308,13 @@ static void cleanup_idle_virtual_display(tr_host_t *host) {
 }
 
 static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
-    tr_update_info_t info;
-    if (!tr_update_fetch(TAILREMOTE_VERSION, &host->update_stop, &info)) {
+    pthread_mutex_lock(&host->mu);
+    tr_update_info_t info = host->update;
+    uint64_t checked = host->update_checked_ms;
+    host->update_checked_ms = now;
+    pthread_mutex_unlock(&host->mu);
+    if (!tr_update_refresh_if_stale(TAILREMOTE_VERSION, &host->update_stop, &info, &checked, now, 0))
         return now + 30ULL * 60ULL * 1000ULL;
-    }
 
     char notify_ver[64] = {0};
     pthread_mutex_lock(&host->mu);
@@ -415,25 +339,6 @@ static uint64_t run_update_check(tr_host_t *host, uint64_t now) {
     return now + 6ULL * 3600ULL * 1000ULL;
 }
 
-/* 轮询剪贴板变更并通过数据通道广播二进制控制帧给当前活跃会话 */
-static void poll_and_broadcast_clipboard(tr_host_t *host) {
-    size_t frame_len = 0;
-    uint8_t *frame = tr_transfer_poll_clipboard(host->transfer, &frame_len);
-    if (!frame || frame_len == 0) {
-        free(frame);
-        return;
-    }
-    pthread_mutex_lock(&host->mu);
-    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
-        tr_session_t *s = host->sessions[i];
-        if (s && s->rtc) {
-            tailrtc_send_datachannel_binary(s->rtc, frame, frame_len);
-        }
-    }
-    pthread_mutex_unlock(&host->mu);
-    free(frame);
-}
-
 static void *reaper_thread_main(void *arg) {
     tr_host_t *host = (tr_host_t *)arg;
     uint64_t start_ms = tr_host_now_ms();
@@ -455,17 +360,7 @@ static void *reaper_thread_main(void *arg) {
         pthread_mutex_unlock(&host->reaper_mu);
         pthread_mutex_lock(&host->mu);
         bool idle_pending = tr_vdisp_idle_pending(&host->vdisp);
-        bool has_sessions = false;
-        for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
-            if (host->sessions[i]) {
-                has_sessions = true;
-                break;
-            }
-        }
         pthread_mutex_unlock(&host->mu);
-        if (!has_sessions) {
-            tr_transfer_reset_clipboard_watch(host->transfer);
-        }
         pthread_mutex_lock(&host->reaper_mu);
         if (host->reaper_stop) break;
 
@@ -474,22 +369,10 @@ static void *reaper_thread_main(void *arg) {
         uint64_t cur_ms = tr_host_now_ms();
         bool update_soon = atomic_load(&host->force_update_check) ||
                            (next_update_check_ms <= cur_ms + 2000ULL);
-        if (has_sessions) {
-            ts.tv_nsec += 500000000L;
-            if (ts.tv_nsec >= 1000000000L) {
-                ts.tv_sec += 1;
-                ts.tv_nsec -= 1000000000L;
-            }
-        } else {
-            ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
-        }
+        ts.tv_sec += (idle_pending || update_soon) ? 1 : (ts_needs_recovery ? 4 : 5);
         pthread_cond_timedwait(&host->reaper_cv, &host->reaper_mu, &ts);
         if (host->reaper_stop) break;
         pthread_mutex_unlock(&host->reaper_mu);
-
-        if (has_sessions) {
-            poll_and_broadcast_clipboard(host);
-        }
 
         tr_host_reap_stale_sessions(host);
         cleanup_idle_virtual_display(host);
@@ -497,13 +380,37 @@ static void *reaper_thread_main(void *arg) {
         bool periodic_check = (now >= last_ts_check_ms && (now - last_ts_check_ms) >= 30000ULL);
         if (ts_needs_recovery || periodic_check) {
             last_ts_check_ms = now;
-            ts_needs_recovery = refresh_tailscale_state(host, periodic_check);
+            ts_needs_recovery = tr_host_refresh_tailscale_state(host, periodic_check);
             tr_host_sync_direct_mdns(host);
         }
-        if (atomic_exchange(&host->force_update_check, false) || now >= next_update_check_ms) {
+        pthread_mutex_lock(&host->mu);
+        bool refresh_update = host->update_refresh_requested;
+        bool install_update = host->update_install_requested;
+        host->update_refresh_requested = false;
+        host->update_install_requested = false;
+        bool stale_install = !host->update_checked_ms || now - host->update_checked_ms >= 60000ULL;
+        pthread_mutex_unlock(&host->mu);
+        if (atomic_exchange(&host->force_update_check, false) ||
+            now >= next_update_check_ms || refresh_update || (install_update && stale_install)) {
             next_update_check_ms = run_update_check(host, tr_host_now_ms());
         }
 
+        if (install_update) {
+            pthread_mutex_lock(&host->mu);
+            tr_update_info_t upd = host->update;
+            pthread_mutex_unlock(&host->mu);
+            bool launched = upd.available && tr_update_launch_terminal(upd.latest, upd.pkg_url, upd.sha256);
+            const char *err = launched
+                ? ""
+                : (tr_update_platform_key()
+                       ? "Could not open a terminal on the host."
+                       : "Automatic updates are not available on this system. Download the latest release from GitHub.");
+            pthread_mutex_lock(&host->mu);
+            host->update_launching = false;
+            snprintf(host->update_error, sizeof(host->update_error), "%s", err);
+            if (launched) host->update_launch_ms = tr_host_now_ms();
+            pthread_mutex_unlock(&host->mu);
+        }
         pthread_mutex_lock(&host->reaper_mu);
     }
     pthread_mutex_unlock(&host->reaper_mu);
@@ -548,6 +455,14 @@ tr_host_t *tr_host_create(const tr_host_config_t *cfg) {
         if (tr_host_generate_direct_token(host->direct_token, sizeof(host->direct_token)) != 0) {
             free(host);
             return NULL;
+        }
+        if (!cfg->direct_mode && host->direct_want_enabled) {
+            tr_direct_settings_t save_ds;
+            memset(&save_ds, 0, sizeof(save_ds));
+            save_ds.enabled = true;
+            save_ds.port = host->direct_port;
+            snprintf(save_ds.token, sizeof(save_ds.token), "%s", host->direct_token);
+            (void)tr_settings_save_direct(&save_ds);
         }
     }
 
@@ -600,7 +515,9 @@ int tr_host_start(tr_host_t *host) {
         snprintf(host->hostname, sizeof(host->hostname), "%s", host->ts.hostname);
     }
 
+    tr_host_lock_start(host);
     if (tr_host_start_http(host) != 0) {
+        tr_host_lock_stop(host);
         if (host->local_key_written) {
             tr_settings_remove_local_key(host->local_key);
             host->local_key_written = false;
@@ -671,7 +588,16 @@ void tr_host_stop(tr_host_t *host) {
     atomic_store(&host->update_stop, true);
     pthread_mutex_lock(&host->mu);
     host->stopping = true;
+    for (int i = 0; i < TR_MAX_SESSIONS; ++i) {
+        tr_session_t *s = host->sessions[i];
+        if (!s) continue;
+        atomic_store(&s->tearing_down, true);
+        pthread_mutex_lock(&s->media_mu);
+        pthread_cond_broadcast(&s->capture_idle);
+        pthread_mutex_unlock(&s->media_mu);
+    }
     pthread_mutex_unlock(&host->mu);
+    tr_host_peers_cancel(host);
     if (host->reaper_started) {
         pthread_mutex_lock(&host->reaper_mu);
         host->reaper_stop = true;
@@ -697,6 +623,8 @@ void tr_host_stop(tr_host_t *host) {
         host->direct_http = NULL;
         host->direct_port = 0;
     }
+    tr_host_lock_stop(host);
+    tr_host_peers_stop(host);
     if (host->serve_owned || host->serve_started) {
         tr_tailscale_serve_stop(host->cfg.https_port);
         host->serve_started = false;
@@ -737,6 +665,7 @@ void tr_host_destroy(tr_host_t *host) {
     pthread_mutex_destroy(&host->vdisp_mu);
     pthread_mutex_destroy(&host->direct_ctrl_mu);
     pthread_mutex_destroy(&host->mu);
+    tr_ts_status_free(&host->ts);
     free(host);
 }
 
@@ -791,8 +720,13 @@ void tr_host_sync_direct_mdns(tr_host_t *host) {
         ts_active = false;
         ts_url[0] = '\0';
     }
-    uint16_t port = ts_active ? ts_port : (direct_active ? direct_port : 0);
-    if ((!ts_active && !direct_active) || port == 0) {
+    char lan_ip[64] = {0};
+    if (direct_active) {
+        pick_primary_lan_ip(lan_ip, sizeof(lan_ip));
+    }
+    bool advertise_direct = direct_active && (lan_ip[0] != '\0' || !ts_active);
+    uint16_t port = advertise_direct ? direct_port : (ts_active ? ts_port : 0);
+    if ((!ts_active && !advertise_direct) || port == 0) {
         tr_mdns_stop(host->direct_mdns);
         host->direct_mdns = NULL;
         pthread_mutex_unlock(&host->direct_ctrl_mu);
@@ -802,10 +736,15 @@ void tr_host_sync_direct_mdns(tr_host_t *host) {
     tr_mdns_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     snprintf(cfg.display_name, sizeof(cfg.display_name), "%s", hostname);
-    pick_primary_lan_ip(cfg.host_ip, sizeof(cfg.host_ip));
+    if (!host->cfg.direct_mode) {
+        (void)tr_settings_load_or_create_device_id(cfg.device_id, sizeof(cfg.device_id));
+    }
     cfg.port = port;
     if (ts_url[0]) snprintf(cfg.url, sizeof(cfg.url), "%s", ts_url);
-    else snprintf(cfg.scheme, sizeof(cfg.scheme), "http");
+    if (advertise_direct) {
+        if (lan_ip[0]) snprintf(cfg.host_ip, sizeof(cfg.host_ip), "%s", lan_ip);
+        snprintf(cfg.scheme, sizeof(cfg.scheme), "http");
+    }
     if (!tr_mdns_matches(host->direct_mdns, &cfg)) {
         tr_mdns_stop(host->direct_mdns);
         host->direct_mdns = tr_mdns_start(&cfg);

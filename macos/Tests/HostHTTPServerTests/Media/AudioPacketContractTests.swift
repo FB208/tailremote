@@ -10,7 +10,7 @@ final class AudioPacketContractTests: XCTestCase {
         let rtc = try XCTUnwrap(tailrtc_create(&config))
         defer { tailrtc_destroy(rtc) }
         var pcm = [Int16](repeating: 0, count: 1920)
-        pcm.withUnsafeBufferPointer { encoder.pushPCM($0) { _, _ in } }
+        pcm.withUnsafeBufferPointer { encoder.pushPCM($0, rtpTimestamp: 0) { _, _, _ in } }
         var random: UInt64 = 0x7620_408e_1234_abcd
         var count = 0
         var failures = 0
@@ -43,10 +43,19 @@ final class AudioPacketContractTests: XCTestCase {
                 }
             }
             pcm.withUnsafeBufferPointer { samples in
-                encoder.pushPCM(samples) { packet, bytes in
+                let splitFrames = 1 + (frame * 37) % 959
+                encoder.pushPCM(UnsafeBufferPointer(start: samples.baseAddress, count: splitFrames * 2),
+                                rtpTimestamp: UInt32(frame * 960)) { _, _, _ in
+                    XCTFail("Packet emitted before a complete PCM frame")
+                }
+                if frame == 300 { Thread.sleep(forTimeInterval: 0.12) }
+                let remaining = UnsafeBufferPointer(start: samples.baseAddress! + splitFrames * 2,
+                                                    count: samples.count - splitFrames * 2)
+                encoder.pushPCM(remaining, rtpTimestamp: UInt32(frame * 960 + splitFrames)) { packet, bytes, timestamp in
+                    XCTAssertEqual(timestamp, UInt32(frame * 960))
                     count += 1
                     largest = max(largest, bytes)
-                    if bytes > Int(TAILRTC_AUDIO_MAX_PAYLOAD) || tailrtc_send_audio_packet(rtc, packet, bytes, UInt32(count) * 960) != 0 {
+                    if bytes > Int(TAILRTC_AUDIO_MAX_PAYLOAD) || tailrtc_send_audio_packet(rtc, packet, bytes, timestamp) != 0 {
                         failures += 1
                     }
                 }

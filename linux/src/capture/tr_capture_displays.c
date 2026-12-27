@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 
@@ -381,6 +382,34 @@ cleanup:
     return count;
 }
 
+static pthread_mutex_t display_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static tr_display_t display_cache[TR_MAX_OUTPUTS];
+static int display_cache_count;
+static uint64_t display_cache_ms;
+
+void tr_capture_invalidate_displays(void) {
+    pthread_mutex_lock(&display_cache_mu);
+    display_cache_count = 0;
+    pthread_mutex_unlock(&display_cache_mu);
+}
+
+int tr_capture_list_displays_cached(tr_display_t *out, int max_out) {
+    if (!out || max_out <= 0) return -1;
+    pthread_mutex_lock(&display_cache_mu);
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+    if (display_cache_count <= 0 || ms - display_cache_ms >= 2500) {
+        display_cache_count = tr_capture_list_displays(display_cache, TR_MAX_OUTPUTS);
+        display_cache_ms = ms;
+    }
+    int n = display_cache_count;
+    if (n > max_out) n = max_out;
+    if (n > 0) memcpy(out, display_cache, (size_t)n * sizeof(*out));
+    pthread_mutex_unlock(&display_cache_mu);
+    return n;
+}
+
 int tr_capture_list_displays(tr_display_t *out, int max_out) {
     if (!out || max_out <= 0) {
         return -1;
@@ -396,7 +425,8 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
             return n;
         }
     }
-    int n = list_displays_wayland(out, max_out);
+    int n = tr_portal_physical_displays(out, max_out);
+    if (n < 0) n = list_displays_wayland(out, max_out);
     if (n >= 0 && n < max_out && tr_capture_detect_backend() == TR_CAPTURE_BACKEND_PORTAL) {
         int32_t vw = 0, vh = 0, vfps = 60;
         float vscale = 1.0f;
@@ -417,7 +447,7 @@ int tr_capture_list_displays(tr_display_t *out, int max_out) {
     return n;
 }
 
-int tr_capture_ensure_headless(int width, int height, int fps, float scale,
+static int ensure_headless(int width, int height, int fps, float scale,
                                char *out_name, size_t out_cap, bool *out_created) {
     if (out_created) *out_created = false;
     if (width <= 0)  width = 1920;
@@ -492,6 +522,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
             float ds = list[i].scale - scale;
             if (strcmp(list[i].id, mon_name) == 0 &&
                 list[i].width == width && list[i].height == height &&
+                abs(list[i].refresh_hz - fps) <= 1 &&
                 ds > -0.05f && ds < 0.05f) {
                 if (out_name && out_cap > 0) {
                     snprintf(out_name, out_cap, "%s", mon_name);
@@ -511,7 +542,7 @@ int tr_capture_ensure_headless(int width, int height, int fps, float scale,
     return -1;
 }
 
-int tr_capture_remove_headless(const char *name) {
+static int remove_headless(const char *name) {
     if (has_hyprland_sig()) {
         const char *target = (name && name[0]) ? name : "TAILREMOTE";
         const char *argv[] = {"hyprctl", "output", "remove", target, NULL};
@@ -524,6 +555,21 @@ int tr_capture_remove_headless(const char *name) {
         return tr_portal_virtual_remove(name);
     }
     return -1;
+}
+
+int tr_capture_ensure_headless(int width, int height, int fps, float scale,
+                               char *out_name, size_t out_cap, bool *out_created) {
+    tr_capture_invalidate_displays();
+    int rc = ensure_headless(width, height, fps, scale, out_name, out_cap, out_created);
+    tr_capture_invalidate_displays();
+    return rc;
+}
+
+int tr_capture_remove_headless(const char *name) {
+    tr_capture_invalidate_displays();
+    int rc = remove_headless(name);
+    tr_capture_invalidate_displays();
+    return rc;
 }
 
 static bool json_has_dpms_off(const char *json, size_t json_len) {

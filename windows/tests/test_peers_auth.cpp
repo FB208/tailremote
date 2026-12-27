@@ -83,11 +83,48 @@ HttpReply rawRequest(int port, const std::string& method, const std::string& pat
     return out;
 }
 
+struct SlowPeer {
+    SOCKET listener = INVALID_SOCKET;
+    std::atomic<int> probes{0};
+    std::thread worker;
+    bool start() {
+        listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        BOOL reuse = TRUE;
+        setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(7443);
+        inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+        if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
+            listen(listener, 16) != 0) return false;
+        worker = std::thread([this] {
+            for (;;) {
+                SOCKET fd = accept(listener, nullptr, nullptr);
+                if (fd == INVALID_SOCKET) break;
+                ++probes;
+                char hello[8192];
+                recv(fd, hello, sizeof(hello), 0);
+                Sleep(300);
+                const char alert[] = {21, 3, 3, 0, 2, 2, 40};
+                send(fd, alert, sizeof(alert), 0);
+                shutdown(fd, SD_SEND);
+                closesocket(fd);
+            }
+        });
+        return true;
+    }
+    ~SlowPeer() {
+        closesocket(listener);
+        if (worker.joinable()) worker.join();
+    }
+};
+
 } // namespace
 
 int main() {
     HostState state;
     state.test = false;
+    state.peerCache.setTtl(std::chrono::milliseconds(100));
     state.localKey = settings::generateLocalKey();
     state.net.authority = "win.ts.net:7443";
     state.net.selfIps = {"100.64.0.10"};
@@ -117,10 +154,8 @@ int main() {
         return constantTimeEqual(r.get_header_value("X-TailRemote-Local"), state.localKey);
     };
 
-    ProgressiveDiscovery progDisc;
-    std::atomic<bool> quitting{false};
     registerTailnetAuth(mainSrv, state);
-    registerPeersRoute(mainSrv, state, progDisc, quitting);
+    registerPeersRoute(mainSrv, state);
     mainSrv.Post("/api/settings", [&](const Req& r, Res& res) {
         if (!state.local(r)) return replyError(res, "Local settings required", 403);
         auto doc = MutJsonDoc::object();
@@ -133,13 +168,42 @@ int main() {
     const int directPort = directSrv.bind_to_any_port("127.0.0.1");
     CHECK(directPort > 0);
     registerDirectAuth(directSrv, state);
-    registerPeersRoute(directSrv, state, progDisc, quitting);
+    registerPeersRoute(directSrv, state);
+
+    SlowPeer slow;
+    CHECK(slow.start());
+    TailnetPeer slowNode;
+    slowNode.id = "slow-peer";
+    slowNode.dns = "127.0.0.1";
+    slowNode.os = "linux";
+    state.net.peers.push_back(slowNode);
+
+    int probesPerSweep = 0;
+    {
+        PeerCache baseline;
+        baseline.get({slowNode});
+        probesPerSweep = slow.probes.load();
+        CHECK(probesPerSweep > 0);
+    }
+    slow.probes = 0;
 
     std::thread mainThread([&] { mainSrv.listen_after_bind(); });
     std::thread directThread([&] { directSrv.listen_after_bind(); });
 
     int rc = 0;
     do {
+        std::atomic<int> successes{0};
+        std::vector<std::thread> callers;
+        for (int i = 0; i < 8; ++i) callers.emplace_back([&] {
+            auto response = rawRequest(mainPort, "GET", "/api/peers", state.localHost,
+                                       {{"X-TailRemote-Local", state.localKey}});
+            if (response.status == 200) ++successes;
+        });
+        for (auto& caller : callers) caller.join();
+        if (successes != 8 || slow.probes != probesPerSweep) {
+            std::fprintf(stderr, "FAIL: cold success=%d probes=%d\n", successes.load(), slow.probes.load());
+            rc = 1; break;
+        }
         // 1. Local panel request -> 200
         auto rLocal = rawRequest(mainPort, "GET", "/api/peers", state.localHost,
                                  {{"X-TailRemote-Local", state.localKey}});
@@ -148,6 +212,39 @@ int main() {
             std::fprintf(stderr, "FAIL: local /api/peers status=%d body=%s\n", rLocal.status, rLocal.body.c_str());
             rc = 1;
             break;
+        }
+
+        if (slow.probes != probesPerSweep) {
+            std::fprintf(stderr, "FAIL: warm probes=%d expected=%d\n", slow.probes.load(), probesPerSweep);
+            rc = 1; break;
+        }
+        auto manual = rawRequest(mainPort, "GET", "/api/peers?refresh=1", state.localHost,
+                                  {{"X-TailRemote-Local", state.localKey}});
+        if (manual.status != 200) {
+            std::fprintf(stderr, "FAIL: manual refresh status=%d\n", manual.status);
+            rc = 1; break;
+        }
+        for (int i = 0; i < 8; ++i)
+            rawRequest(mainPort, "GET", "/api/peers?refresh=1", state.localHost,
+                       {{"X-TailRemote-Local", state.localKey}});
+        for (int i = 0; i < 500 && slow.probes < 2 * probesPerSweep; ++i) Sleep(10);
+        Sleep(400);
+        if (slow.probes != 2 * probesPerSweep) {
+            std::fprintf(stderr, "FAIL: manual probes=%d expected=%d\n", slow.probes.load(), 2 * probesPerSweep);
+            rc = 1; break;
+        }
+        Sleep(150);
+        auto stale = rawRequest(mainPort, "GET", "/api/peers", state.localHost,
+                                 {{"X-TailRemote-Local", state.localKey}});
+        if (stale.status != 200) {
+            std::fprintf(stderr, "FAIL: stale refresh status=%d\n", stale.status);
+            rc = 1; break;
+        }
+        for (int i = 0; i < 500 && slow.probes < 3 * probesPerSweep; ++i) Sleep(10);
+        Sleep(400);
+        if (slow.probes != 3 * probesPerSweep) {
+            std::fprintf(stderr, "FAIL: stale probes=%d expected=%d\n", slow.probes.load(), 3 * probesPerSweep);
+            rc = 1; break;
         }
 
         // 2. Tailscale-authenticated remote request -> 200
@@ -213,12 +310,10 @@ int main() {
         }
     } while (false);
 
-    quitting.store(true);
     mainSrv.stop();
     directSrv.stop();
     mainThread.join();
     directThread.join();
-    if (progDisc.worker.joinable()) progDisc.worker.join();
 
     if (rc == 0) std::puts("test_peers_auth: PASS");
     return rc;

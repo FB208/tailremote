@@ -1,4 +1,5 @@
 #include "tr_panel_internal.h"
+#include "xdg-shell-client-protocol.h"
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -146,7 +147,7 @@ int tr_panel_render_preview(const tr_panel_config_t *cfg) {
     }
 
     tr_layout_t layout;
-    tr_panel_compute_layout(w, h, &st, &layout);
+    tr_panel_compute_layout(&gfx, w, h, &st, &layout);
 
     int surf_w = w + 2 * st.shadow_pad;
     int surf_h = h + 2 * st.shadow_pad;
@@ -164,7 +165,7 @@ int tr_panel_render_preview(const tr_panel_config_t *cfg) {
     }
 
     tr_hit_t none = { TR_HIT_NONE, -1 };
-    tr_panel_render(&gfx, cr, (double)scale, (double)scale, &layout, &pal, &st, 0.0, none, none, tr_panel_monotonic_ms());
+    tr_panel_render(&gfx, cr, (double)scale, (double)scale, &layout, &pal, &st, 0.0, none, none, none, tr_panel_monotonic_ms(), (int64_t)time(NULL));
     gfx.surface_flush(surf);
 
     int status = gfx.surface_write_to_png(surf, cfg->render_preview_path);
@@ -189,6 +190,8 @@ static uint64_t fuzz_next(uint64_t *s) {
     return (*s = x) * 0x2545F4914F6CDD1DULL;
 }
 
+static void fuzz_click_body_rect(tr_wl_panel_t *p, tr_rect_t r);
+
 static void fuzz_click_rect(tr_wl_panel_t *p, tr_rect_t r) {
     if (r.w <= 0.0 || r.h <= 0.0) return;
     double pad = (double)p->state.shadow_pad;
@@ -197,7 +200,163 @@ static void fuzz_click_rect(tr_wl_panel_t *p, tr_rect_t r) {
     tr_panel_inject_pointer_button(p, false);
 }
 
+static void fuzz_click_body_rect(tr_wl_panel_t *p, tr_rect_t r) {
+    p->scroll_y = 0.0;
+    fuzz_click_rect(p, r);
+}
+
+static void fuzz_check_body_scroll(tr_wl_panel_t *p) {
+#define SCROLL_CHECK(expr) do { if (!(expr)) { \
+    fprintf(stderr, "body scroll check failed: %s\n", #expr); abort(); } } while (0)
+    const char *dir = getenv("TAILREMOTE_PANEL_SCROLL_CAPTURE");
+    if (!dir || !dir[0]) return;
+    tr_panel_state_t *saved = malloc(sizeof(*saved));
+    SCROLL_CHECK(saved);
+    *saved = p->state;
+    int saved_w = p->width, saved_h = p->height;
+    bool saved_sized = p->compositor_sized;
+    p->compositor_sized = true;
+    p->width = 460;
+    p->height = 448;
+    p->state.shadow_pad = 0;
+    p->state.update_sheet_open = false;
+    p->state.peer_count = 16;
+    for (size_t i = 1; i < p->state.peer_count; ++i) p->state.peers[i] = p->state.peers[0];
+    for (int mode = 0; mode < 3; ++mode) {
+        p->state.share_tab = mode == 0 ? TR_TAB_TAILSCALE : TR_TAB_DIRECT;
+        p->state.direct_enabled = mode == 2;
+        tr_panel_update_direct_url_and_qr(&p->state);
+        tr_panel_compute_layout(&p->gfx, p->width, p->height, &p->state, &p->layout);
+        tr_layout_t *l = &p->layout;
+        double max_sc = tr_panel_max_content_scroll(l);
+        SCROLL_CHECK(max_sc > 64.0);
+        tr_panel_inject_pointer_motion(p, 40.0, l->body_viewport.y + 10.0);
+        p->scroll_y = 0.0;
+        tr_panel_inject_pointer_axis(p, 20.0);
+        SCROLL_CHECK(p->scroll_y > 43.0 && p->scroll_y < 45.0);
+        tr_panel_inject_keyboard_key(p, TR_KEY_END);
+        SCROLL_CHECK(p->scroll_y == max_sc);
+        p->focused = (tr_hit_t){ TR_HIT_TAB_DIRECT, -1 };
+        tr_panel_inject_keyboard_key(p, TR_KEY_TAB);
+        SCROLL_CHECK(p->scroll_y < max_sc);
+        for (int i = 0; i < 2 * (int)p->state.peer_count + 10; ++i) {
+            if (p->focused.kind == TR_HIT_PEER_ACTION && p->focused.peer_index == 15) break;
+            tr_panel_inject_keyboard_key(p, TR_KEY_TAB);
+        }
+        SCROLL_CHECK(p->focused.kind == TR_HIT_PEER_ACTION && p->focused.peer_index == 15);
+        tr_rect_t focused_row = tr_panel_peer_row_rect(l, 15, p->scroll_y);
+        tr_rect_t focused_btn = tr_panel_peer_action_btn_rect(&focused_row);
+        SCROLL_CHECK(focused_btn.y >= l->body_viewport.y && focused_btn.y + focused_btn.h <= l->footer.y);
+        p->focused = (tr_hit_t){ TR_HIT_NONE, -1 };
+        tr_rect_t track, thumb;
+        SCROLL_CHECK(tr_panel_scrollbar(l, 0.0, &track, &thumb));
+        p->scroll_y = 0.0;
+        tr_panel_inject_pointer_motion(p, thumb.x + 1.0, thumb.y + thumb.h * 0.5);
+        tr_panel_inject_pointer_button(p, true);
+        tr_panel_inject_pointer_motion(p, thumb.x + 1.0, track.y + track.h + 20.0);
+        SCROLL_CHECK(p->scroll_y == max_sc);
+        tr_panel_inject_pointer_motion(p, thumb.x + 1.0, track.y - 20.0);
+        SCROLL_CHECK(p->scroll_y == 0.0);
+        tr_panel_inject_pointer_button(p, false);
+        tr_panel_inject_pointer_motion(p, thumb.x + 1.0, track.y + track.h);
+        SCROLL_CHECK(p->scroll_y == 0.0);
+        fuzz_click_rect(p, (tr_rect_t){ track.x, track.y + track.h - 2.0, track.w, 2.0 });
+        SCROLL_CHECK(p->scroll_y == max_sc);
+        uint32_t resize_state = XDG_TOPLEVEL_STATE_MAXIMIZED;
+        struct wl_array resize_states = { sizeof(resize_state), sizeof(resize_state), &resize_state };
+        tr_panel_xdg_toplevel_listener.configure(p, NULL, 460, 720, &resize_states);
+        p->scroll_y = 0.0;
+        SCROLL_CHECK(tr_panel_scrollbar(l, p->scroll_y, &track, &thumb));
+        double grab_offset = thumb.h - 1.0;
+        tr_panel_inject_pointer_motion(p, thumb.x + 1.0, thumb.y + grab_offset);
+        tr_panel_inject_pointer_button(p, true);
+        tr_panel_xdg_toplevel_listener.configure(p, NULL, 460, 448, &resize_states);
+        SCROLL_CHECK(tr_panel_scrollbar(l, p->scroll_y, &track, &thumb));
+        SCROLL_CHECK(grab_offset > thumb.h);
+        double scroll_after_resize = p->scroll_y;
+        tr_panel_inject_pointer_motion(p, track.x + 1.0, track.y + track.h);
+        SCROLL_CHECK(p->scroll_y == scroll_after_resize);
+        tr_panel_inject_pointer_button(p, false);
+        tr_panel_inject_pointer_motion(p, thumb.x + 1.0, thumb.y + thumb.h * 0.5);
+        tr_panel_inject_pointer_button(p, true);
+        tr_panel_inject_pointer_motion(p, track.x + 1.0, track.y + track.h);
+        SCROLL_CHECK(p->scroll_y == max_sc);
+        tr_panel_inject_pointer_button(p, false);
+        SCROLL_CHECK(setenv("TAILREMOTE_PANEL_INPUT_PHASE", "clipped", 1) == 0);
+        tr_rect_t button = mode == 0 ? l->copy_btn : l->direct_toggle;
+        bool direct_before = p->state.direct_enabled;
+        int64_t toast_before = p->state.toast_until_ms;
+        for (int y = (int)l->header.y; y < (int)(l->header.y + l->header.h); ++y) {
+            p->scroll_y = button.y + button.h * 0.5 - y;
+            fuzz_click_rect(p, (tr_rect_t){ button.x, y, 2.0, 1.0 });
+            SCROLL_CHECK(p->state.direct_enabled == direct_before);
+            SCROLL_CHECK(p->state.toast_until_ms == toast_before);
+        }
+        tr_rect_t row = tr_panel_peer_row_rect(l, 15, 0.0);
+        tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
+        p->scroll_y = btn.y + btn.h * 0.5 - (l->footer.y + 2.0);
+        fuzz_click_rect(p, (tr_rect_t){ btn.x, l->footer.y + 1.5, 2.0, 1.0 });
+        SCROLL_CHECK(p->state.direct_enabled == direct_before);
+        SCROLL_CHECK(p->state.toast_until_ms == toast_before);
+        SCROLL_CHECK(unsetenv("TAILREMOTE_PANEL_INPUT_PHASE") == 0);
+        if (mode == 2) {
+            for (int shift = 0; shift < 2; ++shift) {
+                p->focused = (tr_hit_t){ TR_HIT_NONE, -1 };
+                for (int n = 0; n < 64 && p->focused.kind != TR_HIT_DIRECT_PORT; ++n)
+                    tr_panel_inject_keyboard_key(p, TR_KEY_TAB);
+                SCROLL_CHECK(p->focused.kind == TR_HIT_DIRECT_PORT);
+                tr_panel_inject_keyboard_key(p, TR_KEY_ENTER);
+                tr_panel_inject_keyboard_key(p, TR_KEY_BACKSPACE);
+                char buf[sizeof(p->state.port_buf)];
+                memcpy(buf, p->state.port_buf, sizeof(buf));
+                int port = p->state.direct_port;
+                p->kbd_mods = shift ? 1U : 0U;
+                tr_panel_inject_keyboard_key(p, TR_KEY_TAB);
+                p->kbd_mods = 0;
+                tr_panel_inject_keyboard_key(p, TR_KEY_1);
+                tr_panel_inject_keyboard_key(p, TR_KEY_ENTER);
+                SCROLL_CHECK(!p->state.port_editing && p->state.direct_port == port);
+                SCROLL_CHECK(memcmp(buf, p->state.port_buf, sizeof(buf)) == 0);
+                p->state.direct_enabled = true;
+                tr_panel_update_direct_url_and_qr(&p->state);
+                tr_panel_compute_layout(&p->gfx, p->width, p->height, &p->state, l);
+            }
+        }
+        for (int frame = 0; frame < 5; ++frame) {
+            double scroll = frame == 0 || frame == 3 ? 0.0 : frame == 1 ? 64.0 : max_sc;
+            p->scroll_y = scroll;
+            cairo_surface_t *surf = p->gfx.image_surface_create(TR_CAIRO_FORMAT_ARGB32, p->width, p->height);
+            SCROLL_CHECK(surf);
+            cairo_t *cr = p->gfx.create(surf);
+            SCROLL_CHECK(cr);
+            tr_hit_t none = { TR_HIT_NONE, -1 };
+            tr_hit_t focus = frame == 3
+                ? (tr_hit_t){ mode == 0 ? TR_HIT_COPY_BTN : TR_HIT_DIRECT_TOGGLE, -1 }
+                : frame == 4 ? (tr_hit_t){ TR_HIT_PEER_ACTION, 15 } : none;
+            tr_panel_render(&p->gfx, cr, 1.0, 1.0, l, &p->pal, &p->state,
+                            scroll, none, none, focus, 0, (int64_t)time(NULL));
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s/scroll-%d-%d.png", dir, mode, frame);
+            SCROLL_CHECK(p->gfx.surface_write_to_png(surf, path) == 0);
+            p->gfx.destroy(cr);
+            p->gfx.surface_destroy(surf);
+        }
+    }
+    p->state = *saved;
+    free(saved);
+    p->compositor_sized = saved_sized;
+    p->width = saved_w;
+    p->height = saved_h;
+    p->scroll_y = 0.0;
+    p->focused = p->hovered = p->pressed = (tr_hit_t){ TR_HIT_NONE, -1 };
+    tr_panel_relayout(p);
+    puts("[panel-fuzz] resize-during-drag PASS");
+    puts("[panel-fuzz] body-scroll PASS");
+#undef SCROLL_CHECK
+}
+
 void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
+    if (*rng == (p->cfg.fuzz_seed ? p->cfg.fuzz_seed : 0x5441494C52454D31ULL)) fuzz_check_body_scroll(p);
     uint64_t r = fuzz_next(rng);
     switch (r % 10U) {
     case 0:
@@ -218,17 +377,17 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
     case 2: fuzz_click_rect(p, (r & 16U) ? p->layout.tab_direct : p->layout.tab_tailscale); break;
     case 3:
         if (p->state.share_tab != TR_TAB_DIRECT) fuzz_click_rect(p, p->layout.tab_direct);
-        fuzz_click_rect(p, p->layout.direct_toggle);
+        fuzz_click_body_rect(p, p->layout.direct_toggle);
         break;
     case 4: {
         if (p->state.share_tab != TR_TAB_DIRECT) fuzz_click_rect(p, p->layout.tab_direct);
-        if (!p->state.direct_enabled) fuzz_click_rect(p, p->layout.direct_toggle);
+        if (!p->state.direct_enabled) fuzz_click_body_rect(p, p->layout.direct_toggle);
         if (p->state.direct_enabled) {
             tr_rect_t t[5] = { p->layout.direct_copy, p->layout.direct_qr,
                                p->layout.direct_rotate, p->layout.direct_addr,
                                p->layout.direct_port_pill };
             uint64_t pick = fuzz_next(rng) % 5U;
-            fuzz_click_rect(p, t[pick]);
+            fuzz_click_body_rect(p, t[pick]);
             if (pick == 4U && p->state.port_editing) {
                 tr_panel_inject_keyboard_key(p, TR_KEY_BACKSPACE);
                 tr_panel_inject_keyboard_key(p, TR_KEY_1 + (uint32_t)(fuzz_next(rng) % 8U));
@@ -239,16 +398,18 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
     }
     case 5:
         if (p->state.share_tab != TR_TAB_TAILSCALE) fuzz_click_rect(p, p->layout.tab_tailscale);
-        fuzz_click_rect(p, (r & 16U) ? p->layout.copy_btn : p->layout.qr_badge);
+        fuzz_click_body_rect(p, (r & 16U) ? p->layout.copy_btn : p->layout.qr_badge);
         break;
     case 6:
+        tr_panel_inject_pointer_motion(p, 40.0 + p->state.shadow_pad,
+                                       p->layout.body_viewport.y + 10.0 + p->state.shadow_pad);
         tr_panel_inject_pointer_axis(
             p, ((r & 16U) ? 1.0 : -1.0) * (double)(12 + (fuzz_next(rng) % 48U)));
         break;
     case 7:
         if (p->state.peer_count > 0) {
             tr_rect_t row = tr_panel_peer_row_rect(&p->layout, (size_t)(fuzz_next(rng) % p->state.peer_count), p->scroll_y);
-            if (row.y >= p->layout.peers_card.y && row.y + row.h <= p->layout.peers_card.y + p->layout.peers_card.h) {
+            if (row.y >= p->layout.body_viewport.y && row.y + row.h <= p->layout.footer.y) {
                 tr_rect_t btn = tr_panel_peer_action_btn_rect(&row);
                 fuzz_click_rect(p, (r & 16U) ? tr_panel_peer_name_hit_rect(&row, &btn) : btn);
             }
@@ -274,4 +435,53 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng) {
         break;
     }
     }
+}
+
+bool tr_panel_focus_key(tr_wl_panel_t *p, uint32_t key) {
+    if (key == TR_KEY_TAB) {
+        tr_hit_t hit;
+        tr_rect_t rect;
+        bool body;
+        int count = 0, current = -1;
+        while (tr_panel_focus_target(&p->layout, &p->state, count, &hit, &rect, &body)) {
+            if (hit.kind == p->focused.kind && hit.peer_index == p->focused.peer_index) current = count;
+            ++count;
+        }
+        if (count == 0) return true;
+        int next = (p->kbd_mods & 1U) ? (current <= 0 ? count - 1 : current - 1) : (current + 1) % count;
+        tr_panel_focus_target(&p->layout, &p->state, next, &p->focused, &rect, &body);
+        if (p->focused.kind != TR_HIT_DIRECT_PORT) {
+            p->state.port_editing = false;
+            p->state.port_err = false;
+        }
+        if (body) {
+            if (rect.y - p->scroll_y < p->layout.body_viewport.y)
+                p->scroll_y = rect.y - p->layout.body_viewport.y;
+            if (rect.y + rect.h - p->scroll_y > p->layout.footer.y)
+                p->scroll_y = rect.y + rect.h - p->layout.footer.y;
+        }
+    } else if (key == TR_KEY_ENTER || key == TR_KEY_SPACE) {
+        if (p->focused.kind == TR_HIT_NONE) return false;
+        tr_hit_t hit;
+        tr_rect_t rect;
+        bool body;
+        for (int i = 0; tr_panel_focus_target(&p->layout, &p->state, i, &hit, &rect, &body); ++i) {
+            if (hit.kind == p->focused.kind && hit.peer_index == p->focused.peer_index) {
+                tr_panel_handle_click(p, hit);
+                break;
+            }
+        }
+    } else if (!p->state.update_sheet_open &&
+               (key == TR_KEY_HOME || key == TR_KEY_END || key == TR_KEY_PAGEUP || key == TR_KEY_PAGEDOWN)) {
+        double page = p->layout.body_viewport.h * 0.9;
+        if (key == TR_KEY_HOME) p->scroll_y = 0.0;
+        else if (key == TR_KEY_END) p->scroll_y = tr_panel_max_content_scroll(&p->layout);
+        else p->scroll_y += key == TR_KEY_PAGEUP ? -page : page;
+    } else return false;
+    double max_sc = tr_panel_max_content_scroll(&p->layout);
+    if (p->scroll_y < 0.0) p->scroll_y = 0.0;
+    if (p->scroll_y > max_sc) p->scroll_y = max_sc;
+    p->hovered = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
+    p->dirty = true;
+    return true;
 }

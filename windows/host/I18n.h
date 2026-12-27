@@ -107,6 +107,8 @@ enum class Key {
     // Tailscale HTTPS guide
     TailscaleHttpsRequired,
     TailscaleOpenConsole,
+    TailscaleGetTailscale,
+    TailscaleNotInstalled,
 
     // AI troubleshooting
     AiCopyBtn,
@@ -115,7 +117,7 @@ enum class Key {
     // Wake-on-LAN
     DeviceOffline,
     DeviceWakeBtn,
-    DeviceWakeSentViaFmt,
+    DeviceWaking,
     DeviceWakeNoRelay,
     DeviceWakeFailed,
 

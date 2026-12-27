@@ -21,6 +21,7 @@ concurrency:
 
 env:
   ESBUILD_VERSION: '0.28.2'
+  TERSER_VERSION: '5.44.1'
 
 jobs:
   prepare-release:
@@ -175,11 +176,11 @@ jobs:
           path: tailrtc/.deps/mbedtls-min
           key: mbedtls-win-x64-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.ps1', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/cng_alt/**') }}
 
-      - name: Install esbuild (Windows)
+      - name: Install esbuild, terser and release Python deps (Windows)
         if: matrix.kind == 'windows'
         shell: pwsh
         run: |
-          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION"
+          npm install -g --ignore-scripts "esbuild@$env:ESBUILD_VERSION" "terser@$env:TERSER_VERSION"
           $npmRoot = (npm root -g).Trim()
           $resolved = $null
           foreach ($cand in @(
@@ -195,14 +196,18 @@ jobs:
           $actual = (& $resolved --version).Trim()
           if ($actual -ne $env:ESBUILD_VERSION) { throw "Expected esbuild $env:ESBUILD_VERSION, got $actual" }
           "ESBUILD_PATH=$resolved" >> $env:GITHUB_ENV
+          python -m pip install --disable-pip-version-check -r windows/requirements-release.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release dependency installation failed' }
 
       - name: Build, test and package Windows x64
         if: matrix.kind == 'windows'
         shell: pwsh
         run: |
           ./windows/release.ps1 -Architecture x64 -Version "${{ needs.prepare-release.outputs.version }}"
+          python windows/tests/verify_packaged_release.py "dist/TailRemote-${{ needs.prepare-release.outputs.version }}-windows-x64-setup.exe" "dist/TailRemote-${{ needs.prepare-release.outputs.version }}-windows-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows packaged release verification failed' }
           $exe = Join-Path $env:LOCALAPPDATA 'TailRemoteBuild\build-x64\Release\TailRemote.exe'
-          ./tests/gui/windows_ui_smoke.ps1 -ExePath $exe
+          ./tests/gui/windows_panel_render.ps1 -ExePath $exe -CaptureDirectory (Join-Path $env:RUNNER_TEMP 'panel-render')
 
       # ================= macOS (arm64 & x86_64) =================
       - name: Select newest stable Xcode
@@ -234,13 +239,13 @@ jobs:
           path: tailrtc/.deps/mbedtls-min
           key: mbedtls-macos-${{ matrix.arch }}-${{ steps.xcode.outputs.version }}-${{ hashFiles('tailrtc/scripts/build_mbedtls_min.sh', 'tailrtc/third_party/mbedtls_tailrtc_config.h', 'tailrtc/third_party/apple_alt/**') }}
 
-      - name: Install pinned esbuild (macOS)
+      - name: Install pinned esbuild and terser (macOS)
         if: matrix.kind == 'macos'
         shell: bash
         run: |
           set -euo pipefail
           ESBUILD_DIR="$RUNNER_TEMP/esbuild"
-          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" "terser@${TERSER_VERSION}"
           if [[ "$(uname -m)" == "arm64" ]]; then
             HOST_PKG="darwin-arm64"
           else
@@ -254,6 +259,7 @@ jobs:
           ACTUAL_VER="$("$ESBUILD_BIN" --version)"
           [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
           echo "ESBUILD_PATH=$ESBUILD_BIN" >> "$GITHUB_ENV"
+          echo "TERSER_PATH=$ESBUILD_DIR/node_modules/.bin/terser" >> "$GITHUB_ENV"
 
       - name: Build, smoke-test and package macOS (${{ matrix.arch }})
         if: matrix.kind == 'macos'
@@ -322,15 +328,17 @@ jobs:
           docker run --rm \
             -e VERSION="$VERSION" \
             -e ESBUILD_VERSION="$ESBUILD_VERSION" \
+            -e TERSER_VERSION="$TERSER_VERSION" \
             -v "$PWD:/repo" \
             -w /repo \
             archlinux:base-devel \
             bash -euo pipefail -c '
               pacman -Syu --noconfirm --needed \
-                cmake ninja pkgconf wayland wayland-protocols libpipewire libei x264 wl-clipboard \
+                cmake ninja pkgconf libdrm wayland wayland-protocols libpipewire libei x264 wl-clipboard \
                 curl openssl bzip2 tar zstd python nodejs npm git
-              npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+              npm install --prefix /opt/tailremote-esbuild --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" "terser@${TERSER_VERSION}"
               ESBUILD_BIN="/opt/tailremote-esbuild/node_modules/@esbuild/linux-x64/bin/esbuild"
+              TERSER_BIN="/opt/tailremote-esbuild/node_modules/.bin/terser"
               [[ -x "$ESBUILD_BIN" ]] || { echo "::error::Pinned esbuild binary not found at $ESBUILD_BIN"; exit 1; }
               ACTUAL_VER="$("$ESBUILD_BIN" --version)"
               [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
@@ -346,7 +354,7 @@ jobs:
               chown -R builder:builder "$WORK_DIR"
               chmod -R a+rX /repo
               echo "COMPRESSZST=(zstd -c -T0 -19 -)" >> /etc/makepkg.conf
-              su - builder -c "cd '\''$WORK_DIR'\'' && TAILREMOTE_SRC_DIR=/repo ESBUILD_PATH='\''$ESBUILD_BIN'\'' ESBUILD_VERSION='\''$ESBUILD_VERSION'\'' makepkg -f --noconfirm"
+              su - builder -c "cd '\''$WORK_DIR'\'' && TAILREMOTE_SRC_DIR=/repo ESBUILD_PATH='\''$ESBUILD_BIN'\'' ESBUILD_VERSION='\''$ESBUILD_VERSION'\'' TERSER_PATH='\''$TERSER_BIN'\'' makepkg -f --noconfirm"
               cp "$WORK_DIR"/tailremote-*.pkg.tar.zst /repo/dist/
             '
           ls -lh dist/
@@ -360,11 +368,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config \
-            libwayland-dev wayland-protocols libpipewire-0.3-dev \
-            libssl-dev libsystemd-dev libei-dev libx264-dev libopenh264-7 \
+            libwayland-dev libdrm-dev wayland-protocols libpipewire-0.3-dev \
+            libssl-dev libpam0g-dev libsystemd-dev libei-dev libx264-dev libopenh264-7 \
             libxkbcommon0 python3 dpkg-dev binutils
           ESBUILD_DIR="$RUNNER_TEMP/esbuild"
-          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}"
+          npm install --prefix "$ESBUILD_DIR" --no-save --ignore-scripts "esbuild@${ESBUILD_VERSION}" "terser@${TERSER_VERSION}"
           ESBUILD_BIN="$ESBUILD_DIR/node_modules/@esbuild/${{ matrix.esbuild_pkg }}/bin/esbuild"
           if [[ ! -x "$ESBUILD_BIN" ]]; then
             ESBUILD_BIN="$ESBUILD_DIR/node_modules/.bin/esbuild"
@@ -373,6 +381,7 @@ jobs:
           ACTUAL_VER="$("$ESBUILD_BIN" --version)"
           [[ "$ACTUAL_VER" == "$ESBUILD_VERSION" ]] || { echo "::error::Expected esbuild ${ESBUILD_VERSION}, got ${ACTUAL_VER}"; exit 1; }
           export ESBUILD_PATH="$ESBUILD_BIN"
+          export TERSER_PATH="$ESBUILD_DIR/node_modules/.bin/terser"
 
           cmake -S linux -B build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \

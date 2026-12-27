@@ -67,7 +67,6 @@ if [[ "$configuration" == "release" ]]; then
     fi
     rm -rf "$ld_probe_dir"
 fi
-export TAILREMOTE_SKIP_WEBRTC=1
 swift build -c "$configuration" --arch "$arch" --product TailRemote "${build_flags[@]}"
 products=$(swift build -c "$configuration" --arch "$arch" --show-bin-path)
 app="$PWD/.build/TailRemote.app"

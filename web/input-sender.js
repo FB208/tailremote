@@ -14,7 +14,7 @@ const BIN_CLIPBOARD_FILE = 0x13;
 const BIN_SAS_RESULT = 0x14;
 const BIN_CLIPBOARD_RICH = 0x15;
 const BIN_HOST_UPDATE = 0x16;
-const BIN_CLIPBOARD_IMAGE = 0x17;
+const BIN_CLIPBOARD_IMAGE = 0x7F;
 
 const HOST_UPDATE_STATES = ['idle', 'checking', 'available', 'downloading', 'verifying', 'installing', 'error'];
 const utf8Encoder = new TextEncoder();

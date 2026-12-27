@@ -69,38 +69,6 @@ tr_capture_backend_t tr_capture_detect_backend(void) {
     return tr_capture_select_backend(st.has_wlr_screencopy, true);
 }
 
-int tr_portal_match_output(const tr_portal_output_info_t *outputs,
-                           int count,
-                           const char *mapping_id,
-                           bool has_pos,
-                           int32_t pos_x,
-                           int32_t pos_y) {
-    if (!outputs || count <= 0) {
-        return -1;
-    }
-    if (mapping_id && mapping_id[0]) {
-        for (int i = 0; i < count; ++i) {
-            if ((outputs[i].name && strcmp(outputs[i].name, mapping_id) == 0) ||
-                (outputs[i].xdg_name && strcmp(outputs[i].xdg_name, mapping_id) == 0)) {
-                return i;
-            }
-        }
-    }
-    if (has_pos) {
-        for (int i = 0; i < count; ++i) {
-            if (outputs[i].has_logical_pos &&
-                outputs[i].logical_x == pos_x &&
-                outputs[i].logical_y == pos_y) {
-                return i;
-            }
-        }
-    }
-    if (count == 1) {
-        return 0;
-    }
-    return -1;
-}
-
 typedef struct wl_mon wl_mon_t;
 
 typedef struct {
@@ -118,6 +86,11 @@ typedef struct {
     bool                   has_logical_size;
     int32_t                logical_w;
     int32_t                logical_h;
+    int32_t                mode_w;
+    int32_t                mode_h;
+    int32_t                refresh_hz;
+    int32_t                int_scale;
+    int32_t                transform;
 } wl_mon_entry_t;
 
 struct wl_mon {
@@ -126,77 +99,103 @@ struct wl_mon {
     struct wl_registry            *reg;
     struct zxdg_output_manager_v1 *xdg_mgr;
     wl_mon_entry_t                 entries[TR_PORTAL_MAX_OUTPUTS];
-    uint32_t                       matched_global_name;
+    bool                           ready;
+    int                           *matches;
 };
 
 static void mon_sync_logical_size(wl_mon_t *mon) {
     if (!mon || !mon->ps) {
         return;
     }
-    wl_mon_entry_t *matched = NULL;
-    if (mon->matched_global_name != 0u) {
-        for (int i = 0; i < TR_PORTAL_MAX_OUTPUTS; ++i) {
-            if (mon->entries[i].used &&
-                mon->entries[i].global_name == mon->matched_global_name) {
-                matched = &mon->entries[i];
-                break;
+    if (!mon->ready) return;
+    tr_portal_output_info_t infos[TR_PORTAL_MAX_OUTPUTS];
+    int slots[TR_PORTAL_MAX_OUTPUTS];
+    int count = 0;
+    for (int i = 0; i < TR_PORTAL_MAX_OUTPUTS; ++i) {
+        const wl_mon_entry_t *e = &mon->entries[i];
+        if (!e->used) continue;
+        infos[count] = (tr_portal_output_info_t){
+            .name = e->name, .xdg_name = e->xdg_name,
+            .has_logical_pos = e->has_logical_pos,
+            .logical_x = e->logical_x, .logical_y = e->logical_y,
+            .has_logical_size = e->has_logical_size,
+            .logical_w = e->logical_w, .logical_h = e->logical_h};
+        slots[count++] = i;
+    }
+    tr_portal_session_t *ps = mon->ps;
+    pthread_mutex_lock(&ps->mu);
+    tr_portal_match_streams(ps->streams, ps->stream_count, infos, count, mon->matches);
+    for (size_t i = 0; i < ps->stream_count; ++i) {
+        tr_portal_stream_t *stream = &ps->streams[i];
+        if (stream->unavailable) continue;
+        int idx = mon->matches[i];
+        if (stream->output_global_name) {
+            idx = -1;
+            for (int j = 0; j < count; ++j) {
+                if (mon->entries[slots[j]].global_name == stream->output_global_name) idx = j;
             }
         }
-        if (!matched) {
-            mon->matched_global_name = 0u;
+        if (idx < 0) continue;
+        const wl_mon_entry_t *e = &mon->entries[slots[idx]];
+        stream->output_global_name = e->global_name;
+        if (e->has_logical_pos) {
+            stream->pos_x = stream->display.x = e->logical_x;
+            stream->pos_y = stream->display.y = e->logical_y;
+            stream->has_pos = true;
+        }
+        if (e->has_logical_size && e->logical_w > 0 && e->logical_h > 0) {
+            stream->width = (uint32_t)e->logical_w;
+            stream->height = (uint32_t)e->logical_h;
+            stream->has_logical_size = true;
+            atomic_store(&stream->input_size, ((uint64_t)stream->width << 32) | stream->height);
+            if (i == 0) tr_portal_session_set_logical_size(ps, stream->width, stream->height);
+        }
+        bool rotated = (e->transform == WL_OUTPUT_TRANSFORM_90 ||
+                        e->transform == WL_OUTPUT_TRANSFORM_270 ||
+                        e->transform == WL_OUTPUT_TRANSFORM_FLIPPED_90 ||
+                        e->transform == WL_OUTPUT_TRANSFORM_FLIPPED_270);
+        int32_t phys_w = rotated ? e->mode_h : e->mode_w;
+        int32_t phys_h = rotated ? e->mode_w : e->mode_h;
+        float scale = (e->int_scale > 0) ? (float)e->int_scale : 1.0f;
+        if ((phys_w <= 0 || phys_h <= 0) &&
+            e->has_logical_size && e->logical_w > 0 && e->logical_h > 0) {
+            phys_w = (int32_t)((float)e->logical_w * scale + 0.5f);
+            phys_h = (int32_t)((float)e->logical_h * scale + 0.5f);
+        } else if (phys_w > 0 && phys_h > 0 &&
+                   e->has_logical_size && e->logical_w > 0 && e->logical_h > 0) {
+            float sx = (float)phys_w / (float)e->logical_w;
+            if (sx > 0.1f) scale = sx;
+        }
+        if (phys_w > 0 && phys_h > 0) {
+            stream->display.width = phys_w;
+            stream->display.height = phys_h;
+            stream->display.scale = scale;
+        }
+        if (e->refresh_hz > 0) {
+            stream->display.refresh_hz = e->refresh_hz;
         }
     }
-
-    if (!matched) {
-        tr_portal_output_info_t infos[TR_PORTAL_MAX_OUTPUTS];
-        int slots[TR_PORTAL_MAX_OUTPUTS];
-        int count = 0;
-        for (int i = 0; i < TR_PORTAL_MAX_OUTPUTS; ++i) {
-            const wl_mon_entry_t *e = &mon->entries[i];
-            if (!e->used) {
-                continue;
-            }
-            infos[count].name = e->name;
-            infos[count].xdg_name = e->xdg_name;
-            infos[count].has_logical_pos = e->has_logical_pos;
-            infos[count].logical_x = e->logical_x;
-            infos[count].logical_y = e->logical_y;
-            infos[count].has_logical_size = e->has_logical_size;
-            infos[count].logical_w = e->logical_w;
-            infos[count].logical_h = e->logical_h;
-            slots[count] = i;
-            count++;
-        }
-
-        int idx = tr_portal_match_output(infos, count,
-                                         mon->ps->mapping_id,
-                                         mon->ps->has_stream_pos,
-                                         mon->ps->stream_x,
-                                         mon->ps->stream_y);
-        if (idx >= 0) {
-            matched = &mon->entries[slots[idx]];
-            mon->matched_global_name = matched->global_name;
-        }
-    }
-
-    if (matched && matched->has_logical_size &&
-        matched->logical_w > 0 && matched->logical_h > 0) {
-        tr_portal_session_set_logical_size(mon->ps,
-                                           (uint32_t)matched->logical_w,
-                                           (uint32_t)matched->logical_h);
-    }
+    pthread_mutex_unlock(&ps->mu);
 }
 
 static void mon_wl_geometry(void *data, struct wl_output *o, int32_t x, int32_t y,
                             int32_t pw, int32_t ph, int32_t subpixel,
                             const char *make, const char *model, int32_t transform) {
-    (void)data; (void)o; (void)x; (void)y; (void)pw; (void)ph;
-    (void)subpixel; (void)make; (void)model; (void)transform;
+    (void)o; (void)x; (void)y; (void)pw; (void)ph;
+    (void)subpixel; (void)make; (void)model;
+    wl_mon_entry_t *e = (wl_mon_entry_t *)data;
+    if (e) e->transform = transform;
 }
 
 static void mon_wl_mode(void *data, struct wl_output *o, uint32_t flags,
                         int32_t w, int32_t h, int32_t refresh) {
-    (void)data; (void)o; (void)flags; (void)w; (void)h; (void)refresh;
+    (void)o;
+    wl_mon_entry_t *e = (wl_mon_entry_t *)data;
+    if (e && (flags & WL_OUTPUT_MODE_CURRENT)) {
+        e->mode_w = w;
+        e->mode_h = h;
+        if (refresh > 0) e->refresh_hz = (refresh + 500) / 1000;
+    }
 }
 
 static void mon_wl_done(void *data, struct wl_output *o) {
@@ -208,7 +207,9 @@ static void mon_wl_done(void *data, struct wl_output *o) {
 }
 
 static void mon_wl_scale(void *data, struct wl_output *o, int32_t factor) {
-    (void)data; (void)o; (void)factor;
+    (void)o;
+    wl_mon_entry_t *e = (wl_mon_entry_t *)data;
+    if (e && factor > 0) e->int_scale = factor;
 }
 
 static void mon_wl_name(void *data, struct wl_output *o, const char *name) {
@@ -250,9 +251,6 @@ static void mon_xdg_logical_size(void *data, struct zxdg_output_v1 *xo,
     e->logical_w = w;
     e->logical_h = h;
     e->has_logical_size = (w > 0 && h > 0);
-    if (e->used) {
-        mon_sync_logical_size(e->mon);
-    }
 }
 
 static void mon_xdg_done(void *data, struct zxdg_output_v1 *xo) {
@@ -348,9 +346,12 @@ static void mon_registry_remove(void *data, struct wl_registry *reg, uint32_t na
                 e->output = NULL;
             }
             e->used = false;
-            if (mon->matched_global_name == name) {
-                mon->matched_global_name = 0u;
+            pthread_mutex_lock(&mon->ps->mu);
+            for (size_t j = 0; j < mon->ps->stream_count; ++j) {
+                if (mon->ps->streams[j].output_global_name == name)
+                    mon->ps->streams[j].unavailable = true;
             }
+            pthread_mutex_unlock(&mon->ps->mu);
             break;
         }
     }
@@ -365,6 +366,9 @@ static void wl_monitor_cleanup(wl_mon_t *mon) {
     if (!mon) {
         return;
     }
+    free(mon->matches);
+    mon->matches = NULL;
+    mon->ready = false;
     for (int i = 0; i < TR_PORTAL_MAX_OUTPUTS; ++i) {
         wl_mon_entry_t *e = &mon->entries[i];
         if (e->xdg_output) {
@@ -407,10 +411,18 @@ static void wl_monitor_init(wl_mon_t *mon, tr_portal_session_t *ps) {
         wl_monitor_cleanup(mon);
         return;
     }
-    wl_registry_add_listener(mon->reg, &k_mon_registry_listener, mon);
-    if (wl_display_flush(mon->dpy) < 0 && errno != EAGAIN) {
+    mon->matches = calloc(ps->stream_count, sizeof(*mon->matches));
+    if (!mon->matches) {
         wl_monitor_cleanup(mon);
+        return;
     }
+    wl_registry_add_listener(mon->reg, &k_mon_registry_listener, mon);
+    if (wl_display_roundtrip(mon->dpy) < 0 || wl_display_roundtrip(mon->dpy) < 0) {
+        wl_monitor_cleanup(mon);
+        return;
+    }
+    mon->ready = true;
+    mon_sync_logical_size(mon);
 }
 
 static void *portal_monitor_thread_main(void *arg) {

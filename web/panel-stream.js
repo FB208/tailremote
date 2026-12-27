@@ -7,10 +7,7 @@ import { canSwapCtrlCmd } from './input.js';
 export function formatNetworkPath(path) {
   if (!path) return '';
   if (path === 'direct') return 'Direct';
-  if (path.startsWith('peer-relay:')) {
-    const target = path.slice(11).trim();
-    return target ? 'Peer Relay (' + target + ')' : 'Peer Relay';
-  }
+  if (path === 'peer-relay') return 'Peer relay';
   if (path.startsWith('relay:')) {
     const region = path.slice(6).trim();
     return region ? 'DERP (' + region + ')' : 'DERP';
@@ -47,37 +44,22 @@ export function segmentedField(parent, label, choices, selected, onChange) {
   return row;
 }
 
-function selectField(parent, label, choices, selected, onChange) {
-  const row = el('label', null, 'field');
-  const select = el('select');
-  for (const [value, title] of choices) select.add(new Option(title, value));
-  select.value = selected;
-  select.onchange = () => onChange(select.value);
-  row.append(el('span', label), select);
-  parent.append(row);
-  return row;
-}
-
 export function renderStreamPanel({
   panel,
   content,
   touchViewer,
   input,
   getHost,
-  getDisplay,
   getPrefs,
   getSwapCtrlCmd,
   setSwapCtrlCmd,
   getCurrent,
   save,
-  codecName,
-  preference,
   setDataSaver,
   refreshHud,
   subscribeRtcStats,
   getLatestRtcStats,
   closePanel,
-  showToast,
 }) {
   const prefs = getPrefs();
   const modeRow = segmentedField(
@@ -124,22 +106,6 @@ export function renderStreamPanel({
   const details = el('details');
   const summary = el('summary', t('panel.advanced'));
   details.append(summary);
-  const browserCodecs = window.RTCRtpReceiver?.getCapabilities?.('video')?.codecs;
-  const supported = (getHost().codecs || []).filter(
-    (c) => !browserCodecs || browserCodecs.some((b) => codecName(b.mimeType) === codecName(c)),
-  );
-  const codecRow = selectField(
-    details,
-    t('panel.codec'),
-    [['auto', t('panel.automatic')], ...supported.map((c) => [c, c])],
-    prefs.codec,
-    (v) => preference('codec', v),
-  );
-  const codecSelect = codecRow.querySelector('select');
-  if (getDisplay()?.hdr === true) {
-    segmentedField(details, t('panel.hdr'), [['off', t('panel.off')], ['on', t('panel.on')]],
-      prefs.hdr ? 'on' : 'off', (v) => preference('hdr', v === 'on'));
-  }
   if (canSwapCtrlCmd(getHost()?.platform, touchViewer)) {
     segmentedField(details, t('panel.swapCtrlCmd'), [['off', t('panel.off')], ['on', t('panel.on')]],
       getSwapCtrlCmd?.() ? 'on' : 'off', (v) => setSwapCtrlCmd?.(v === 'on'));
@@ -182,53 +148,6 @@ export function renderStreamPanel({
   details.append(readings);
   content.append(details);
 
-  const wakeablePeers = getHost()?.wakeablePeers;
-  if (Array.isArray(wakeablePeers) && wakeablePeers.length > 0) {
-    const wolSection = el('div', null, 'wolSection');
-    wolSection.append(el('div', t('wol.section'), 'wolTitle'));
-    const wolList = el('div', null, 'wolList');
-    const formatLastSeen = (raw) => {
-      if (!raw || typeof raw !== 'string') return '';
-      const ts = Date.parse(raw);
-      if (!Number.isFinite(ts) || new Date(ts).getUTCFullYear() < 2000) return '';
-      const elapsed = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-      if (elapsed < 60) return t('time.justNow');
-      if (elapsed < 3600) return t('time.minAgo', { n: Math.floor(elapsed / 60) });
-      if (elapsed < 86400) return t('time.hourAgo', { n: Math.floor(elapsed / 3600) });
-      return t('time.dayAgo', { n: Math.floor(elapsed / 86400) });
-    };
-    for (const peer of wakeablePeers) {
-      if (!peer?.mac) continue;
-      const row = el('div', null, 'wolRow');
-      const info = el('div', null, 'wolInfo');
-      const rel = formatLastSeen(peer.lastSeen);
-      const meta = rel ? `${t('wol.offline')} · ${rel}` : t('wol.offline');
-      info.append(el('span', peer.name || peer.mac, 'wolName'), el('span', meta, 'wolMeta'));
-      const btn = el('button', t('wol.wake'), 'wolBtn');
-      btn.type = 'button';
-      btn.onclick = async () => {
-        btn.disabled = true;
-        try {
-          const payload = { mac: peer.mac };
-          if (peer.broadcast) payload.broadcast = peer.broadcast;
-          const res = await api('/api/wake', 'POST', payload);
-          const via = res?.via || getHost()?.name || '';
-          if (showToast) showToast(t('wol.sentVia', { host: via }), 4000);
-        } catch (error) {
-          if (showToast) showToast(error?.message || t('wol.failed'), 5000);
-        } finally {
-          btn.disabled = false;
-        }
-      };
-      row.append(info, btn);
-      wolList.append(row);
-    }
-    if (wolList.childElementCount > 0) {
-      wolSection.append(wolList);
-      content.append(wolSection);
-    }
-  }
-
   const join = (...values) => values.filter(Boolean).join(' · ');
   const renderNetwork = () => {
     network.textContent = join(formatNetworkPath(lastNetworkPath), lastRttText, lastMbpsText) || 'Waiting for network…';
@@ -253,7 +172,7 @@ export function renderStreamPanel({
     );
   }
   async function readSender(session) {
-    if (samplingSender || !session?.id || !isVisible(session)) return;
+    if (samplingSender || !session?.id || session.pc.connectionState !== 'connected' || !isVisible(session)) return;
     samplingSender = true;
     try {
       const record = await api('/api/sessions/' + encodeURIComponent(session.id) + '/stats');
@@ -283,8 +202,6 @@ export function renderStreamPanel({
     );
     if (!inbound) return;
     const codec = report.get(inbound.codecId)?.mimeType?.split('/')[1];
-    if (codec && getPrefs()?.codec === 'auto')
-      codecSelect.options[0].text = t('panel.automaticCodec', { codec });
     if (!details.open) return;
     const pair = report.get(report.get(inbound.transportId)?.selectedCandidatePairId);
     const dt = previousReceiver ? (inbound.timestamp - previousReceiver.timestamp) / 1000 : 0;

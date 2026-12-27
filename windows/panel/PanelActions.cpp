@@ -344,29 +344,12 @@ void beginDiscovery(bool background) {
     if (background && model.url.empty() && model.directEnabled)
         return;
     discovering = true;
-    const bool progressive = peers.empty();
     auto owner = window;
-    std::thread([owner, progressive] {
-        size_t seen = 0;
-        for (int iter = 0; iter < 32; ++iter) {
-            if (!IsWindow(owner)) return;
-            auto res = discover(progressive, seen);
-            if (!res) {
-                auto payload = std::make_unique<std::optional<std::vector<Peer>>>(std::nullopt);
-                if (PostMessageW(owner, discovered, 1, (LPARAM)payload.get()))
-                    payload.release();
-                return;
-            }
-            const bool done = !progressive || res->complete;
-            seen = res->peers.size();
-            auto payload = std::make_unique<std::optional<std::vector<Peer>>>(std::move(res->peers));
-            if (PostMessageW(owner, discovered, done ? 1 : 0, (LPARAM)payload.get()))
-                payload.release();
-            if (done) return;
-        }
-        auto fallback = std::make_unique<std::optional<std::vector<Peer>>>(std::nullopt);
-        if (PostMessageW(owner, discovered, 1, (LPARAM)fallback.get()))
-            fallback.release();
+    std::thread([owner, background] {
+        if (!IsWindow(owner)) return;
+        auto payload = std::make_unique<std::optional<std::vector<Peer>>>(discover(!background));
+        if (PostMessageW(owner, discovered, 1, (LPARAM)payload.get()))
+            payload.release();
     }).detach();
 }
 
@@ -467,10 +450,7 @@ void wakePeerAt(size_t i) {
         payload->key = key;
         payload->ok = res.ok;
         if (res.ok) {
-            auto host = res.via.empty()
-                ? tv::i18n::tr(lang, tv::i18n::Key::ThisPc)
-                : tv::i18n::toWide(res.via);
-            payload->text = tv::i18n::format(tv::i18n::tr(lang, tv::i18n::Key::DeviceWakeSentViaFmt), L"{host}", host);
+            payload->text = tv::i18n::tr(lang, tv::i18n::Key::DeviceWaking);
         } else {
             const bool noRelay = res.error.find("no online TailRemote peer") != std::string::npos
                 || res.error.find("Not on ") != std::string::npos;
@@ -566,8 +546,11 @@ void activate(int id) {
         PostMessageW(window, WM_CLOSE, 0, 0);
         return;
     }
-    case TsOpenConsole: {
-        if (!openUrl(L"https://login.tailscale.com/admin/dns")) {
+    case TsOpenConsole:
+    case TsGetTailscale: {
+        const wchar_t *url = id == TsGetTailscale ? L"https://tailscale.com/download/windows"
+                                                : L"https://login.tailscale.com/admin/dns";
+        if (!openUrl(url)) {
             MessageBoxW(window, T(tv::i18n::Key::ErrOpenBrowser).c_str(), T(tv::i18n::Key::AppTitle).c_str(),
                         MB_ICONWARNING);
         }
@@ -597,7 +580,7 @@ void activate(int id) {
                                 model.updateState == "verifying" || model.updateState == "installing";
         if (isInFlight) return;
         if (model.updateState == "available") {
-            promptAvailableUpdate();
+            startUpdateCheck(true);
         } else if (model.updateState == "error") {
             startUpdateInstall();
         } else {

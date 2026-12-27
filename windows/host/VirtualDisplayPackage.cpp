@@ -298,8 +298,8 @@ InstallResult downloadAndInstallDriverSilent(int initialWidth, int initialHeight
         L"--install-vdd",
         prep.zipPath,
         createDisplay ? L"1" : L"0",
-        std::to_wstring(std::clamp(initialWidth, 640, 5120)),
-        std::to_wstring(std::clamp(initialHeight, 480, 2880))
+        std::to_wstring(policy::virtualPixelSide(initialWidth, false, 640)),
+        std::to_wstring(policy::virtualPixelSide(initialHeight, false, 480))
     }, &res.detail);
     fs::removeAll(prep.workDir);
     if (code != 0) {
@@ -339,8 +339,8 @@ InstallResult downloadAndInstallDriver(HWND parentHwnd,
 
     std::wstring params = L"--install-vdd \"" + prep.zipPath + L"\" " +
                           (createDisplay ? L"1 " : L"0 ") +
-                          std::to_wstring(std::clamp(initialWidth, 640, 5120)) + L" " +
-                          std::to_wstring(std::clamp(initialHeight, 480, 2880));
+                          std::to_wstring(policy::virtualPixelSide(initialWidth, false, 640)) + L" " +
+                          std::to_wstring(policy::virtualPixelSide(initialHeight, false, 480));
 
     SHELLEXECUTEINFOW sei{sizeof(sei)};
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;

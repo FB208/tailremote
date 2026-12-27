@@ -385,6 +385,37 @@ std::unique_ptr<Desktop> Desktop::create(const Display& display, std::string* er
     return d;
 }
 
+bool Desktop::resizeOutput(int width, int height, std::string* err) {
+    if (width == width_ && height == height_) return true;
+    if (softwareGdiFallback_) {
+        width_ = width;
+        height_ = height;
+        nv12Buffer_.resize(size_t(width) * size_t(height) * 3 / 2);
+        return true;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    surface_->GetDesc(&desc);
+    desc.Width = width;
+    desc.Height = height;
+    ComPtr<ID3D11Texture2D> surface;
+    if (!setHrError(device_->CreateTexture2D(&desc, nullptr, &surface), "Resize video surface", err)) return false;
+    context_->OMSetRenderTargets(0, nullptr, nullptr);
+    yRtv_.Reset();
+    uvRtv_.Reset();
+    output_.Reset();
+    processor_.Reset();
+    formats_.Reset();
+    surface_ = std::move(surface);
+    width_ = width;
+    height_ = height;
+    if (!initNv12Shader()) {
+        const UINT nativeW = std::max<LONG>(2, bounds_.right - bounds_.left);
+        const UINT nativeH = std::max<LONG>(2, bounds_.bottom - bounds_.top);
+        if (!initVideoProcessorFallback(nativeW, nativeH, err)) return false;
+    }
+    return !capturedFrame_ || convert(capturedFrame_.Get(), err);
+}
+
 bool Desktop::init(const Display& display, std::string* err, int targetWidth, int targetHeight, bool hdrOutput) {
     bounds_ = display.bounds;
     displayName_ = display.name;

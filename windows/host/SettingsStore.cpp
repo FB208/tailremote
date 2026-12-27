@@ -88,6 +88,68 @@ std::wstring sidToString(PSID sid) {
     return out;
 }
 
+constexpr wchar_t kServiceUserKey[] = L"SOFTWARE\\TailRemote\\ServiceUser";
+
+std::vector<BYTE> savedServiceUserSid() {
+    DWORD size = SECURITY_MAX_SID_SIZE;
+    std::vector<BYTE> sid(size);
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kServiceUserKey, L"Sid", RRF_RT_REG_BINARY,
+                     nullptr, sid.data(), &size) != ERROR_SUCCESS || size < 8 ||
+        !IsValidSid(sid.data()) || GetLengthSid(sid.data()) != size) return {};
+    sid.resize(size);
+    return sid;
+}
+
+std::vector<BYTE> settingsAclUserSid(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), READ_CONTROL, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    BY_HANDLE_FILE_INFORMATION info{};
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    const bool valid = GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        GetSecurityInfo(file, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
+                        nullptr, nullptr, &dacl, nullptr, &sd) == ERROR_SUCCESS;
+    CloseHandle(file);
+    struct SdGuard { PSECURITY_DESCRIPTOR p; ~SdGuard() { if (p) LocalFree(p); } } guard{sd};
+    if (!valid || !dacl) return {};
+    constexpr DWORD modify = FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        void* entry = nullptr;
+        if (!GetAce(dacl, i, &entry)) return {};
+        const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(entry);
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || (ace->Header.AceFlags & INHERIT_ONLY_ACE) ||
+            (ace->Mask & modify) != modify) continue;
+        PSID sid = const_cast<DWORD*>(&ace->SidStart);
+        if (!IsValidSid(sid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
+            IsWellKnownSid(sid, WinBuiltinAdministratorsSid)) continue;
+        DWORD nameSize = 0, domainSize = 0;
+        SID_NAME_USE type{};
+        LookupAccountSidW(nullptr, sid, nullptr, &nameSize, nullptr, &domainSize, &type);
+        std::vector<wchar_t> name(nameSize), domain(domainSize);
+        if (!LookupAccountSidW(nullptr, sid, name.data(), &nameSize, domain.data(), &domainSize, &type) ||
+            type != SidTypeUser) continue;
+        std::vector<BYTE> result(GetLengthSid(sid));
+        if (CopySid(static_cast<DWORD>(result.size()), result.data(), sid)) return result;
+    }
+    return {};
+}
+
+std::vector<BYTE> interactiveUserSid() {
+    DWORD processId = 0;
+    GetWindowThreadProcessId(GetShellWindow(), &processId);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, processId);
+    if (!process) return {};
+    HANDLE token = nullptr;
+    const bool opened = OpenProcessToken(process, TOKEN_QUERY, &token) != FALSE;
+    CloseHandle(process);
+    if (!opened) return {};
+    auto sid = tokenUserSidBytes(token);
+    CloseHandle(token);
+    return sid;
+}
+
 std::vector<BYTE> authorizedUserSidBytes() {
     if (!isRunningAsSystem()) {
         HANDLE token = nullptr;
@@ -103,15 +165,14 @@ std::vector<BYTE> authorizedUserSidBytes() {
         CloseHandle(userToken);
         return sid;
     }
-    return {};
+    return savedServiceUserSid();
 }
 
-std::wstring buildPrivateSddl(bool isDirectory) {
+std::wstring buildPrivateSddl(bool isDirectory, const std::vector<BYTE>& userSidBytes = authorizedUserSidBytes()) {
     std::wstring sddl = isDirectory
         ? L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
         : L"D:P(A;;FA;;;SY)(A;;FA;;;BA)";
-    auto userSidBytes = authorizedUserSidBytes();
-    const std::wstring userSid = userSidBytes.empty() ? L"" : sidToString(userSidBytes.data());
+    const std::wstring userSid = userSidBytes.empty() ? L"" : sidToString(const_cast<BYTE*>(userSidBytes.data()));
     if (!userSid.empty() && userSid != L"S-1-5-18") {
         sddl += isDirectory
             ? (L"(A;OICI;0x1301bf;;;" + userSid + L")")
@@ -183,7 +244,8 @@ bool verifyHandleSecurity(HANDLE handle, const std::vector<BYTE>& authorizedUser
     return true;
 }
 
-bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead = false) {
+bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead = false,
+                      const std::vector<BYTE>* userOverride = nullptr) {
     if (path.empty()) return false;
     const bool elevated = isRunningAsSystem() || isRunningAsAdmins();
     const DWORD flags = FILE_FLAG_OPEN_REPARSE_POINT | (isDirectory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL);
@@ -208,12 +270,12 @@ bool securePathHandle(const std::wstring& path, bool isDirectory, bool checkRead
         return false;
     }
 
-    const auto userSidBytes = authorizedUserSidBytes();
+    const auto userSidBytes = userOverride ? *userOverride : authorizedUserSidBytes();
     if (!canModify) {
         return verifyHandleSecurity(h, userSidBytes, checkRead);
     }
 
-    const std::wstring sddl = buildPrivateSddl(isDirectory);
+    const std::wstring sddl = buildPrivateSddl(isDirectory, userSidBytes);
     PSECURITY_DESCRIPTOR sd = nullptr;
     if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd, nullptr) || !sd) {
         return false;
@@ -287,7 +349,8 @@ std::wstring resolveSettingsPath() {
 
 std::string readFileBytes(const std::wstring& path) {
     if (path.empty()) return {};
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (f == INVALID_HANDLE_VALUE) return {};
     struct HandleGuard { HANDLE h; ~HandleGuard() { CloseHandle(h); } } guard{f};
@@ -322,6 +385,47 @@ std::string readSettingsBytes(const std::wstring& primary) {
 }
 
 } // namespace
+
+bool preserveServiceUser() {
+    std::lock_guard lock(gSettingsMutex);
+    const auto path = resolveSettingsPath();
+    auto sid = settingsAclUserSid(fs::parentPath(path));
+    if (sid.empty()) sid = settingsAclUserSid(path);
+    if (sid.empty()) sid = savedServiceUserSid();
+    if (sid.empty()) sid = interactiveUserSid();
+    if (sid.empty()) sid = authorizedUserSidBytes();
+    if (sid.empty()) return false;
+    if (IsWellKnownSid(sid.data(), WinLocalSystemSid)) return true;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;;KA;;;SY)(A;;KA;;;BA)", SDDL_REVISION_1, &sd, nullptr)) return false;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    HKEY key = nullptr;
+    const LONG result = RegCreateKeyExW(HKEY_LOCAL_MACHINE, kServiceUserKey, 0, nullptr, 0,
+                                        KEY_SET_VALUE, &sa, &key, nullptr);
+    LocalFree(sd);
+    if (result != ERROR_SUCCESS) return false;
+    const LONG written = RegSetValueExW(key, L"Sid", 0, REG_BINARY, sid.data(), static_cast<DWORD>(sid.size()));
+    RegCloseKey(key);
+    return written == ERROR_SUCCESS;
+}
+
+bool restoreServiceUserAccess() {
+    std::lock_guard lock(gSettingsMutex);
+    const auto sid = savedServiceUserSid();
+    if (sid.empty()) return true;
+    const auto path = resolveSettingsPath();
+    const auto dir = fs::parentPath(path);
+    if (dir.empty()) return false;
+    if (GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!securePathHandle(dir, true, true, &sid)) return false;
+        for (const auto& file : {path, fs::join(dir, L"local.key")}) {
+            if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                !securePathHandle(file, false, true, &sid)) return false;
+        }
+    }
+    return RegDeleteKeyW(HKEY_LOCAL_MACHINE, kServiceUserKey) == ERROR_SUCCESS;
+}
 
 JsonDoc read() {
     std::lock_guard lock(gSettingsMutex);
@@ -590,6 +694,46 @@ bool verifyLocalKeyAcl(const std::wstring& path, bool checkRead) {
         return false;
     }
     return verifyHandleSecurity(h, authorizedUserSidBytes(), checkRead);
+}
+
+bool isValidDeviceId(std::string_view id) {
+    if (id.size() < 16 || id.size() >= 64) return false;
+    for (unsigned char c : id) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::string loadOrCreateDeviceId() {
+    static std::mutex idMu;
+    static std::string cached;
+    std::lock_guard lock(idMu);
+    if (!cached.empty()) return cached;
+    auto doc = read();
+    if (doc.isObject()) {
+        auto existing = doc.root().str("deviceId");
+        if (isValidDeviceId(existing)) {
+            cached = std::move(existing);
+            return cached;
+        }
+    }
+    std::string created = generateLocalKey().substr(0, 32);
+    if (!isValidDeviceId(created)) return {};
+    std::string resolved;
+    const bool saved = update([&](MutJsonVal root) {
+        auto cur = root.view().str("deviceId");
+        if (isValidDeviceId(cur)) {
+            resolved = std::move(cur);
+        } else {
+            root.set("deviceId", created);
+            resolved = created;
+        }
+    });
+    if (!saved || !isValidDeviceId(resolved)) return {};
+    cached = std::move(resolved);
+    return cached;
 }
 
 } // namespace tv::settings

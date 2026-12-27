@@ -46,6 +46,9 @@ bool tr_settings_save_share_tab_is_direct(bool is_direct);
 void tr_settings_load_update_channel(char *out, size_t cap);
 bool tr_settings_save_update_channel(const char *channel);
 
+bool tr_settings_is_valid_device_id(const char *s);
+bool tr_settings_load_or_create_device_id(char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

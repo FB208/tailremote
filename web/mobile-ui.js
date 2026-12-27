@@ -126,8 +126,10 @@ export function installMobileUI({
       const ox = e.clientX - activeDrag.startX;
       const oy = e.clientY - activeDrag.startY;
       if (!activeDrag.moved) {
-        if (Math.hypot(ox, oy) < 3) return;
+        if (Math.hypot(ox, oy) < 8) return;
         activeDrag.moved = true;
+        activeDrag.lastX = e.clientX;
+        activeDrag.lastY = e.clientY;
         draggingCount += 1;
         mouseDock.classList.add('dragging');
       }
@@ -139,7 +141,7 @@ export function installMobileUI({
       const dy = e.clientY - activeDrag.lastY;
       activeDrag.lastX = e.clientX;
       activeDrag.lastY = e.clientY;
-      input.dragMouse(dx, dy);
+      if (dx || dy) input.dragMouse(dx, dy);
     });
     btn.addEventListener('pointerup', release);
     btn.addEventListener('pointercancel', release);
@@ -461,13 +463,14 @@ export function installMobileUI({
     preventBlur(hideBtn);
     hideBtn.onclick = () => {
       resetKeyboardUi({ closeInput: true });
-      restoreStageFocus?.(hideBtn);
+      if (input.isAndroidProxy?.()) hideBtn.blur?.();
+      else restoreStageFocus?.(hideBtn);
     };
     botRow.append(hideBtn);
     keyBar.append(topRow, botRow);
   }
 
-  softKeyboard.addEventListener('focus', () => {
+  function onSoftKeyboardOpened() {
     if (!touchViewer) return;
     cancelKbDismissTimer();
     hadVisibleKeyboard = false;
@@ -481,10 +484,18 @@ export function installMobileUI({
     refreshTouchMode();
     syncKeyBarPosition();
     setTimeout(syncKeyBarPosition, 120);
-  });
-  softKeyboard.addEventListener('blur', () => {
-    resetKeyboardUi();
-  });
+  }
+  if (input.isAndroidProxy?.()) {
+    input.setOnSoftKeyboardStateChange?.((open) => {
+      if (open) onSoftKeyboardOpened();
+      else resetKeyboardUi();
+    });
+  } else {
+    softKeyboard.addEventListener('focus', onSoftKeyboardOpened);
+    softKeyboard.addEventListener('blur', () => {
+      resetKeyboardUi();
+    });
+  }
 
   const toggleSoftKeyboard = () => {
     input.flushPendingTap?.();

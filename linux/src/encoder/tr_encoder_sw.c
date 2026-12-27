@@ -647,7 +647,7 @@ void tr_sw_destroy(void *ctx) {
 }
 
 void *tr_sw_create(const tr_encoder_cfg_t *cfg, tr_packet_cb on_pkt, void *userdata) {
-    if (!cfg || !on_pkt || cfg->codec != TR_CODEC_H264 || cfg->width == 0 || cfg->height == 0) {
+    if (!cfg || !on_pkt || cfg->hdr || cfg->codec != TR_CODEC_H264 || cfg->width == 0 || cfg->height == 0) {
         return NULL;
     }
 

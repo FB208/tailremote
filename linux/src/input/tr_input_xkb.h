@@ -100,3 +100,6 @@ bool tr_xkb_utf8_next(const char **p, uint32_t *out_cp);
 
 /* Reverse-map a Unicode codepoint to an evdev keycode, modifier mask, and layout group. */
 bool tr_xkb_lookup_char(const tr_xkb_t *xkb, uint32_t codepoint, tr_xkb_char_key_t *out);
+
+/* Build a single Unicode text slot at XKB keycode 255 (evdev 247). */
+size_t tr_xkb_unicode_keymap(uint32_t cp, char *out, size_t cap);

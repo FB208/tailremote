@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-dependency lossless build-time minifier for Web/ assets (JS, CSS, HTML, JSON).
+"""Build-time minifier for staged Web assets (JS, CSS, HTML, JSON).
 
 Preserves source files untouched; operates in-place on the staged bundle directory.
 For JS, strips comments and redundant horizontal whitespace while preserving
@@ -418,6 +418,17 @@ def _check_web_dir(web_dir: str) -> int:
                         f"index.html has dangling modulepreload after bundle: {rel_target!r}"
                     )
 
+        repeat_dir = os.path.join(td, "repeat")
+        shutil.copytree(web_dir, repeat_dir)
+        if _minify_dir(repeat_dir) != 0:
+            return 1
+        for root, _, files in os.walk(full_dir):
+            for name in files:
+                relative = os.path.relpath(os.path.join(root, name), full_dir)
+                with open(os.path.join(root, name), "rb") as first:
+                    with open(os.path.join(repeat_dir, relative), "rb") as second:
+                        assert first.read() == second.read(), f"Non-reproducible web asset: {relative}"
+
     print(f"minify-web.py check ({web_dir}): PASS ({js_count} JS files verified)")
     return 0
 
@@ -465,6 +476,21 @@ def _esbuild_bundle_app(esbuild: str, app_js: str) -> bytes | None:
     if res.returncode != 0 or not res.stdout:
         return None
     return res.stdout
+
+
+def _terser_minify(source: bytes) -> bytes:
+    version = "5.44.1"
+    terser = os.environ.get("TERSER_PATH") or shutil.which("terser")
+    cmd = [terser] if terser else [shutil.which("npx") or "npx", "--yes", f"terser@{version}"]
+    result = subprocess.run(cmd + ["--version"], capture_output=True, text=True,
+                            shell=os.name == "nt")
+    if result.returncode or result.stdout.strip() != f"terser {version}":
+        raise RuntimeError(f"terser {version} required: {result.stdout} {result.stderr}")
+    result = subprocess.run(cmd + ["--module", "-c", "passes=1", "-m"],
+                            input=source, capture_output=True, shell=os.name == "nt")
+    if result.returncode or not result.stdout:
+        raise RuntimeError(f"terser failed: {result.stderr.decode()}")
+    return result.stdout
 
 
 EXTERNAL_I18N_LOCALES = ("zh-Hans", "zh-Hant", "ja", "ko", "de", "fr", "es", "pt")
@@ -534,6 +560,10 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    dist_dir = os.path.join(web_dir, "dist")
+    if os.path.isdir(dist_dir):
+        shutil.rmtree(dist_dir)
+
     i18n_dir = os.path.join(web_dir, "i18n")
     if os.path.isdir(i18n_dir):
         try:
@@ -552,7 +582,7 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
         bundle_bytes = _esbuild_bundle_app(esbuild, app_js)
         if bundle_bytes is not None:
             with open(app_js, "wb") as f:
-                f.write(bundle_bytes)
+                f.write(_terser_minify(bundle_bytes))
             if node:
                 res = subprocess.run([node, "--check", app_js], capture_output=True, text=True)
                 if res.returncode != 0:
@@ -578,6 +608,8 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
             mini_bytes: bytes | None = None
             if esbuild and ext in (".js", ".css"):
                 mini_bytes = _esbuild_minify(esbuild, path, ext)
+                if mini_bytes is not None and ext == ".js":
+                    mini_bytes = _terser_minify(mini_bytes)
 
             if mini_bytes is None:
                 orig = orig_bytes.decode("utf-8")

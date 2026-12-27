@@ -515,6 +515,9 @@ int main(void)
     /* Scenario 7: Live H.265 Main10 negotiation and Main-only fallback */
     run_h265_main10_negotiation_scenario();
 
+    /* Scenario 8: Dual-stack candidate emission and IPv4-only socket filtering */
+    run_ipv4_only_socket_candidate_filter_scenario();
+
     printf("test_session: PASS\n");
     return 0;
 }

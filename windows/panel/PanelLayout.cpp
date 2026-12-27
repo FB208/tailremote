@@ -84,10 +84,84 @@ bool isTailscaleHttpsRequired() {
     return model.url.empty() && model.networkError.find(L"login.tailscale.com/admin/dns") != std::wstring::npos;
 }
 
+static bool isTailscaleNotInstalled() {
+    return model.url.empty() &&
+           (model.networkError == L"Tailscale isn't installed." ||
+            model.networkError == L"Tailscale isn\u2019t installed." ||
+            model.networkError == L"Install Tailscale for Windows");
+}
+
+static int visibleClientWidthDip() {
+    if (window && dpi > 0 && textScale > 0) {
+        RECT r{};
+        if (GetClientRect(window, &r) && r.right > 0)
+            return MulDiv(r.right, 9600, dpi * textScale);
+    }
+    return width;
+}
+
+static int tsVisibleRightEdgeDip() {
+    return std::min(width - 36, visibleClientWidthDip() - 20);
+}
+
+struct TsLinkLayout {
+    bool wrapped = false;
+    int prefixW = 0;
+    int linkX = 88;
+    int linkYOffset = 36;
+    int linkW = 0;
+    int linkH = 18;
+    int hintW = 0;
+    int hintH = 18;
+};
+
+static TsLinkLayout computeTsLinkLayout() {
+    TsLinkLayout out{};
+    float scaleF = float(dpi * textScale) / 9600.0f;
+    if (!isTailscaleNotInstalled() || !fmtRegular || scaleF <= 0.0f)
+        return out;
+    int rightEdge = tsVisibleRightEdgeDip();
+    int availDip = std::max(24, rightEdge - 88);
+    int prefixDip = int(std::ceil(measureTextWidth(controls[HintLabel].text, fmtRegular.Get()) / scaleF));
+    int prefixSpaceDip = int(std::ceil(measureTextWidth(controls[HintLabel].text + L" ", fmtRegular.Get()) / scaleF));
+    if (prefixSpaceDip <= prefixDip)
+        prefixSpaceDip = prefixDip + 4;
+    int linkDip = std::max(24, int(std::ceil(measureTextWidth(controls[TsGetTailscale].text, fmtRegular.Get()) / scaleF))) + 2;
+    if (prefixSpaceDip + linkDip <= availDip) {
+        out.wrapped = false;
+        out.hintW = prefixDip + 2;
+        out.hintH = 18;
+        out.linkX = 88 + prefixSpaceDip;
+        out.linkYOffset = 36;
+        out.linkW = linkDip;
+        out.linkH = 18;
+    } else {
+        out.wrapped = true;
+        out.hintW = availDip;
+        if (prefixDip > availDip) {
+            float wrappedHintH = measureWrappedTextHeight(controls[HintLabel].text, fmtRegular.Get(), pxf(float(availDip))) / scaleF;
+            out.hintH = std::max(18, int(std::ceil(wrappedHintH)) + 2);
+        } else {
+            out.hintH = 18;
+        }
+        out.linkX = (88 + linkDip <= rightEdge) ? 88 : 36;
+        out.linkYOffset = 36 + out.hintH + 2;
+        int linkMaxW = std::max(24, rightEdge - out.linkX);
+        out.linkW = std::min(linkDip, linkMaxW);
+        if (linkDip > linkMaxW) {
+            float wrappedH = measureWrappedTextHeight(controls[TsGetTailscale].text, fmtRegular.Get(), pxf(float(linkMaxW))) / scaleF;
+            out.linkH = std::max(18, int(std::ceil(wrappedH)) + 2);
+        } else {
+            out.linkH = 18;
+        }
+    }
+    return out;
+}
+
 bool isTailscaleUnexpectedError() {
     if (!model.url.empty() || model.networkError.empty() || isTailscaleHttpsRequired())
         return false;
-    return model.networkError != L"Install Tailscale for Windows" &&
+    return !isTailscaleNotInstalled() &&
            model.networkError != L"Connect to Tailscale" &&
            model.networkError != L"Tailscale is reconnecting...";
 }
@@ -96,6 +170,10 @@ float desiredCardHeight() {
     if (shareTab == ShareTab::Tailscale) {
         if (!model.url.empty())
             return 120.0f;
+        if (isTailscaleNotInstalled()) {
+            TsLinkLayout l = computeTsLinkLayout();
+            return l.wrapped ? std::max(90.0f, float(l.linkYOffset + l.linkH + 16)) : 72.0f;
+        }
         return (isTailscaleHttpsRequired() || isTailscaleUnexpectedError()) ? 114.0f : 72.0f;
     }
     if (model.directEnabled)
@@ -219,14 +297,19 @@ void layout() {
     putScrollable(QR, width - 36 - 88, cardTop + 16, 88, 88);
     {
         float scaleF = float(dpi * textScale) / 9600.0f;
-        int consoleW = std::clamp(
-            int(std::ceil(measureTextWidth(controls[TsOpenConsole].text, fmtSemiBold.Get()) / scaleF)) + 36, 116,
-            std::max(116, width - 72));
-        putScrollable(TsOpenConsole, 36, cardTop + 68, consoleW, 32);
-        int tsAiW = std::clamp(
-            int(std::ceil(measureTextWidth(controls[TsCopyAiBtn].text, fmtSemiBold.Get()) / scaleF)) + 36, 116,
-            std::max(116, width - 72));
-        putScrollable(TsCopyAiBtn, 36, cardTop + 68, tsAiW, 32);
+        for (int id : {TsOpenConsole, TsCopyAiBtn}) {
+            int buttonW = std::clamp(
+                int(std::ceil(measureTextWidth(controls[id].text, fmtSemiBold.Get()) / scaleF)) + 36, 116,
+                std::max(116, width - 72));
+            putScrollable(id, 36, cardTop + 68, buttonW, 32);
+        }
+        if (isTailscaleNotInstalled() && fmtRegular) {
+            TsLinkLayout l = computeTsLinkLayout();
+            putScrollable(HintLabel, 88, cardTop + 36, l.hintW, l.hintH);
+            putScrollable(TsGetTailscale, l.linkX, cardTop + l.linkYOffset, l.linkW, l.linkH);
+        } else {
+            putScrollable(TsGetTailscale, 0, 0, 0, 0);
+        }
     }
 
     // Direct Network inline card controls (top-right toggle pinned at cardTop + 22)
@@ -302,6 +385,7 @@ struct RenderCache {
     bool directEnabled = false;
     bool errHint = false;
     bool httpsReq = false;
+    bool tsNotInstalled = false;
     bool tsUnexpected = false;
     bool footerIcon = false;
     std::string updateState;
@@ -346,6 +430,7 @@ void render(bool forceLayout) {
         fonts();
         set(SectionLabel, T(tv::i18n::Key::SectionShareThisPc));
         set(TsOpenConsole, T(tv::i18n::Key::TailscaleOpenConsole));
+        set(TsGetTailscale, T(tv::i18n::Key::TailscaleGetTailscale));
         set(PeersTitle, T(tv::i18n::Key::SectionMyDevices));
         set(RemoteUnlock, T(tv::i18n::Key::RemoteUnlockLabel));
         set(Login, T(tv::i18n::Key::LaunchAtLoginLabel));
@@ -381,6 +466,8 @@ void render(bool forceLayout) {
         hintText = T(tv::i18n::Key::HintConnectDisplay);
     else if (!model.url.empty())
         hintText = T(tv::i18n::Key::HintScanOrCopy);
+    else if (isTailscaleNotInstalled())
+        hintText = T(tv::i18n::Key::TailscaleNotInstalled);
     else if (isTailscaleHttpsRequired())
         hintText = T(tv::i18n::Key::TailscaleHttpsRequired);
     else if (isTailscaleUnexpectedError())
@@ -407,8 +494,10 @@ void render(bool forceLayout) {
     const bool showTs = (shareTab == ShareTab::Tailscale);
     const bool httpsReq = isTailscaleHttpsRequired();
     const bool tsUnexpected = isTailscaleUnexpectedError();
-    if (httpsReq != c.httpsReq || tsUnexpected != c.tsUnexpected) {
+    const bool tsNotInstalled = isTailscaleNotInstalled();
+    if (httpsReq != c.httpsReq || tsUnexpected != c.tsUnexpected || tsNotInstalled != c.tsNotInstalled) {
         c.httpsReq = httpsReq;
+        c.tsNotInstalled = tsNotInstalled;
         c.tsUnexpected = tsUnexpected;
         needLayout = true;
     }
@@ -420,6 +509,8 @@ void render(bool forceLayout) {
     enableIfChanged(QR, !model.url.empty());
     showIfChanged(TsOpenConsole, showTs && httpsReq);
     enableIfChanged(TsOpenConsole, showTs && httpsReq);
+    showIfChanged(TsGetTailscale, showTs && tsNotInstalled);
+    enableIfChanged(TsGetTailscale, showTs && tsNotInstalled);
     showIfChanged(TsCopyAiBtn, showTs && tsUnexpected);
     enableIfChanged(TsCopyAiBtn, showTs && tsUnexpected);
 

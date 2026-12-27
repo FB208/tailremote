@@ -13,6 +13,8 @@ import shutil
 import signal
 import socket
 import stat
+import struct
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -224,6 +226,9 @@ def build_isolated_env(tmp_dir: Path) -> dict[str, str]:
             )
         else:
             stub.write_text("#!/bin/sh\ncat >/dev/null 2>&1 || true\nexit 0\n", encoding="utf-8")
+        script = stub.read_text(encoding="utf-8")
+        script = script.replace("#!/bin/sh\n", f"#!/bin/sh\nif [ \"$TAILREMOTE_PANEL_INPUT_PHASE\" = clipped ]; then printf '%s\\n' '{tool}' >> '{tmp_dir / 'clipped_actions.log'}'; fi\n")
+        stub.write_text(script, encoding="utf-8")
         stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     env["XDG_CONFIG_HOME"] = str(cfg_dir)
@@ -440,6 +445,10 @@ def run_l2_fuzz(
         if FATAL_RE.search(err or "") or FATAL_RE.search(out or ""):
             raise RuntimeError(f"L2 session {s_idx + 1} fatal output: {(err or out).strip()}")
 
+        if "[panel-fuzz] body-scroll PASS" not in out:
+            raise RuntimeError("L2 missing body scroll input checks")
+        if "[panel-fuzz] resize-during-drag PASS" not in out:
+            raise RuntimeError("L2 missing resize during scrollbar drag checks")
         match = PASS_RE.search(out or "")
         if not match:
             raise RuntimeError(f"L2 session {s_idx + 1} missing PASS marker in stdout: {(out or '').strip()}")
@@ -509,6 +518,67 @@ def run_l2_fuzz(
     }
 
 
+def read_png_rows(path: Path) -> tuple[int, list[bytes]]:
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    pos, packed = 8, bytearray()
+    width = height = channels = 0
+    while pos < len(data):
+        size = struct.unpack_from(">I", data, pos)[0]
+        tag = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + size]
+        if tag == b"IHDR":
+            width, height, depth, color, _, _, interlace = struct.unpack(">IIBBBBB", chunk)
+            assert depth == 8 and color in (2, 6) and interlace == 0
+            channels = 3 if color == 2 else 4
+        elif tag == b"IDAT":
+            packed.extend(chunk)
+        pos += size + 12
+    raw, rows = zlib.decompress(packed), []
+    stride = width * channels
+    previous = bytearray(stride)
+    for y in range(height):
+        offset = y * (stride + 1)
+        kind = raw[offset]
+        row = bytearray(raw[offset + 1:offset + 1 + stride])
+        for x in range(stride):
+            a = row[x - channels] if x >= channels else 0
+            b = previous[x]
+            c = previous[x - channels] if x >= channels else 0
+            if kind == 1: value = a
+            elif kind == 2: value = b
+            elif kind == 3: value = (a + b) // 2
+            elif kind == 4:
+                estimate = a + b - c
+                distances = (abs(estimate - a), abs(estimate - b), abs(estimate - c))
+                value = (a, b, c)[distances.index(min(distances))]
+            else:
+                assert kind == 0
+                value = 0
+            row[x] = (row[x] + value) & 255
+        rows.append(bytes(row))
+        previous = row
+    return channels, rows
+
+
+def verify_body_scroll_images(directory: Path) -> None:
+    for mode in range(3):
+        images = [read_png_rows(directory / f"scroll-{mode}-{frame}.png") for frame in range(5)]
+        channels, top = images[0]
+        assert len(top) == 448 and len(top[0]) == 460 * channels
+        for _, rows in images[1:]:
+            assert rows[:46] == top[:46], "header moved with body"
+            assert rows[406:] == top[406:], "footer moved with body"
+        assert images[3][1] != top, "share focus ring missing"
+        assert images[4][1] != images[2][1], "peer focus ring missing"
+        shifted = images[1][1]
+        assert any(top[y] != shifted[y] for y in range(46, 406)), "body did not move"
+        for y in range(46, 342):
+            assert shifted[y][18 * channels:440 * channels] == top[y + 64][18 * channels:440 * channels], (
+                f"Share and My Devices must move together: mode={mode}, y={y}"
+            )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Linux Wayland Hub UI L1+L2 Smoke & Seeded Fuzzer.")
     parser.add_argument("--bin", default="/tmp/tailremote-build/tailremote", help="Path to tailremote binary")
@@ -537,6 +607,9 @@ def main() -> int:
     server, mock_port = start_mock_host(state)
     tmp_dir = Path(tempfile.mkdtemp(prefix="tailremote-linux-panel-test-"))
     env = build_isolated_env(tmp_dir)
+    capture_dir = Path(env.get("TAILREMOTE_PANEL_SCROLL_CAPTURE", str(tmp_dir / "scroll")))
+    capture_dir.mkdir(parents=True, exist_ok=True)
+    env["TAILREMOTE_PANEL_SCROLL_CAPTURE"] = str(capture_dir)
     t_total = time.monotonic()
     deadline = t_total + ns.timeout
 
@@ -554,6 +627,11 @@ def main() -> int:
         if ns.mode in ("all", "l2"):
             print(f"==> L2: Linux Wayland Panel Seeded Fuzzer (seed={ns.seed}, steps={ns.l2_steps})")
             l2 = run_l2_fuzz(binary, mock_port, ns.seed, ns.l2_steps, env, state, deadline)
+            clipped_log = tmp_dir / "clipped_actions.log"
+            if clipped_log.exists() and clipped_log.read_text().strip():
+                raise RuntimeError(f"Clipped controls triggered actions: {clipped_log.read_text()}")
+            verify_body_scroll_images(capture_dir)
+            print("    Whole body scroll: input, focus, clipping and rendered images PASS")
             print(
                 f"    L2 PASS: sessions={l2['sessions']} steps={l2['steps']} frames={l2['frames']} "
                 f"fd={l2['fd_start']}->{l2['fd_end']} (peak={l2['fd_peak']}, delta={l2['fd_delta']:+d}) "

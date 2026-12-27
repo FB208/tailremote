@@ -59,7 +59,8 @@ final class MainWindowController: NSObject {
     }
 
     func show(refreshPeers shouldRefresh: Bool = true) {
-        if window == nil {
+        let isInitialPresentation = window == nil
+        if isInitialPresentation {
             let controller = HubViewController(model: model) { [weak self] desiredHeight in
                 self?.fitWindowHeight(to: desiredHeight)
             }
@@ -91,7 +92,7 @@ final class MainWindowController: NSObject {
         #else
         let uiTestMode = false
         #endif
-        if !uiTestMode { model.refreshLocal() }
+        if !uiTestMode && !isInitialPresentation { model.refreshLocal() }
         (window?.contentViewController as? HubViewController)?.render(model.makeState())
         suppressNextBecomeKeyRefresh = !shouldRefresh && !(window?.isKeyWindow ?? false)
         NSApp.setActivationPolicy(.regular)
@@ -116,11 +117,12 @@ final class MainWindowController: NSObject {
         #if !TAILREMOTE_RELEASE_APP || TAILREMOTE_UI_TEST
         if UITestHarness.isEnabled(CommandLine.arguments) { return }
         #endif
-        model.refreshLocal()
+        model.updater.checkIfStale()
         if suppressNextBecomeKeyRefresh {
             suppressNextBecomeKeyRefresh = false
             return
         }
+        model.refreshLocal()
         model.refreshViewingPeers()
         model.refreshPeers()
     }
@@ -182,5 +184,247 @@ final class MainWindowController: NSObject {
         peerTimer = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.model.refreshPeers(background: true) }
         }
+    }
+}
+
+// MARK: - Inline Link Label
+
+@MainActor
+final class InlineLinkLabel: NSView {
+    var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
+    private let textField = NSTextField(labelWithString: "")
+    private var linkPrefix = ""
+    private var linkPrefixColor: NSColor = .secondaryLabelColor
+    private var linkTitle = ""
+    private var linkRange: NSRange?
+    private var linkURL: URL?
+    private var isHoveringLink = false
+    private var isFocused = false
+    private var hoverTrackingArea: NSTrackingArea?
+
+    init(size: CGFloat) {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        textField.font = NSFont.systemFont(ofSize: size)
+        textField.textColor = .secondaryLabelColor
+        textField.isEditable = false
+        textField.isSelectable = false
+        textField.isBezeled = false
+        textField.drawsBackground = false
+        textField.translatesAutoresizingMaskIntoConstraints = false
+        textField.maximumNumberOfLines = 1
+        textField.lineBreakMode = .byTruncatingTail
+        textField.cell?.usesSingleLineMode = true
+        textField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        addSubview(textField)
+        textField.pinEdges(to: self)
+    }
+
+    required convenience init?(coder: NSCoder) { fatalError() }
+
+    override var acceptsFirstResponder: Bool { linkURL != nil }
+
+    override var canBecomeKeyView: Bool {
+        linkURL != nil && !isHiddenOrHasHiddenAncestor
+    }
+
+    override var focusRingType: NSFocusRingType {
+        get { linkURL != nil ? .exterior : .none }
+        set {}
+    }
+
+    override var focusRingMaskBounds: NSRect {
+        linkEnclosingRect() ?? bounds
+    }
+
+    override func drawFocusRingMask() {
+        guard linkURL != nil else { return }
+        NSBezierPath(roundedRect: focusRingMaskBounds, xRadius: 3, yRadius: 3).fill()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        guard linkURL != nil else { return false }
+        isFocused = true
+        rebuildAttributedString()
+        noteFocusRingMaskChanged()
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        isFocused = false
+        rebuildAttributedString()
+        noteFocusRingMaskChanged()
+        return true
+    }
+
+    override func isAccessibilityElement() -> Bool { linkURL != nil }
+
+    override func accessibilityRole() -> NSAccessibility.Role? {
+        linkURL != nil ? .link : super.accessibilityRole()
+    }
+
+    override func accessibilityLabel() -> String? {
+        linkURL != nil ? "\(linkPrefix) \(linkTitle)" : super.accessibilityLabel()
+    }
+
+    override func accessibilityTitle() -> String? {
+        linkURL != nil ? linkTitle : super.accessibilityTitle()
+    }
+
+    override func accessibilityURL() -> URL? { linkURL }
+
+    override func accessibilityChildren() -> [Any]? {
+        linkURL != nil ? [] : super.accessibilityChildren()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        activateLink()
+    }
+
+    func setPlainText(_ text: String, color: NSColor) {
+        linkURL = nil
+        linkRange = nil
+        isHoveringLink = false
+        isFocused = false
+        textField.maximumNumberOfLines = 1
+        textField.lineBreakMode = .byTruncatingTail
+        textField.cell?.usesSingleLineMode = true
+        textField.cell?.wraps = false
+        textField.textColor = color
+        textField.stringValue = text
+        textField.setAccessibilityElement(true)
+        textField.cell?.setAccessibilityElement(true)
+        noteFocusRingMaskChanged()
+    }
+
+    func setInlineLink(prefix: String, prefixColor: NSColor, linkText: String, url: URL) {
+        let changed = linkPrefix != prefix || linkPrefixColor != prefixColor || linkTitle != linkText || linkURL != url
+        linkPrefix = prefix
+        linkPrefixColor = prefixColor
+        linkTitle = linkText
+        linkURL = url
+        textField.maximumNumberOfLines = 0
+        textField.lineBreakMode = .byWordWrapping
+        textField.cell?.usesSingleLineMode = false
+        textField.cell?.wraps = true
+        textField.setAccessibilityElement(false)
+        textField.cell?.setAccessibilityElement(false)
+        if changed || linkRange == nil { rebuildAttributedString() }
+        noteFocusRingMaskChanged()
+    }
+
+    @discardableResult
+    private func activateLink() -> Bool {
+        guard let url = linkURL else { return false }
+        onOpenURL(url)
+        return true
+    }
+
+    private func rebuildAttributedString() {
+        guard linkURL != nil else { return }
+        let baseFont = textField.font ?? NSFont.systemFont(ofSize: 12.5)
+        let combined = NSMutableAttributedString(
+            string: "\(linkPrefix) ",
+            attributes: [.font: baseFont, .foregroundColor: linkPrefixColor]
+        )
+        let start = combined.length
+        var linkAttrs: [NSAttributedString.Key: Any] = [.font: baseFont, .foregroundColor: NSColor.linkColor]
+        if isHoveringLink || isFocused { linkAttrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+        combined.append(NSAttributedString(string: linkTitle, attributes: linkAttrs))
+        linkRange = NSRange(location: start, length: combined.length - start)
+        textField.attributedStringValue = combined
+    }
+
+    private func linkRects() -> [NSRect] {
+        guard let linkRange, linkURL != nil, textField.bounds.width > 0, textField.bounds.height > 0 else { return [] }
+        let textRect = textField.cell?.titleRect(forBounds: textField.bounds) ?? textField.bounds
+        let storage = NSTextStorage(attributedString: textField.attributedStringValue)
+        let layoutManager = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: textRect.width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layoutManager.addTextContainer(container)
+        storage.addLayoutManager(layoutManager)
+        layoutManager.ensureLayout(for: container)
+
+        let glyphRange = layoutManager.glyphRange(forCharacterRange: linkRange, actualCharacterRange: nil)
+        var rects: [NSRect] = []
+        layoutManager.enumerateEnclosingRects(
+            forGlyphRange: glyphRange,
+            withinSelectedGlyphRange: NSRange(location: NSNotFound, length: 0),
+            in: container
+        ) { rect, _ in
+            let inField = rect.offsetBy(dx: textRect.origin.x, dy: textRect.origin.y)
+            rects.append(self.convert(inField, from: self.textField))
+        }
+        return rects
+    }
+
+    private func linkEnclosingRect() -> NSRect? {
+        let rects = linkRects()
+        guard var union = rects.first else { return nil }
+        for r in rects.dropFirst() { union = union.union(r) }
+        return union.insetBy(dx: -2, dy: -1)
+    }
+
+    private func isPointInLink(_ point: NSPoint) -> Bool {
+        linkRects().contains { $0.insetBy(dx: -2, dy: -2).contains(point) }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    private func updateHover(at point: NSPoint) {
+        let overLink = isPointInLink(point)
+        if overLink != isHoveringLink {
+            isHoveringLink = overLink
+            rebuildAttributedString()
+        }
+        if linkURL != nil { (overLink ? NSCursor.pointingHand : NSCursor.arrow).set() }
+    }
+
+    override func mouseEntered(with event: NSEvent) { updateHover(at: convert(event.locationInWindow, from: nil)) }
+    override func mouseMoved(with event: NSEvent) { updateHover(at: convert(event.locationInWindow, from: nil)) }
+
+    override func mouseExited(with event: NSEvent) {
+        if isHoveringLink {
+            isHoveringLink = false
+            rebuildAttributedString()
+        }
+        if linkURL != nil { NSCursor.arrow.set() }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if isPointInLink(convert(event.locationInWindow, from: nil)) {
+            activateLink()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if linkURL != nil, event.keyCode == 49 || event.keyCode == 36 || event.keyCode == 76 {
+            activateLink()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if linkURL != nil { rebuildAttributedString() }
     }
 }

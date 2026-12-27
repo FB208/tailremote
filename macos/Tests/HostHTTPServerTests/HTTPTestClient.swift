@@ -54,6 +54,10 @@ final class TCPClient {
         fd = -1
     }
 
+    func finishSending() throws {
+        guard shutdown(fd, SHUT_WR) == 0 else { throw SocketFailure("shutdown") }
+    }
+
     func write(_ string: String) throws { try write(Data(string.utf8)) }
 
     func write(_ data: Data) throws {

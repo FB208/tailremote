@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tr_capture.h"
+#include "tr_cursor_hash.h"
 #include "tr_portal_session.h"
 
 #include <stdbool.h>
@@ -26,12 +27,19 @@ enum {
     TR_PW_SPA_FMT_RGBA = 11u,
     TR_PW_SPA_FMT_BGRA = 12u,
     TR_PW_SPA_FMT_NV12 = 23u,
+    TR_PW_SPA_FMT_P010 = 62u,
+    TR_PW_SPA_FMT_XBGR10 = 81u,
+    TR_PW_SPA_FMT_ABGR10 = 85u,
 };
 
 #define TR_DRM_FORMAT_MOD_LINEAR  0ULL
 #define TR_DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
 
 typedef struct tr_pw_cursor_state {
+    tr_cursor_hash_t *shapes;
+    uint64_t bitmap_hash;
+    uint8_t shape;
+    bool shape_known;
     bool show_cursor;
     bool cursor_visible;
     bool has_bitmap;
@@ -62,6 +70,9 @@ bool tr_pw_calc_frame_layout(uint32_t drm_format,
                              size_t data_max_size,
                              uint32_t *out_stride,
                              size_t *out_min_size);
+
+void tr_pw_hdr_cursor_init(void);
+bool tr_pw_hdr_cursor_apply(tr_pw_cursor_state_t *cs, tr_frame_t *frame, int32_t x, int32_t y);
 
 void tr_pw_cursor_state_init(tr_pw_cursor_state_t *cs, bool show_cursor);
 void tr_pw_cursor_state_destroy(tr_pw_cursor_state_t *cs);
@@ -113,7 +124,7 @@ tr_capture_pw_t *tr_capture_pw_create(tr_portal_session_t *portal,
                                       tr_frame_cb on_frame,
                                       void *userdata);
 
-tr_capture_pw_t *tr_capture_pw_create_ex(tr_portal_session_t *portal,
+tr_capture_pw_t *tr_capture_pw_create_ex(tr_portal_session_t *portal, uint32_t node_id,
                                          uint32_t req_width,
                                          uint32_t req_height,
                                          int target_fps,
@@ -132,12 +143,20 @@ bool tr_capture_pw_set_size(tr_capture_pw_t *pw,
 void tr_capture_pw_get_size(tr_capture_pw_t *pw, uint32_t *w, uint32_t *h);
 
 void tr_capture_pw_set_show_cursor(tr_capture_pw_t *pw, bool show);
+void tr_capture_pw_set_hdr(tr_capture_pw_t *pw, bool hdr);
 void tr_capture_pw_set_fps(tr_capture_pw_t *pw, int fps);
 void tr_capture_pw_disable_dmabuf(tr_capture_pw_t *pw);
 void tr_capture_pw_request_settle(tr_capture_pw_t *pw);
 void tr_capture_pw_destroy(tr_capture_pw_t *pw);
 
 #ifdef TAILREMOTE_HAS_PIPEWIRE
+uint32_t tr_pw_build_hdr_params(struct spa_pod_builder *b, const struct spa_pod **params,
+                                 uint32_t fps, bool dmabuf, bool fixated, uint64_t mod,
+                                 enum spa_video_format fmt, const struct spa_rectangle *size,
+                                 const struct spa_fraction *rate, uint32_t w, uint32_t h, bool hdr);
+bool tr_pw_read_shm(tr_capture_pw_t *pw, struct spa_buffer *buffer, tr_frame_t *frame);
+bool tr_pw_complete_dmabuf(tr_frame_t *frame);
+void tr_pw_renegotiate_format(tr_capture_pw_t *pw);
 uint32_t tr_pw_build_enum_format_params(struct spa_pod_builder *b,
                                         const struct spa_pod *params[4],
                                         uint32_t target_fps,

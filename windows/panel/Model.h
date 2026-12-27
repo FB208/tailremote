@@ -225,28 +225,21 @@ inline std::optional<tv::JsonDoc> startHostUpdateInstall(bool relaunchPanel, DWO
     hostReachable = true;
     return doc;
 }
-struct DiscoverResult {
-    std::vector<Peer> peers;
-    bool complete = true;
-};
-inline std::optional<DiscoverResult> discover(bool progressive = false, size_t seen = 0) {
-    std::wstring path = progressive ? (L"/api/peers?progressive=1&seen=" + std::to_wstring(seen)) : L"/api/peers";
+inline std::optional<std::vector<Peer>> discover(bool refresh = false) {
+    const wchar_t *path = refresh ? L"/api/peers?refresh=1" : L"/api/peers";
     const std::wstring headers = originHeader();
     tv::http::RequestOptions opts;
     opts.method = L"GET";
-    opts.path = path.c_str();
+    opts.path = path;
     opts.headers = headers.c_str();
     opts.maxBytes = 2 * 1024 * 1024;
-    opts.responseHeaderName = L"X-Discovery-Complete";
     auto resp = tv::http::requestDirect(L"127.0.0.1", apiPort(), opts, 2000, 2000, 2000, 30000);
     if (!resp.transportOk || resp.truncated || resp.status != 200)
         return {};
-    bool complete = resp.responseHeader.empty() || resp.responseHeader != L"0";
     auto peersDoc = tv::JsonDoc::parse(resp.body);
     if (!peersDoc)
         return {};
-    DiscoverResult out;
-    out.complete = complete;
+    std::vector<Peer> out;
     peersDoc.root().forEachArray([&](tv::JsonVal p) {
         auto dns = wide(p.str("dns"));
         auto idStr = p.str("id");
@@ -266,8 +259,8 @@ inline std::optional<DiscoverResult> discover(bool progressive = false, size_t s
         bool canWake = p.boolean("canWake", false);
         std::string mac = p.str("mac");
         std::string lastSeen = p.str("lastSeen");
-        out.peers.push_back({wide(p.str("name", p.str("dns"))), dns, std::move(url), latencyMs, p.str("networkPath"),
-                             std::move(dtype), viewing, std::move(idStr), available, canWake, std::move(mac), std::move(lastSeen)});
+        out.push_back({wide(p.str("name", p.str("dns"))), dns, std::move(url), latencyMs, p.str("networkPath"),
+                       std::move(dtype), viewing, std::move(idStr), available, canWake, std::move(mac), std::move(lastSeen)});
     });
     return out;
 }

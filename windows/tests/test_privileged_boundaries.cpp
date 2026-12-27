@@ -69,9 +69,34 @@ bool createDirectoryJunction(const std::wstring& junctionDir, const std::wstring
     return true;
 }
 
+bool setUntrustedOwner(const std::wstring& path) {
+    fs::enableProcessPrivilege(SE_TAKE_OWNERSHIP_NAME);
+    fs::enableProcessPrivilege(SE_RESTORE_NAME);
+
+    std::wstring ownerSidStr = fs::currentUserSidString();
+    if (!fs::isValidUserAccountSid(ownerSidStr)) {
+        ownerSidStr = fs::activeInteractiveUserSidString();
+    }
+    if (!fs::isValidUserAccountSid(ownerSidStr)) {
+        ownerSidStr = L"S-1-5-32-545";
+    }
+
+    PSID ownerSid = nullptr;
+    if (!ConvertStringSidToSidW(ownerSidStr.c_str(), &ownerSid) || !ownerSid) {
+        return false;
+    }
+    std::wstring mutablePath = path;
+    const DWORD err = SetNamedSecurityInfoW(
+        mutablePath.data(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, ownerSid, nullptr, nullptr, nullptr);
+    LocalFree(ownerSid);
+    return err == ERROR_SUCCESS;
+}
+
 int testServiceDirectoryTrust() {
     CHECK(!fs::isTrustedServiceDirectory(L""));
     CHECK(!fs::isTrustedServiceExecutable(L""));
+    CHECK(!fs::applyProtectedInstallSecurity(L"", false));
+    CHECK(!fs::applyProtectedInstallSecurity(L"", true));
 
     wchar_t sysDirBuf[MAX_PATH]{};
     const UINT sysLen = GetSystemDirectoryW(sysDirBuf, ARRAYSIZE(sysDirBuf));
@@ -152,6 +177,23 @@ int testServiceDirectoryTrust() {
             CloseHandle(tf);
             CHECK(fs::isTrustedServiceExecutable(trustedExe));
 
+            const std::wstring userOwnedExe = fs::join(trustedDir, L"user-owned.exe");
+            HANDLE uof = CreateFileW(userOwnedExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_NORMAL, nullptr);
+            CHECK(uof != INVALID_HANDLE_VALUE);
+            CloseHandle(uof);
+            CHECK(setUntrustedOwner(userOwnedExe));
+            CHECK(!fs::isTrustedServiceExecutable(userOwnedExe));
+            CHECK(fs::applyProtectedInstallSecurity(userOwnedExe, false));
+            CHECK(fs::isTrustedServiceExecutable(userOwnedExe));
+
+            const std::wstring userOwnedSubDir = fs::join(trustedDir, L"Web");
+            CHECK(CreateDirectoryW(userOwnedSubDir.c_str(), nullptr) != FALSE);
+            CHECK(setUntrustedOwner(userOwnedSubDir));
+            CHECK(!fs::isTrustedServiceDirectory(userOwnedSubDir));
+            CHECK(fs::applyProtectedInstallSecurity(userOwnedSubDir, true));
+            CHECK(fs::isTrustedServiceDirectory(userOwnedSubDir));
+
             const std::wstring writableExeInTrusted = fs::join(trustedDir, L"writable.exe");
             PSECURITY_DESCRIPTOR fileWritableSd = nullptr;
             CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -164,12 +206,16 @@ int testServiceDirectoryTrust() {
             CHECK(wf != INVALID_HANDLE_VALUE);
             CloseHandle(wf);
             CHECK(!fs::isTrustedServiceExecutable(writableExeInTrusted));
+            CHECK(setUntrustedOwner(writableExeInTrusted));
+            CHECK(fs::applyProtectedInstallSecurity(writableExeInTrusted, false));
+            CHECK(fs::isTrustedServiceExecutable(writableExeInTrusted));
 
             const std::wstring symlinkExeInTrusted = fs::join(trustedDir, L"symlink.exe");
             const BOOL symOk = CreateSymbolicLinkW(symlinkExeInTrusted.c_str(), cmdExe.c_str(), 0);
             CHECK(symOk != 0);
             CHECK(fs::isReparsePoint(symlinkExeInTrusted));
             CHECK(!fs::isTrustedServiceExecutable(symlinkExeInTrusted));
+            CHECK(!fs::applyProtectedInstallSecurity(symlinkExeInTrusted, false));
 
             CHECK(fs::removeAll(trustedDir));
         }

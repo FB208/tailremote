@@ -296,20 +296,15 @@ static uint32_t parse_pps_diff_cu_qp_delta_depth(const uint8_t *pps_nal, size_t 
     return rbsp_ue(&r);
 }
 
-static const char *kVendorIntelIhd  = "Intel iHD driver for Intel(R) Gen Graphics - 26.3.5 ()";
-static const char *kVendorAmdMesa   = "Mesa Gallium driver 24.2.0 for AMD Radeon Graphics (radeonsi)";
-
-static void check_buffers_and_bitstream(uint32_t bs_attr, uint32_t feat_attr,
-                                        VAEntrypoint ep, const char *vendor,
+static void check_buffers_and_bitstream(uint32_t bs_attr,
                                         uint32_t enc_w, uint32_t enc_h,
-                                        uint32_t expect_ctu, uint32_t expect_num_ctu,
-                                        bool expect_amp) {
+                                        uint32_t expect_ctu, uint32_t expect_num_ctu) {
     memset(&g_mock, 0, sizeof(g_mock));
     tr_vaapi_ctx_t enc;
     memset(&enc, 0, sizeof(enc));
     enc.libs.vaCreateBuffer = mock_vaCreateBuffer;
     enc.codec               = TR_CODEC_HEVC;
-    enc.va_entrypoint       = ep;
+    enc.va_entrypoint       = VAEntrypointEncSlice;
     enc.rc_mode             = VA_RC_CBR;
     enc.packed_hdr_caps     = VA_ENC_PACKED_HEADER_SEQUENCE | VA_ENC_PACKED_HEADER_PICTURE;
     enc.enc_w               = enc_w;
@@ -319,9 +314,7 @@ static void check_buffers_and_bitstream(uint32_t bs_attr, uint32_t feat_attr,
     enc.fps                 = 60;
     enc.bitrate_bps         = 8000000;
     enc.level_idc           = 123;
-    tr_vaapi_hevc_select_geom(bs_attr, ep, vendor, &enc.hevc_geom);
-    enc.hevc_amp_enabled = tr_vaapi_hevc_select_amp(feat_attr);
-    CHECK(enc.hevc_amp_enabled == expect_amp);
+    tr_vaapi_hevc_select_geom(bs_attr, VAEntrypointEncSlice, NULL, &enc.hevc_geom);
 
     VABufferID bufs[16];
     int nbufs = 0;
@@ -336,7 +329,7 @@ static void check_buffers_and_bitstream(uint32_t bs_attr, uint32_t feat_attr,
     CHECK(g_mock.seq.log2_diff_max_min_transform_block_size == enc.hevc_geom.log2_diff_max_min_luma_tb_size);
     CHECK(g_mock.seq.max_transform_hierarchy_depth_inter == enc.hevc_geom.max_transform_hierarchy_depth_inter);
     CHECK(g_mock.seq.max_transform_hierarchy_depth_intra == enc.hevc_geom.max_transform_hierarchy_depth_intra);
-    CHECK(g_mock.seq.seq_fields.bits.amp_enabled_flag == (expect_amp ? 1U : 0U));
+    CHECK(g_mock.seq.seq_fields.bits.amp_enabled_flag == 0U);
     CHECK(g_mock.pic.diff_cu_qp_delta_depth == enc.hevc_geom.diff_cu_qp_delta_depth);
 
     size_t sps_len = 0;
@@ -350,7 +343,7 @@ static void check_buffers_and_bitstream(uint32_t bs_attr, uint32_t feat_attr,
     CHECK(diff_tb == g_mock.seq.log2_diff_max_min_transform_block_size);
     CHECK(d_inter == g_mock.seq.max_transform_hierarchy_depth_inter);
     CHECK(d_intra == g_mock.seq.max_transform_hierarchy_depth_intra);
-    CHECK(sps_amp == (expect_amp ? 1U : 0U));
+    CHECK(sps_amp == g_mock.seq.seq_fields.bits.amp_enabled_flag);
 
     size_t pps_len = 0;
     const uint8_t *pps = find_hevc_nal(g_mock.packed_pps, g_mock.packed_pps_len, 34U, &pps_len);
@@ -360,45 +353,25 @@ static void check_buffers_and_bitstream(uint32_t bs_attr, uint32_t feat_attr,
 }
 
 int main(void) {
-    VAConfigAttribValEncHEVCBlockSizes gen9;
-    gen9.value = 0;
-    gen9.bits.log2_max_coding_tree_block_size_minus3    = 2; /* 32 */
-    gen9.bits.log2_min_coding_tree_block_size_minus3    = 2; /* 32 */
-    gen9.bits.log2_min_luma_coding_block_size_minus3    = 0; /* 8 */
-    gen9.bits.log2_max_luma_transform_block_size_minus2 = 3; /* 32 */
-    gen9.bits.log2_min_luma_transform_block_size_minus2 = 0; /* 4 */
-    gen9.bits.max_max_transform_hierarchy_depth_inter   = 2;
-    gen9.bits.max_max_transform_hierarchy_depth_intra   = 2;
+    VAConfigAttribValEncHEVCBlockSizes ctu32;
+    ctu32.value = 0;
+    ctu32.bits.log2_max_coding_tree_block_size_minus3    = 2; /* 32 */
+    ctu32.bits.log2_min_coding_tree_block_size_minus3    = 2; /* 32 */
+    ctu32.bits.log2_min_luma_coding_block_size_minus3    = 0; /* 8 */
+    ctu32.bits.log2_max_luma_transform_block_size_minus2 = 3; /* 32 */
+    ctu32.bits.log2_min_luma_transform_block_size_minus2 = 0; /* 4 */
+    ctu32.bits.max_max_transform_hierarchy_depth_inter   = 2;
+    ctu32.bits.max_max_transform_hierarchy_depth_intra   = 2;
 
-    VAConfigAttribValEncHEVCFeatures feat_amp_req;
-    feat_amp_req.value = 0U;
-    feat_amp_req.bits.amp = VA_FEATURE_REQUIRED;
-    feat_amp_req.bits.cu_qp_delta = VA_FEATURE_REQUIRED;
+    check_buffers_and_bitstream(ctu32.value, 1280, 720, 32, 920);
+    check_buffers_and_bitstream(ctu32.value, 1920, 1080, 32, 2040);
+    check_buffers_and_bitstream(ctu32.value, 1920, 1088, 32, 2040);
+    check_buffers_and_bitstream(ctu32.value, 3024, 1964, 32, 5890);
 
-    VAConfigAttribValEncHEVCFeatures feat_amp_opt;
-    feat_amp_opt.value = 0U;
-    feat_amp_opt.bits.amp = VA_FEATURE_SUPPORTED;
-    feat_amp_opt.bits.cu_qp_delta = VA_FEATURE_SUPPORTED;
-
-    check_buffers_and_bitstream(gen9.value, VA_ATTRIB_NOT_SUPPORTED, VAEntrypointEncSlice, kVendorIntelIhd, 1280, 720, 32, 920, false);
-    check_buffers_and_bitstream(gen9.value, VA_ATTRIB_NOT_SUPPORTED, VAEntrypointEncSlice, kVendorIntelIhd, 1920, 1080, 32, 2040, false);
-    check_buffers_and_bitstream(gen9.value, VA_ATTRIB_NOT_SUPPORTED, VAEntrypointEncSlice, kVendorIntelIhd, 1920, 1088, 32, 2040, false);
-    check_buffers_and_bitstream(gen9.value, VA_ATTRIB_NOT_SUPPORTED, VAEntrypointEncSlice, kVendorIntelIhd, 3024, 1964, 32, 5890, false);
-
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, VA_ATTRIB_NOT_SUPPORTED, VAEntrypointEncSlice, kVendorIntelIhd, 1280, 720, 32, 920, false);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, VA_ATTRIB_NOT_SUPPORTED, VAEntrypointEncSlice, kVendorIntelIhd, 1920, 1080, 32, 2040, false);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, VA_ATTRIB_NOT_SUPPORTED, VAEntrypointEncSlice, kVendorIntelIhd, 1920, 1088, 32, 2040, false);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, VA_ATTRIB_NOT_SUPPORTED, VAEntrypointEncSlice, kVendorIntelIhd, 3024, 1964, 32, 5890, false);
-
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, feat_amp_req.value, VAEntrypointEncSliceLP, kVendorIntelIhd, 1280, 720, 64, 240, true);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, feat_amp_req.value, VAEntrypointEncSliceLP, kVendorIntelIhd, 1920, 1080, 64, 510, true);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, feat_amp_req.value, VAEntrypointEncSliceLP, kVendorIntelIhd, 1920, 1088, 64, 510, true);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, feat_amp_req.value, VAEntrypointEncSliceLP, kVendorIntelIhd, 3024, 1964, 64, 1488, true);
-
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, feat_amp_opt.value, VAEntrypointEncSlice, kVendorAmdMesa, 1280, 720, 64, 240, false);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, feat_amp_opt.value, VAEntrypointEncSlice, kVendorAmdMesa, 1920, 1080, 64, 510, false);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, feat_amp_opt.value, VAEntrypointEncSlice, kVendorAmdMesa, 1920, 1088, 64, 510, false);
-    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, feat_amp_opt.value, VAEntrypointEncSlice, kVendorAmdMesa, 3024, 1964, 64, 1488, false);
+    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, 1280, 720, 64, 240);
+    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, 1920, 1080, 64, 510);
+    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, 1920, 1088, 64, 510);
+    check_buffers_and_bitstream(VA_ATTRIB_NOT_SUPPORTED, 3024, 1964, 64, 1488);
 
     check_h264_sps_vui(VAProfileH264High);
     check_h264_sps_vui(VAProfileH264ConstrainedBaseline);

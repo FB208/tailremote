@@ -382,7 +382,9 @@ int tr_vaapi_build_hevc_buffers(tr_vaapi_ctx_t *enc, bool is_idr,
     if (is_idr) {
         VAEncSequenceParameterBufferHEVC seq;
         memset(&seq, 0, sizeof(seq));
-        seq.general_profile_idc       = 1; /* Main */
+        seq.general_profile_idc       = enc->hdr ? 2 : 1;
+        seq.seq_fields.bits.bit_depth_luma_minus8 = enc->hdr ? 2 : 0;
+        seq.seq_fields.bits.bit_depth_chroma_minus8 = enc->hdr ? 2 : 0;
         seq.general_level_idc         = enc->level_idc;
         seq.general_tier_flag         = 0;
         seq.intra_period              = TR_VAAPI_GOP_LENGTH;

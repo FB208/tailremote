@@ -109,9 +109,9 @@ enum BinaryControlFrame: Equatable {
         Data([0x15])
     }
 
-    // 编码剪贴板 PNG 图片就绪通知二进制帧（0x17）
+    // 编码剪贴板 PNG 图片就绪通知二进制帧（0x7F，避让上游 0x17 文本焦点帧）
     static func encodeClipboardImage() -> Data {
-        Data([0x17])
+        Data([0x7F])
     }
 
     static func hostUpdateStateCode(for state: String) -> UInt8? {
@@ -229,7 +229,7 @@ enum BinaryControlFrame: Equatable {
                 return .sasResult(base[1] != 0)
             case 0x15:
                 return .clipboardRich
-            case 0x17:
+            case 0x7F:
                 return .clipboardImage
             case 0x16:
                 guard count >= 9 else { return nil }

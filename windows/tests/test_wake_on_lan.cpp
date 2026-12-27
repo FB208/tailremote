@@ -1,4 +1,7 @@
 #include "WakeOnLAN.h"
+#ifdef _WIN32
+#include "Tailnet.h"
+#endif
 #include <cstdio>
 #include <cstdlib>
 
@@ -109,6 +112,119 @@ int main() {
         auto resolvedAll = resolveInterfaces("Workstation", &cached);
         CHECK(resolvedAll.size() == 2);
     }
+
+    // 4. Overlapping unequal prefixes: findMatchingLan & matchesSubnet
+    {
+        const LanInterface local25{"Eth0", "AA:11:22:33:44:01", "192.168.1.10", "192.168.1.127", "192.168.1.0/25"};
+        const LanInterface local24{"Eth1", "AA:11:22:33:44:02", "192.168.1.11", "192.168.1.255", "192.168.1.0/24"};
+        const std::vector<LanInterface> only25{local25};
+        const std::vector<LanInterface> both{local25, local24};
+
+        const auto* m1 = findMatchingLan(only25, "192.168.1.0/24", "192.168.1.50");
+        CHECK(m1 != nullptr && m1->broadcast == "192.168.1.127");
+        CHECK(findMatchingLan(only25, "192.168.1.0/24", "192.168.1.200") == nullptr);
+        CHECK(!matchesSubnet(only25, "192.168.1.0/24", "192.168.1.200"));
+        CHECK(findMatchingLan(only25, "192.168.1.0/24", "") == nullptr);
+        CHECK(findMatchingLan(only25, "192.168.1.0/25", "") == &only25[0]);
+        CHECK(findMatchingLan(only25, "192.168.1.0/25", "not-an-ip") == nullptr);
+        CHECK(findMatchingLan(only25, "not-a-cidr", "") == nullptr);
+        const auto* m2 = findMatchingLan(both, "192.168.1.0/24", "192.168.1.200");
+        CHECK(m2 != nullptr && m2->broadcast == "192.168.1.255");
+    }
+
+#ifdef _WIN32
+    // 5. wakeInterfaces local vs relay routing on unequal overlapping prefixes
+    {
+        struct Capture {
+            int localCalls = 0;
+            int relayCalls = 0;
+            std::string mac;
+            std::string bcast;
+            std::string relayDns;
+            size_t localLansCount = 0;
+        };
+        auto localHook = [](std::string_view mac, std::string_view broadcast,
+                            const std::vector<LanInterface>* lans,
+                            std::string*, int*, void* ctx) -> bool {
+            auto* c = static_cast<Capture*>(ctx);
+            ++c->localCalls;
+            c->mac = std::string(mac);
+            c->bcast = std::string(broadcast);
+            c->localLansCount = lans ? lans->size() : 0;
+            return true;
+        };
+        auto relayHook = [](const std::string& dns, std::string_view mac, std::string_view broadcast,
+                            std::string& viaOut, std::string&, void* ctx) -> bool {
+            auto* c = static_cast<Capture*>(ctx);
+            ++c->relayCalls;
+            c->relayDns = dns;
+            c->mac = std::string(mac);
+            c->bcast = std::string(broadcast);
+            viaOut = "Relay Host";
+            return true;
+        };
+
+        const LanInterface local25{"Eth0", "AA:11:22:33:44:01", "192.168.1.10", "192.168.1.127", "192.168.1.0/25"};
+        const LanInterface local24{"Eth1", "AA:11:22:33:44:02", "192.168.1.11", "192.168.1.255", "192.168.1.0/24"};
+        const std::vector<LanInterface> only25{local25};
+        const std::vector<LanInterface> only24{local24};
+        const std::vector<LanInterface> both{local25, local24};
+
+        TailnetPeer relay24;
+        relay24.id = "node-relay";
+        relay24.name = "Relay Host";
+        relay24.dns = "relay.tailnet.ts.net";
+        relay24.available = true;
+        relay24.lan = {local24};
+        const std::vector<TailnetPeer> relays{relay24};
+
+        const LanInterface targetIn25{"", "12:34:56:78:9A:01", "192.168.1.50", "192.168.1.255", "192.168.1.0/24"};
+        const LanInterface targetOut25{"", "12:34:56:78:9A:02", "192.168.1.200", "192.168.1.255", "192.168.1.0/24"};
+        const LanInterface target25On24{"", "12:34:56:78:9A:03", "192.168.1.50", "192.168.1.127", "192.168.1.0/25"};
+        const LanInterface targetNoIP24{"", "12:34:56:78:9A:04", "", "192.168.1.255", "192.168.1.0/24"};
+        const LanInterface targetNoIP25{"", "12:34:56:78:9A:05", "", "192.168.1.255", "192.168.1.0/25"};
+
+        // Local /25 -> reachable .50 uses matched .127 broadcast and forwards snapshot
+        Capture cap{};
+        auto r1 = wakeInterfaces({targetIn25}, {}, relays, "PC", &only25, localHook, relayHook, &cap);
+        CHECK(r1.ok && !r1.relayed && cap.localCalls == 1 && cap.relayCalls == 0);
+        CHECK(cap.bcast == "192.168.1.127" && cap.localLansCount == 1);
+
+        // Local /25 -> unreachable .200 relays with empty broadcast (omits cached .255)
+        cap = {};
+        auto r2 = wakeInterfaces({targetOut25}, {}, relays, "PC", &only25, localHook, relayHook, &cap);
+        CHECK(r2.ok && r2.relayed && cap.localCalls == 0 && cap.relayCalls == 1);
+        CHECK(cap.bcast.empty() && cap.relayDns == "relay.tailnet.ts.net");
+
+        // Explicit broadcastOverride forwarded to relay when set
+        cap = {};
+        auto r3 = wakeInterfaces({targetOut25}, "192.168.1.255", relays, "PC", &only25, localHook, relayHook, &cap);
+        CHECK(r3.ok && r3.relayed && cap.relayCalls == 1 && cap.bcast == "192.168.1.255");
+
+        // Reverse overlap: local /24 -> target .50 (cached .127) uses .255
+        cap = {};
+        auto r4 = wakeInterfaces({target25On24}, {}, {}, "PC", &only24, localHook, relayHook, &cap);
+        CHECK(r4.ok && !r4.relayed && cap.localCalls == 1 && cap.bcast == "192.168.1.255");
+
+        // Absent IP: /24 relays with empty broadcast; /25 wakes locally with .127
+        cap = {};
+        auto r5a = wakeInterfaces({targetNoIP24}, {}, relays, "PC", &only25, localHook, relayHook, &cap);
+        CHECK(r5a.ok && r5a.relayed && cap.bcast.empty());
+        cap = {};
+        auto r5b = wakeInterfaces({targetNoIP25}, {}, {}, "PC", &only25, localHook, relayHook, &cap);
+        CHECK(r5b.ok && !r5b.relayed && cap.bcast == "192.168.1.127");
+
+        // Multiple local interfaces: .200 skips /25 and wakes on /24 with .255
+        cap = {};
+        auto r6 = wakeInterfaces({targetOut25}, {}, {}, "PC", &both, localHook, relayHook, &cap);
+        CHECK(r6.ok && !r6.relayed && cap.localCalls == 1 && cap.bcast == "192.168.1.255");
+
+        // Foreign explicit override on local wake fails with HTTP 400 via default sendMagicPacket without relay fallthrough
+        cap = {};
+        auto r7 = wakeInterfaces({targetIn25}, "192.168.1.255", relays, "PC", &only25, nullptr, relayHook, &cap);
+        CHECK(!r7.ok && r7.httpStatus == 400 && cap.relayCalls == 0);
+    }
+#endif
 
     std::printf("test_wake_on_lan: ALL %d CHECKS PASSED\n", g_checks);
     return 0;

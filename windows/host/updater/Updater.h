@@ -73,13 +73,13 @@ public:
 
     // Triggers a non-blocking silent check if at least minIntervalMs has elapsed since the last check.
     void checkIfStale(const std::string& resolvedLang, const std::string& skippedVersion,
-                      uint64_t minIntervalMs = 30ULL * 60ULL * 1000ULL);
+                      uint64_t minIntervalMs = 5ULL * 60ULL * 1000ULL);
 
     // Synchronously checks for updates and updates host-owned state (unless an install is in flight).
     CheckResult checkNow(const std::string& resolvedLang, bool manual, const std::string& skippedVersion);
 
     // Starts install if available (or retrying after error); idempotent if already in flight.
-    // When manualRefreshLang is non-empty and no cached release exists, refreshes manually first.
+    // Refreshes stale manifests on the install worker before selecting the download.
     // Returns false if no update is available.
     bool installAvailable(bool relaunchPanel = false,
                           unsigned long panelPid = 0,

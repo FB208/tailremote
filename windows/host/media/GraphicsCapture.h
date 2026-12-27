@@ -151,6 +151,7 @@ class GraphicsCapture {
         }
     };
 
+    uint64_t captureTimeNs_ = 0;
     ComPtr<IFramePool> pool_;
     ComPtr<ICaptureSession> session_;
     ComPtr<IFrameArrivedHandler> handler_;
@@ -400,6 +401,8 @@ public:
         }
     }
 
+    uint64_t captureTimeNs() const { return captureTimeNs_; }
+
     template<class F>
     bool read(unsigned timeout, F convert, bool* errorOut = nullptr, std::string* err = nullptr) {
         if (errorOut) *errorOut = false;
@@ -458,6 +461,15 @@ public:
                 setHrError(hr, "WGC frame ContentSize", err);
                 return false;
             }
+            ABI::Windows::Foundation::TimeSpan captureTime{};
+            hr = frame->get_SystemRelativeTime(&captureTime);
+            if (FAILED(hr)) {
+                closeClosable(frame.Get());
+                if (errorOut) *errorOut = true;
+                setHrError(hr, "WGC frame SystemRelativeTime", err);
+                return false;
+            }
+            captureTimeNs_ = static_cast<uint64_t>(captureTime.Duration) * 100ULL;
             convert(texture.Get(), contentSize);
             closeClosable(frame.Get());
             return true;

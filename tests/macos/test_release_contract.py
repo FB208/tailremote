@@ -60,6 +60,9 @@ class MacOSReleaseContractTest(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "macos" / "Packaging" / "Info.plist", pkg_dir / "Info.plist")
 
             log_file = root / "calls.log"
+            for helper in ("repack-dmg.py", "repack-zip.py"):
+                (macos_dir / helper).write_text("pass\n", encoding="utf-8")
+            _write_exe(stub_bin / "unzip", "#!/bin/bash\nexit 0\n")
             _write_exe(
                 scripts_dir / "build_mbedtls_min.sh",
                 f"""

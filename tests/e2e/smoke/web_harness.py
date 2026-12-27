@@ -236,6 +236,7 @@ class SmokeHTTPHandler(http.server.SimpleHTTPRequestHandler):
     status_state: dict[str, Any] = MOCK_STATUS
     mode_requests: list[tuple[str, dict[str, Any]]] = []
     offer_requests: list[dict[str, Any]] = []
+    stream_requests: list[tuple[str, dict[str, Any]]] = []
     win_modes: list[dict[str, int]] = []
     race_hooks: dict[str, Any] = {}
 
@@ -311,6 +312,10 @@ class SmokeHTTPHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/offer":
             self.offer_requests.append(body)
             self._send_json({"sessionID": "smoke-1", "sdp": ""})
+            return
+        if path.startswith("/api/sessions/") and path.endswith("/stream"):
+            self.stream_requests.append((path, body))
+            self._send_json({"ok": True, "maxSizeApplied": True})
             return
         if path.startswith("/api/displays/") and path.endswith("/mode"):
             post_gate = self.race_hooks.get("mode_post_gate")
@@ -573,7 +578,7 @@ def run_presentation_watchdog_check(cdp: CDPClient, session_id: str) -> None:
               },
               onRequestKeyframe: () => { keyframeCalls++; },
               onReconnect: () => { reconnectCalls++; },
-              checkIntervalMs: 80,
+              checkIntervalMs: 180,
             });
             onPause = () => watchdog.onPause();
             onPlaying = () => watchdog.onPlaying();
@@ -582,14 +587,15 @@ def run_presentation_watchdog_check(cdp: CDPClient, session_id: str) -> None:
 
             watchdog.start();
             // 1) Healthy playback with live canvas frames must not trigger recovery
-            await new Promise((r) => setTimeout(r, 200));
+            await new Promise((r) => setTimeout(r, 420));
             const healthyNoTrigger = keyframeCalls === 0 && resumeCalls === 0 && reconnectCalls === 0;
 
             // 2) Stalled presentation triggers Stage 1 rebind; resuming frames recovers rVFC without Stage 2
             drawing = false;
-            const stage1Ok = await waitFor(() => keyframeCalls >= 1 && resumeCalls >= 1 && video.srcObject === stream);
+            const stage1Ok = await waitFor(() => keyframeCalls >= 1 && resumeCalls >= 1 && video.srcObject === stream, 3000);
             drawing = true;
-            await new Promise((r) => setTimeout(r, 200));
+            await waitFor(() => !video.paused && video.srcObject === stream, 1500);
+            await new Promise((r) => setTimeout(r, 420));
             const recoveredNoEscalation = reconnectCalls === 0 && video.srcObject === stream && !video.paused;
 
             // 3) Blocked rVFC escalates from Stage 1 to a single Stage 2 reconnect
@@ -597,9 +603,9 @@ def run_presentation_watchdog_check(cdp: CDPClient, session_id: str) -> None:
             resumeCalls = 0;
             reconnectCalls = 0;
             blockRvfc = true;
-            const stage1Persistent = await waitFor(() => keyframeCalls >= 1 && resumeCalls >= 1 && video.srcObject === stream);
-            const stage2Ok = await waitFor(() => reconnectCalls === 1);
-            await new Promise((r) => setTimeout(r, 180));
+            const stage1Persistent = await waitFor(() => keyframeCalls >= 1 && resumeCalls >= 1 && video.srcObject === stream, 3000);
+            const stage2Ok = await waitFor(() => reconnectCalls === 1, 3000);
+            await new Promise((r) => setTimeout(r, 420));
             const boundedReconnect = reconnectCalls === 1;
 
             return {

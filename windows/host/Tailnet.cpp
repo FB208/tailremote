@@ -72,7 +72,7 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
     };
     auto exe = resolveTailscaleExe();
     if (exe.empty())
-        return fail(TailnetErrKind::Fatal, "Install Tailscale for Windows");
+        return fail(TailnetErrKind::Fatal, "Tailscale isn't installed.");
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
     Handle reader, writer;
     if (!CreatePipe(&reader.h, &writer.h, &sa, 0))
@@ -87,7 +87,7 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
     PROCESS_INFORMATION pi{};
     auto cmd = L"\"" + exe + L"\" " + args;
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
-        return fail(TailnetErrKind::Fatal, "Install Tailscale for Windows");
+        return fail(TailnetErrKind::Fatal, "Cannot start Tailscale");
     Handle proc{pi.hProcess}, thread{pi.hThread};
     CloseHandle(writer.h); writer.h = nullptr;
     auto end = GetTickCount64() + 8000;
@@ -112,22 +112,6 @@ bool tailscale(std::wstring args, std::string& output, std::string& err, Tailnet
     GetExitCodeProcess(proc.h, &status);
     if (status) return fail(TailnetErrKind::Transient, "Tailscale command failed");
     return true;
-}
-
-// 解析当前 Tailscale 对端活跃通信路径（直连 direct / 自建节点中继 peer-relay / 官方 DERP relay）
-std::string TailnetPeer::activeNetworkPath() const {
-    auto trim = [](const std::string& s) -> std::string {
-        size_t a = s.find_first_not_of(" \t\r\n");
-        if (a == std::string::npos) return {};
-        size_t b = s.find_last_not_of(" \t\r\n");
-        return s.substr(a, b - a + 1);
-    };
-    if (!trim(curAddr).empty()) return "direct";
-    if (auto pr = trim(peerRelay); !pr.empty()) return "peer-relay:" + pr;
-    if (active) {
-        if (auto r = trim(relay); !r.empty()) return "relay:" + r;
-    }
-    return {};
 }
 
 TailnetResult readTailnet() {
@@ -196,42 +180,6 @@ TailnetResult readTailnet() {
         });
         out.net.peers.push_back(std::move(peer));
     });
-    auto extractEndpointHost = [](std::string_view ep) -> std::string_view {
-        size_t a = ep.find_first_not_of(" \t\r\n");
-        if (a == std::string_view::npos) return {};
-        ep = ep.substr(a, ep.find_last_not_of(" \t\r\n") - a + 1);
-        if (auto vni = ep.find(":vni:"); vni != std::string_view::npos) ep = ep.substr(0, vni);
-        if (!ep.empty() && ep.front() == '[') {
-            auto close = ep.find(']');
-            return close != std::string_view::npos ? ep.substr(1, close - 1) : ep;
-        }
-        auto firstColon = ep.find(':');
-        if (firstColon != std::string_view::npos && ep.find(':', firstColon + 1) == std::string_view::npos) {
-            return ep.substr(0, firstColon);
-        }
-        return ep;
-    };
-    for (auto& peer : out.net.peers) {
-        if (peer.peerRelay.empty()) continue;
-        std::string_view hostPart = extractEndpointHost(peer.peerRelay);
-        if (hostPart.empty()) continue;
-        std::string resolved(hostPart);
-        for (const auto& candidate : out.net.peers) {
-            const bool matchAddr = !candidate.curAddr.empty() && extractEndpointHost(candidate.curAddr) == hostPart;
-            const bool matchIp = !matchAddr &&
-                std::find(candidate.ips.begin(), candidate.ips.end(), hostPart) != candidate.ips.end();
-            if (matchAddr || matchIp) {
-                if (!candidate.dns.empty()) {
-                    auto dot = candidate.dns.find('.');
-                    resolved = dot != std::string::npos ? candidate.dns.substr(0, dot) : candidate.dns;
-                } else if (!candidate.name.empty()) {
-                    resolved = candidate.name;
-                }
-                break;
-            }
-        }
-        peer.peerRelay = std::move(resolved);
-    }
     return out;
 }
 

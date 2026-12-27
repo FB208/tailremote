@@ -37,6 +37,24 @@ test('inputSender encodes IntlBackslash, IntlRo, and IntlYen into binary key fra
   ]);
 });
 
+test('inputSender encodes IME DOM codes in binary key frames', () => {
+  const frames = [];
+  const send = inputSender({
+    readyState: 'open', bufferedAmount: 0,
+    send(data) { frames.push(new Uint8Array(data).slice()); },
+  });
+  const decoder = new TextDecoder();
+  for (const code of ['HangulMode', 'Lang1', 'Lang2', 'KanaMode', 'Convert', 'NonConvert']) {
+    frames.length = 0;
+    send({ type: 'key', action: 'down', code, modifiers: 0, repeat: false });
+    send({ type: 'key', action: 'up', code, modifiers: 0, repeat: false });
+    assert.deepEqual(frames.map(frame => ({
+      op: frame[0], modifiers: frame[1], repeat: frame[2],
+      length: frame[3], code: decoder.decode(frame.subarray(4)),
+    })), [5, 6].map(op => ({op, modifiers: 0, repeat: 0, length: code.length, code})));
+  }
+});
+
 test('inputSender keeps drag moves on reliable channel and flushes pending drag move before mouse-up', () => {
   const relFrames = [];
   const unrelFrames = [];
@@ -512,6 +530,7 @@ test('inputSender encodes binary text (0x07) and magnify (0x08), and decodeHostM
   });
 
   assert.deepEqual(decodeHostMessage(new Uint8Array([0x14, 0])), { type: 'sas-result', ok: false });
+  assert.deepEqual(decodeHostMessage(new Uint8Array([0x14, 1])), { type: 'sas-result', ok: true });
   assert.deepEqual(decodeHostMessage(new Uint8Array([0x15])), { type: 'clipboard-rich' });
 
   const av = new TextEncoder().encode('2.4.0');
@@ -535,10 +554,72 @@ test('inputSender encodes binary text (0x07) and magnify (0x08), and decodeHostM
 
   // Truncated / unknown frames safely return null.
   assert.equal(decodeHostMessage(new Uint8Array([])), null);
+  assert.equal(decodeHostMessage(new Uint8Array([0x17, 7, 1, 2, 3, 4])), null);
   assert.equal(decodeHostMessage(new Uint8Array([0x10])), null);
   assert.equal(decodeHostMessage(new Uint8Array([0x11, 10, 65])), null);
   assert.equal(decodeHostMessage(new Uint8Array([0x12, 0, 5, 0, 0, 0, 65])), null);
   assert.equal(decodeHostMessage(new Uint8Array([0x13, 1, 0, 1, 2])), null);
   assert.equal(decodeHostMessage(new Uint8Array([0x16, 9, 0, 0, 0, 0])), null);
   assert.equal(decodeHostMessage(new Uint8Array([0xff])), null);
+});
+
+test('inputSender sends plain ASCII sas over reliable channel and flushes pending input', async () => {
+  const relFrames = [];
+  const unrelFrames = [];
+  const channel = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    send(data) {
+      relFrames.push(typeof data === 'string' ? data : new Uint8Array(data.slice(0)));
+    },
+  };
+  const mouseChannel = {
+    readyState: 'open',
+    bufferedAmount: 0,
+    send(data) {
+      unrelFrames.push(typeof data === 'string' ? data : new Uint8Array(data.slice(0)));
+    },
+  };
+  const send = inputSender(channel, mouseChannel);
+
+  // Direct SAS sends exact ASCII token on reliable channel only.
+  assert.equal(send({ type: 'sas' }), true);
+  assert.deepEqual(relFrames, ['sas']);
+  assert.equal(unrelFrames.length, 0);
+
+  // Pending hover move flushes reliably before SAS and cancels tail-settle timer.
+  relFrames.length = 0;
+  unrelFrames.length = 0;
+  send({ type: 'pointer', action: 'move', button: 0, buttons: 0, x: 0.4, y: 0.5, modifiers: 0 });
+  const unrelCountAfterHover = unrelFrames.length;
+  assert.equal(relFrames.length, 0);
+
+  assert.equal(send({ type: 'sas' }), true);
+  assert.equal(relFrames.length, 2);
+  assert.equal(relFrames[0][0], 0x01); // reliable move barrier flushed by sas
+  assert.equal(relFrames[1], 'sas');
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(unrelFrames.length, unrelCountAfterHover);
+
+  // Backpressured coalesced wheel flushes before SAS.
+  relFrames.length = 0;
+  channel.bufferedAmount = 1024;
+  send({ type: 'wheel', dx: 0, dy: 120, modifiers: 0, pixel: false });
+  channel.bufferedAmount = 0;
+  assert.equal(relFrames.length, 0);
+
+  assert.equal(send({ type: 'sas' }), true);
+  assert.equal(relFrames.length, 2);
+  assert.equal(relFrames[0][0], 0x04); // flushed coalesced wheel
+  assert.equal(relFrames[1], 'sas');
+
+  // Reliable channel closed: returns false and never falls back to mouseChannel.
+  relFrames.length = 0;
+  unrelFrames.length = 0;
+  channel.readyState = 'closed';
+  assert.equal(send({ type: 'sas' }), false);
+  assert.equal(relFrames.length, 0);
+  assert.equal(unrelFrames.length, 0);
+  send.cancelPending();
 });

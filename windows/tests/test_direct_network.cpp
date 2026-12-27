@@ -240,11 +240,23 @@ int main() {
         adv.stop();
         CHECK(!adv.isAdvertising());
 
-        ResolveResult afterCtx{};
-        CHECK(!resolveInstance(expectedInstance, afterCtx));
+        bool directCleared = false;
+        for (int attempt = 0; attempt < 40; ++attempt) {
+            ResolveResult afterCtx{};
+            if (!resolveInstance(expectedInstance, afterCtx)) {
+                directCleared = true;
+                break;
+            }
+            Sleep(50);
+        }
+        CHECK(directCleared);
+
+        const std::string devId1 = settings::loadOrCreateDeviceId();
+        CHECK(settings::isValidDeviceId(devId1));
+        CHECK(settings::loadOrCreateDeviceId() == devId1);
 
         const std::string serveUrl = "https://win-box.tail1234.ts.net:7443";
-        auto tsProps = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7443, "https", serveUrl);
+        auto tsProps = buildDirectMdnsTxtProperties("Workstation", {}, 7443, {}, serveUrl);
         CHECK(tsProps.size() == 3);
         CHECK(tsProps[0].first == "name" && tsProps[0].second == "Workstation");
         CHECK(tsProps[1].first == "os" && tsProps[1].second == "Windows");
@@ -253,9 +265,22 @@ int main() {
             CHECK(k != "host" && k != "port" && k != "scheme" && k != "token");
         }
 
+        auto dualProps = buildDirectMdnsTxtProperties("Workstation", "192.168.1.42", 7444, "http", serveUrl, "dev-win-0123456789");
+        CHECK(dualProps.size() == 7);
+        bool sawDualUrl = false, sawDualHost = false, sawDualPort = false, sawDualScheme = false, sawDualId = false;
+        for (const auto& [k, v] : dualProps) {
+            if (k == "url" && v == serveUrl) sawDualUrl = true;
+            if (k == "host" && v == "192.168.1.42") sawDualHost = true;
+            if (k == "port" && v == "7444") sawDualPort = true;
+            if (k == "scheme" && v == "http") sawDualScheme = true;
+            if (k == "id" && v == "dev-win-0123456789") sawDualId = true;
+            CHECK(k != "token");
+        }
+        CHECK(sawDualUrl && sawDualHost && sawDualPort && sawDualScheme && sawDualId);
+
         const std::string tsLabel = "TailRemoteTS-" + std::to_string(GetCurrentProcessId());
         const std::wstring tsExpected = buildDirectMdnsInstanceName(tsLabel);
-        CHECK(adv.start(tsLabel, {}, 7443, {}, serveUrl));
+        CHECK(adv.start(tsLabel, {}, 7443, {}, serveUrl, devId1));
         CHECK(adv.isAdvertising());
 
         auto resolveTailscale = [&](const std::wstring& fullName) -> bool {
@@ -273,6 +298,7 @@ int main() {
             struct TsState {
                 HANDLE event = nullptr;
                 FnFree freeFn = nullptr;
+                std::wstring expectedId;
                 DNS_SERVICE_CANCEL cancel{};
                 std::atomic<bool> ok{false};
                 std::atomic<int> refs{2};
@@ -285,16 +311,17 @@ int main() {
                 static VOID WINAPI cb(DWORD status, PVOID ctx, PDNS_SERVICE_INSTANCE inst) {
                     auto* s = static_cast<TsState*>(ctx);
                     if (status == ERROR_SUCCESS && inst) {
-                        bool sawOs = false, sawUrl = false, sawBad = false;
+                        bool sawOs = false, sawUrl = false, sawId = false, sawBad = false;
                         for (DWORD i = 0; i < inst->dwPropertyCount; ++i) {
                             if (!inst->keys[i] || !inst->values[i]) continue;
                             std::wstring k(inst->keys[i]);
                             std::wstring v(inst->values[i]);
                             if (k == L"os" && v == L"Windows") sawOs = true;
                             if (k == L"url" && v == L"https://win-box.tail1234.ts.net:7443") sawUrl = true;
+                            if (k == L"id" && v == s->expectedId) sawId = true;
                             if (k == L"host" || k == L"port" || k == L"scheme" || k == L"token") sawBad = true;
                         }
-                        if (inst->wPort == 7443 && sawOs && sawUrl && !sawBad) {
+                        if (inst->wPort == 7443 && sawOs && sawUrl && sawId && !sawBad) {
                             s->ok.store(true, std::memory_order_release);
                         }
                         if (s->freeFn) s->freeFn(inst);
@@ -307,6 +334,7 @@ int main() {
             auto* st = new TsState();
             st->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             st->freeFn = fnFree;
+            st->expectedId.assign(devId1.begin(), devId1.end());
 
             DNS_SERVICE_RESOLVE_REQUEST rreq{};
             rreq.Version = DNS_QUERY_REQUEST_VERSION1;

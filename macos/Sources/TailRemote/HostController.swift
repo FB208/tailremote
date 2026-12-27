@@ -3,6 +3,7 @@ import IOKit
 
 @MainActor
 final class HostController {
+    static var localDeviceID: String? { SettingsStore.localDeviceID }
     static let localDeviceType: String = {
         let battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         if battery != IO_OBJECT_NULL {
@@ -25,7 +26,7 @@ final class HostController {
     }
     var deviceName: String { Host.current().localizedName ?? "Mac" }
     var access: TSAccess?
-    var peersDiscoverer: (@Sendable ([TSAccess.Node]) async throws -> [[String: Any]])?
+    var peersDiscoverer: (@Sendable ([TSAccess.Node], Bool) async throws -> [[String: Any]])?
     var networkError: String?
     var displayError: String?
     var directConfig: DirectNetworkConfig = SettingsStore.loadDirectNetwork()
@@ -236,6 +237,7 @@ final class HostController {
             let response: Any
             switch (req.method, req.path) {
             case ("GET", "/api/status"):
+                AppUpdater.shared.checkIfStale()
                 let system = await PlatformStatusCache.shared.snapshot()
                 let sessions = await media.sessionSummaries()
                 response = buildStatusPayload(req, sessions: sessions, system: system)
@@ -245,10 +247,14 @@ final class HostController {
                     response = [[String: Any]]()
                     break
                 }
+                let forceRefresh = req.query["refresh"] == "1"
                 if let peersDiscoverer {
-                    response = try await peersDiscoverer(access.peers)
+                    response = try await peersDiscoverer(access.peers, forceRefresh)
                 } else {
-                    response = try await PeerDiscovery.discoverJSONPayload(nodes: access.peers)
+                    response = try await PeerDiscovery.discoverJSONPayload(
+                        nodes: access.peers,
+                        forceRefresh: forceRefresh
+                    )
                 }
             case ("POST", "/api/wake"):
                 response = try await handleWake(req)
@@ -267,6 +273,7 @@ final class HostController {
                 }
                 response = directStatusPayload(includeToken: true)
             case ("POST", "/api/offer"):
+                AppUpdater.shared.checkIfStale()
                 response = try await handleOffer(req)
             case ("POST", let p) where p.hasPrefix("/api/sessions/"):
                 response = try await handleSessionPost(req)
@@ -304,23 +311,31 @@ final class HostController {
         }
     }
 
-    func wakeablePeersPayload(localLANs: [LANInterface]) -> [[String: Any]] {
+    func wakeablePeersPayload(localLANs: [LANInterface], wolCacheURL: URL = SettingsStore.defaultURL) -> [[String: Any]] {
         guard !localLANs.isEmpty else { return [] }
-        let cached = WakeOnLAN.loadCachedPeers()
+        let cached = WakeOnLAN.loadCachedPeers(from: wolCacheURL)
         guard !cached.isEmpty else { return [] }
         let peersByID = Dictionary(uniqueKeysWithValues: (access?.peers ?? []).map { ($0.ID, $0) })
         return cached.values
             .compactMap { entry -> [String: Any]? in
                 let node = peersByID[entry.id]
                 guard node?.Online != true else { return nil }
-                guard let matched = entry.lan.first(where: {
-                    WakeOnLAN.matchesSubnet(interfaces: localLANs, subnet: $0.subnet, ip: $0.ip)
-                }) else { return nil }
+                var matchedTarget: LANInterface?
+                var matchedLocal: LANInterface?
+                for iface in entry.lan {
+                    if let local = WakeOnLAN.findMatchingLAN(interfaces: localLANs, subnet: iface.subnet, ip: iface.ip) {
+                        matchedTarget = iface
+                        matchedLocal = local
+                        break
+                    }
+                }
+                guard let matched = matchedTarget, let local = matchedLocal else { return nil }
+                let broadcast = local.broadcast.isEmpty ? matched.broadcast : local.broadcast
                 var item: [String: Any] = [
                     "id": entry.id,
                     "name": entry.name,
                     "mac": matched.mac,
-                    "broadcast": matched.broadcast,
+                    "broadcast": broadcast,
                     "subnet": matched.subnet
                 ]
                 if let dt = entry.deviceType, !dt.isEmpty { item["deviceType"] = dt }

@@ -1,6 +1,8 @@
 #include "RtcMedia.h"
+#include "../media/MediaClock.h"
 #include "../media/CapturePolicy.h"
 #include "../media/DesktopSync.h"
+#include "media_clock.h"
 #include <roapi.h>
 #include <algorithm>
 #include <chrono>
@@ -37,11 +39,13 @@ VideoPipeline::VideoPipeline(Display display,
         constexpr int kMaxConsecutiveErrors = 15;
         const auto epoch = std::chrono::steady_clock::now();
         bool respawnedForDesktop = false;
+        uint64_t lastVideoPtsUs = 0;
 
         auto targetSizeFor = [&](const Display& d, int fps) -> PixelSize {
             const int nativeW = std::max(2, static_cast<int>(std::max<LONG>(0, d.bounds.right - d.bounds.left)));
             const int nativeH = std::max(2, static_cast<int>(std::max<LONG>(0, d.bounds.bottom - d.bounds.top)));
-            return fittedPixelSize(nativeW, nativeH, fps, fitPolicy.limits, fitPolicy.maxWidth, fitPolicy.maxHeight);
+            const uint64_t cap = stats->maxSize.load(std::memory_order_acquire);
+            return fittedPixelSize(nativeW, nativeH, fps, fitPolicy.limits, int(cap >> 32), int(uint32_t(cap)));
         };
 
         auto refreshDisplay = [&]() -> bool {
@@ -269,7 +273,6 @@ VideoPipeline::VideoPipeline(Display display,
                     bool valid = false;
                     int settleRemaining = 0;
                     int lastPacedFps = 0;
-                    double pacedTsUs = -1.0;
                     auto lastSent = std::chrono::steady_clock::time_point{};
                     auto next = std::chrono::steady_clock::now();
                     auto stillInterval = [&]() -> std::chrono::milliseconds {
@@ -292,9 +295,17 @@ VideoPipeline::VideoPipeline(Display display,
                         const int fps = std::max(1, stats->captureFps.load(std::memory_order_relaxed));
                         const auto desiredSize = targetSizeFor(currentDisplay, fps);
                         if (desiredSize.width != desktop->width() || desiredSize.height != desktop->height()) {
-                            resetSoftwareBridgeRecovery(bridgeRecovery);
-                            recreateRequested = true;
-                            break;
+                            encoder.reset();
+                            encoderPackets.store(0, std::memory_order_release);
+                            encoderWatchdog.reset(false);
+                            failed.clear();
+                            if (!desktop->resizeOutput(desiredSize.width, desiredSize.height, &iterErr)) {
+                                iterFailed = true;
+                                break;
+                            }
+                            valid = desktop->hasCapturedFrame();
+                            next = std::chrono::steady_clock::now();
+                            stats->forceKeyFrame.store(true, std::memory_order_release);
                         }
                         const bool kfPending = stats->forceKeyFrame.load(std::memory_order_relaxed);
                         const auto beforeCapture = std::chrono::steady_clock::now();
@@ -413,21 +424,9 @@ VideoPipeline::VideoPipeline(Display display,
                             }
 
                             if (encOk) {
-                                const double rawUs = static_cast<double>(
-                                    std::chrono::duration_cast<std::chrono::microseconds>(now - epoch).count());
-                                const double stepUs = 1000000.0 / static_cast<double>(fps);
-                                if (pacedTsUs < 0.0 || !changed || lastPacedFps != fps) {
-                                    pacedTsUs = (pacedTsUs < 0.0) ? rawUs : std::max(rawUs, pacedTsUs + 1000.0);
-                                } else {
-                                    const double cand = pacedTsUs + stepUs;
-                                    const double err = rawUs - cand;
-                                    if (err >= -stepUs * 0.45 && err <= stepUs * 0.45) {
-                                        pacedTsUs = cand + err * 0.05;
-                                    } else {
-                                        pacedTsUs = std::max(rawUs, pacedTsUs + 1000.0);
-                                    }
-                                }
-                                const uint32_t rtpTs90k = static_cast<uint32_t>((static_cast<uint64_t>(pacedTsUs) * 90ULL) / 1000ULL);
+                                const uint64_t captureNs = changed ? desktop->captureTimeNs() : mediaNowNs();
+                                const uint64_t ptsUs = tr_media_video_pts_us(&lastVideoPtsUs, captureNs / 1000ULL);
+                                const uint32_t rtpTs90k = static_cast<uint32_t>(ptsUs * 9ULL / 100ULL);
                                 const bool isStaticSettle = !changed && !key;
                                 encOk = desktop->texture()
                                     ? encoder->encode(desktop->texture(), rtpTs90k, key, &encErr, isStaticSettle)

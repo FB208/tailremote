@@ -79,6 +79,11 @@ export function hasMain10HEVC(receiverCodecs) {
   return hasCompatibleHEVC(receiverCodecs, '2');
 }
 
+export function shouldPreferHdr(dataSaver, display, hostCodecs, effectiveCodec, viewerHdr, main10) {
+  return !dataSaver && display?.hdr === true && (hostCodecs || []).includes('H265') &&
+    effectiveCodec !== 'H264' && viewerHdr === true && main10 === true;
+}
+
 export function sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr = false) {
   const priority = (c) => {
     const name = String(c.mimeType).replace(/^video\//i, '').replaceAll('.', '').toUpperCase();
@@ -291,7 +296,7 @@ async function applyOfferCandidates(pc, offer, candidates) {
       await pc.setLocalDescription(sdp === offer.sdp ? offer : { type: offer.type, sdp });
       return;
     } catch (error) {
-      if (error?.name !== 'InvalidModificationError' || sdp === offer.sdp) throw error;
+      if (sdp === offer.sdp || !['InvalidModificationError', 'OperationError'].includes(error?.name)) throw error;
     }
   }
 }
@@ -301,14 +306,36 @@ export async function setAudioOffer(pc) {
   await applyOfferCandidates(pc, offer, [applyOpusStereo(offer.sdp), offer.sdp]);
 }
 
-export async function setViewerOffer(pc, display, fps, codec, preferHdr = false) {
+export async function setViewerOffer(pc, display, fps, codec, preferHdr = false, fallbackFps = fps) {
   const offer = await pc.createOffer();
   const normalizedCodec = String(codec || 'auto').toUpperCase();
   const wantH264 = normalizedCodec === 'AUTO' || normalizedCodec === 'H264';
   const wantH265 = normalizedCodec === 'AUTO' || normalizedCodec === 'H265' || normalizedCodec === 'HEVC';
+  const h265PTs = new Set(
+    wantH265
+      ? [...offer.sdp.matchAll(/^a=rtpmap:(\d+)\s+(?:H265|HEVC)\/90000\b/gim)].map((m) => m[1])
+      : []
+  );
+  function acceptedVideo() {
+    let mainLevel = null;
+    if (h265PTs.size) {
+      for (const section of pc.localDescription.sdp.split(/^m=/m)) {
+        if (!section.startsWith('video ')) continue;
+        for (const [, pt, params] of section.matchAll(/^a=fmtp:(\d+)\s+(.+)$/gim)) {
+          if (!h265PTs.has(pt)) continue;
+          const fmtp = new Map(params.toLowerCase().split(';').map(field => field.trim().split('=')));
+          const profile = fmtp.get('profile-id') ?? '1';
+          const level = Number(fmtp.get('level-id')) || null;
+          if (preferHdr && profile === '2') return { hdr: true, hevcLevel: level };
+          if (profile === '1') mainLevel ??= level;
+        }
+      }
+    }
+    return { hdr: false, hevcLevel: mainLevel };
+  }
   if ((!wantH264 && !wantH265) || !navigator.mediaCapabilities?.decodingInfo) {
     await applyOfferCandidates(pc, offer, [applyOpusStereo(offer.sdp), offer.sdp]);
-    return { hevcLevel: null };
+    return acceptedVideo();
   }
 
   const { pixelWidth: width, pixelHeight: height } = display;
@@ -316,71 +343,95 @@ export async function setViewerOffer(pc, display, fps, codec, preferHdr = false)
   let h264Work = Promise.resolve();
   if (wantH264) {
     const blocks = Math.ceil(width / 16) * Math.ceil(height / 16);
-    const targetIdx = levels.findIndex(([, frame, second]) => blocks <= frame && blocks * fps <= second);
-    const maxIdx = targetIdx === -1 ? levels.length - 1 : targetIdx;
-    const targetLevel = levels[maxIdx][0];
+    const targetH264Idx = (probeFps) => {
+      const idx = levels.findIndex(([, frame, second]) => blocks <= frame && blocks * probeFps <= second);
+      return idx === -1 ? levels.length - 1 : idx;
+    };
+    const probeH264 = async (id, minLevel, probeFps) => {
+      for (let i = targetH264Idx(probeFps); i >= 0; i--) {
+        const [lvl, frame, second] = levels[i];
+        if (lvl <= minLevel) break;
+        const higher = id.slice(0, 4) + lvl.toString(16).padStart(2, '0');
+        const [w, h] = fittedSize(width, height, probeFps, 16, frame, second);
+        const video = { contentType: 'video/H264;packetization-mode=1;profile-level-id=' + higher,
+          width: w, height: h, framerate: probeFps, bitrate: Math.min(50000000, Math.round(w * h * probeFps * 0.12)) };
+        const ok = await cachedDecodingCheck(`h264:${higher}:${w}x${h}@${probeFps}`, video,
+          (info) => info.supported && info.smooth);
+        if (ok) return lvl;
+      }
+      return null;
+    };
 
+    const fallbackTarget = fallbackFps < fps ? levels[targetH264Idx(fallbackFps)][0] : 0;
     const profileIDs = new Set([...offer.sdp.matchAll(/profile-level-id=((?:42e0|4d00|4d40|640c|6400)[0-9a-f]{2})\b/gi)]
       .map((m) => m[1]));
     h264Work = Promise.all([...profileIDs].map(async (id) => {
       const currentLevel = parseInt(id.slice(-2), 16);
-      if (currentLevel >= targetLevel) return;
-      for (let i = maxIdx; i >= 0; i--) {
-        const [lvl, frame, second] = levels[i];
-        if (lvl <= currentLevel) break;
-        const higher = id.slice(0, 4) + lvl.toString(16).padStart(2, '0');
-        const [w, h] = fittedSize(width, height, fps, 16, frame, second);
-        const video = { contentType: 'video/H264;packetization-mode=1;profile-level-id=' + higher,
-          width: w, height: h, framerate: fps, bitrate: Math.min(50000000, Math.round(w * h * fps * 0.12)) };
-        const ok = await cachedDecodingCheck(`h264:${higher}:${w}x${h}@${fps}`, video,
-          (info) => info.supported && info.smooth);
-        if (ok) {
-          replacements.set(id, higher);
-          break;
-        }
+      let best = await probeH264(id, currentLevel, fps);
+      if (fallbackFps < fps && (best ?? currentLevel) < fallbackTarget) {
+        best = (await probeH264(id, best ?? currentLevel, fallbackFps)) ?? best;
       }
+      if (best) replacements.set(id, id.slice(0, 4) + best.toString(16).padStart(2, '0'));
     }));
   }
 
-  const h265PTs = new Set(
-    wantH265
-      ? [...offer.sdp.matchAll(/^a=rtpmap:(\d+)\s+(?:H265|HEVC)\/90000\b/gim)].map((m) => m[1])
-      : []
-  );
+  const hevcPixels = width * height;
+  const fallbackHevcIdx = fallbackFps < fps
+    ? hevcLevels.findIndex(([, frame, second]) =>
+        hevcPixels <= frame && hevcPixels * fallbackFps <= second && Math.max(width, height) <= Math.sqrt(frame * 8))
+    : -1;
+  const fallbackHevcTarget = fallbackFps < fps
+    ? hevcLevels[fallbackHevcIdx === -1 ? hevcLevels.length - 1 : fallbackHevcIdx][0]
+    : 0;
+  const probeHevcWithFallback = async (requireSmooth, profileId) => {
+    const primary = await probeHEVCLevel(display, fps, requireSmooth, profileId);
+    if (fallbackFps >= fps || (primary ?? 0) >= fallbackHevcTarget) return primary;
+    const fallback = await probeHEVCLevel(display, fallbackFps, requireSmooth, profileId);
+    return Math.max(primary ?? 0, fallback ?? 0) || null;
+  };
   const hevcMainWork = h265PTs.size
-    ? probeHEVCLevel(display, fps, normalizedCodec === 'AUTO', 1)
+    ? probeHevcWithFallback(normalizedCodec === 'AUTO', 1)
     : Promise.resolve(null);
   const hevcMain10Work = h265PTs.size && preferHdr
-    ? probeHEVCLevel(display, fps, false, 2)
+    ? probeHevcWithFallback(false, 2)
     : Promise.resolve(null);
 
   const [, verifiedMainLevel, verifiedMain10Level] = await Promise.all([h264Work, hevcMainWork, hevcMain10Work]);
 
   const sdpWithH264 = applyH264LevelUpgrades(offer.sdp, replacements);
-  let sdpWithVideo = applyHEVCLevelUpgrade(sdpWithH264, h265PTs, verifiedMainLevel, '1');
-  if (preferHdr) sdpWithVideo = applyHEVCLevelUpgrade(sdpWithVideo, h265PTs, verifiedMain10Level, '2');
-  const sdpWithAll = applyOpusStereo(sdpWithVideo);
+  const sdpWithMain = applyHEVCLevelUpgrade(sdpWithH264, h265PTs, verifiedMainLevel, '1');
+  const sdpWithVideo = preferHdr
+    ? applyHEVCLevelUpgrade(sdpWithMain, h265PTs, verifiedMain10Level, '2')
+    : sdpWithMain;
 
   await applyOfferCandidates(pc, offer, [
-    sdpWithAll,
-    applyOpusStereo(sdpWithH264),
+    applyOpusStereo(sdpWithVideo),
     sdpWithVideo,
+    applyOpusStereo(sdpWithMain),
+    sdpWithMain,
+    applyOpusStereo(sdpWithH264),
     sdpWithH264,
     applyOpusStereo(offer.sdp),
     offer.sdp,
   ]);
-  return { hevcLevel: preferHdr ? (verifiedMain10Level ?? verifiedMainLevel) : verifiedMainLevel };
+  return acceptedVideo();
 }
 
 export function createJitterBufferController(pc, isActive) {
   let videoReceiver = null;
-  let targetMs = null;
+  let videoTargetMs;
+  let desiredVideoMs;
   let timer = null;
-  const apply = (ms) => {
-    if (!videoReceiver || targetMs === ms) return;
-    targetMs = ms;
-    if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = ms === null ? null : ms / 1000;
-    if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = ms;
+  const applyVideo = (ms) => {
+    desiredVideoMs = ms;
+    if (!videoReceiver || videoTargetMs === ms) return;
+    try {
+      if ('playoutDelayHint' in videoReceiver) videoReceiver.playoutDelayHint = ms === null ? null : ms / 1000;
+    } catch {}
+    try {
+      if ('jitterBufferTarget' in videoReceiver) videoReceiver.jitterBufferTarget = ms;
+    } catch {}
+    videoTargetMs = ms;
   };
   const stop = () => {
     if (timer) {
@@ -393,19 +444,22 @@ export function createJitterBufferController(pc, isActive) {
     try {
       const report = await pc.getStats();
       if (!isActive()) return;
-      let pair = null;
+      let selectedPairId = null;
+      let fallbackPair = null;
       for (const r of report.values()) {
-        if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) {
-          pair = r;
-          break;
+        if (r.type === 'transport' && r.selectedCandidatePairId) {
+          selectedPairId = r.selectedCandidatePairId;
+        } else if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) {
+          fallbackPair = r;
         }
       }
+      const pair = (selectedPairId && report.get?.(selectedPairId)) || fallbackPair;
       const rttMs = Number.isFinite(pair?.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null;
       if (rttMs !== null) {
-        if (rttMs >= 80) apply(50);
-        else if (rttMs >= 20) apply(30);
-        else if (rttMs < 3) apply(0);
-        else if (rttMs < 15) apply(null);
+        if (rttMs >= 80) applyVideo(50);
+        else if (rttMs >= 20) applyVideo(30);
+        else if (rttMs < 3) applyVideo(0);
+        else if (rttMs < 15) applyVideo(null);
       }
     } catch {}
   };
@@ -419,7 +473,11 @@ export function createJitterBufferController(pc, isActive) {
     }, delayMs);
   };
   return {
-    setReceiver(receiver) { videoReceiver = receiver || null; },
+    setReceiver(receiver) {
+      videoReceiver = receiver || null;
+      videoTargetMs = undefined;
+      if (videoReceiver && desiredVideoMs !== undefined) applyVideo(desiredVideoMs);
+    },
     start() { schedule(200, 0); },
     stop,
   };

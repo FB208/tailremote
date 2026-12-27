@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -173,9 +174,29 @@ static void extract_ips(const tr_jv_t *ips_arr, char *ipv4, size_t v4_cap, char 
     }
 }
 
+void tr_ts_status_free(tr_ts_status_t *status) {
+    if (!status) return;
+    free(status->peers);
+    memset(status, 0, sizeof(*status));
+}
+
+bool tr_ts_status_copy(tr_ts_status_t *out, const tr_ts_status_t *src) {
+    tr_ts_peer_t *peers = NULL;
+    if (src->peer_count) {
+        peers = calloc(src->peer_count, sizeof(*peers));
+        if (!peers) return false;
+        memcpy(peers, src->peers, src->peer_count * sizeof(*peers));
+    }
+    tr_ts_status_t copy = *src;
+    copy.peers = peers;
+    tr_ts_status_free(out);
+    *out = copy;
+    return true;
+}
+
 TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_t *out, uint16_t https_port) {
     if (!out) return -1;
-    memset(out, 0, sizeof(*out));
+    tr_ts_status_free(out);
     if (https_port == 0) https_port = TR_TS_DEFAULT_HTTPS_PORT;
     if (!ts_bin || !ts_bin[0]) {
         snprintf(out->error, sizeof(out->error), "tailscale CLI not found");
@@ -185,10 +206,10 @@ TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_
     const char *argv[] = { ts_bin, "status", "--json", NULL };
     char *raw = NULL;
     size_t raw_len = 0;
-    int rc = run_cmd_capture(argv, false, &raw, &raw_len, 2 * 1024 * 1024);
+    int rc = run_cmd_capture(argv, false, &raw, &raw_len, 16 * 1024 * 1024);
     if (rc != 0 || !raw || raw_len == 0) {
         snprintf(out->error, sizeof(out->error),
-                 rc == 127 ? "tailscale CLI not found" : "tailscale is not running");
+                 rc < 0 || rc == 127 ? "Cannot run tailscale CLI" : "tailscale is not running");
         free(raw);
         return -1;
     }
@@ -227,8 +248,15 @@ TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_
     }
 
     const tr_jv_t *peers = tr_jv_get(root, "Peer");
-    if (tr_jv_is_obj(peers)) {
-        for (size_t i = 0; i < peers->u.obj.count && out->peer_count < TR_TS_MAX_PEERS; ++i) {
+    if (tr_jv_is_obj(peers) && peers->u.obj.count) {
+        out->peers = calloc(peers->u.obj.count, sizeof(*out->peers));
+        if (!out->peers) {
+            out->running = false;
+            snprintf(out->error, sizeof(out->error), "Failed to allocate Tailscale peers");
+            tr_json_free(root);
+            return -1;
+        }
+        for (size_t i = 0; i < peers->u.obj.count; ++i) {
             const tr_jv_t *p = peers->u.obj.pairs[i].val;
             if (!tr_jv_is_obj(p)) continue;
             tr_ts_peer_t *dst = &out->peers[out->peer_count];
@@ -254,62 +282,17 @@ TR_TS_TESTABLE int tr_tailscale_query_with_bin(const char *ts_bin, tr_ts_status_
             snprintf(dst->last_seen, sizeof(dst->last_seen), "%s",
                      tr_jv_str(tr_jv_get(p, "LastSeen"), ""));
             dst->last_seen_epoch = tr_parse_rfc3339_utc(dst->last_seen);
+            static const char suffix[] = ".mullvad.ts.net";
+            size_t dns_len = strlen(dst->dns);
+            dst->mullvad_exit_node = dns_len >= sizeof(suffix) - 1 &&
+                strcasecmp(dst->dns + dns_len - (sizeof(suffix) - 1), suffix) == 0;
+            const tr_jv_t *tags = tr_jv_get(p, "Tags");
+            for (size_t t = 0; t < tr_jv_len(tags); ++t) {
+                if (strcmp(tr_jv_str(tr_jv_at(tags, t), ""), "tag:mullvad-exit-node") == 0)
+                    dst->mullvad_exit_node = true;
+            }
             dst->online = tr_jv_bool(tr_jv_get(p, "Online"), false);
             out->peer_count++;
-        }
-        /* 将 PeerRelay 原始端点反查为中继节点的短主机名 */
-        for (size_t i = 0; i < out->peer_count; ++i) {
-            if (!out->peers[i].peer_relay[0]) continue;
-            char host_part[128];
-            snprintf(host_part, sizeof(host_part), "%s", out->peers[i].peer_relay);
-            char *vni = strstr(host_part, ":vni:");
-            if (vni) *vni = '\0';
-            const char *clean_host = host_part;
-            if (host_part[0] == '[') {
-                char *close_br = strchr(host_part + 1, ']');
-                if (close_br) {
-                    *close_br = '\0';
-                    clean_host = host_part + 1;
-                }
-            } else {
-                char *c1 = strchr(host_part, ':');
-                if (c1 && !strchr(c1 + 1, ':')) *c1 = '\0';
-            }
-            if (!clean_host[0]) continue;
-            char resolved[128];
-            snprintf(resolved, sizeof(resolved), "%s", clean_host);
-            for (size_t j = 0; j < out->peer_count; ++j) {
-                const tr_ts_peer_t *cand = &out->peers[j];
-                bool match = false;
-                if (cand->cur_addr[0]) {
-                    char cand_host[128];
-                    snprintf(cand_host, sizeof(cand_host), "%s", cand->cur_addr);
-                    const char *ch = cand_host;
-                    if (cand_host[0] == '[') {
-                        char *cb = strchr(cand_host + 1, ']');
-                        if (cb) { *cb = '\0'; ch = cand_host + 1; }
-                    } else {
-                        char *cc = strchr(cand_host, ':');
-                        if (cc && !strchr(cc + 1, ':')) *cc = '\0';
-                    }
-                    if (strcmp(ch, clean_host) == 0) match = true;
-                }
-                if (!match && ((cand->ipv4[0] && strcmp(cand->ipv4, clean_host) == 0) ||
-                               (cand->ipv6[0] && strcmp(cand->ipv6, clean_host) == 0))) {
-                    match = true;
-                }
-                if (match) {
-                    if (cand->dns[0]) {
-                        snprintf(resolved, sizeof(resolved), "%s", cand->dns);
-                        char *dot = strchr(resolved, '.');
-                        if (dot) *dot = '\0';
-                    } else if (cand->hostname[0]) {
-                        snprintf(resolved, sizeof(resolved), "%s", cand->hostname);
-                    }
-                    break;
-                }
-            }
-            snprintf(out->peers[i].peer_relay, sizeof(out->peers[i].peer_relay), "%s", resolved);
         }
     }
 
@@ -407,6 +390,39 @@ bool tr_tailscale_serve_is_active(uint16_t https_port) {
     return active;
 }
 
+static bool ts_trimmed_bounds(const char *s, const char **start_out, size_t *len_out) {
+    if (!s) return false;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
+        --len;
+    }
+    if (len == 0) return false;
+    if (start_out) *start_out = s;
+    if (len_out) *len_out = len;
+    return true;
+}
+
+bool tr_tailscale_format_peer_path(const tr_ts_peer_t *p, char *out, size_t out_cap) {
+    if (!p || !out || out_cap == 0) return false;
+    const char *start = NULL;
+    size_t len = 0;
+    if (ts_trimmed_bounds(p->cur_addr, &start, &len)) {
+        snprintf(out, out_cap, "direct");
+        return true;
+    }
+    if (ts_trimmed_bounds(p->peer_relay, &start, &len)) {
+        snprintf(out, out_cap, "peer-relay");
+        return true;
+    }
+    if (ts_trimmed_bounds(p->relay, &start, &len)) {
+        snprintf(out, out_cap, "relay:%.*s", (int)len, start);
+        return true;
+    }
+    out[0] = '\0';
+    return false;
+}
+
 bool tr_tailscale_peer_network_path(const tr_ts_status_t *st, const char *peer_ip,
                                     char *out, size_t out_cap) {
     if (!st || !peer_ip || !peer_ip[0] || !out || out_cap == 0) return false;
@@ -414,19 +430,7 @@ bool tr_tailscale_peer_network_path(const tr_ts_status_t *st, const char *peer_i
         const tr_ts_peer_t *p = &st->peers[i];
         if ((p->ipv4[0] && strcmp(p->ipv4, peer_ip) == 0) ||
             (p->ipv6[0] && strcmp(p->ipv6, peer_ip) == 0)) {
-            if (p->cur_addr[0]) {
-                snprintf(out, out_cap, "direct");
-                return true;
-            }
-            if (p->peer_relay[0]) {
-                snprintf(out, out_cap, "peer-relay:%s", p->peer_relay);
-                return true;
-            }
-            if (p->relay[0]) {
-                snprintf(out, out_cap, "relay:%s", p->relay);
-                return true;
-            }
-            return false;
+            return tr_tailscale_format_peer_path(p, out, out_cap);
         }
     }
     return false;

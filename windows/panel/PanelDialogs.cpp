@@ -445,10 +445,19 @@ void openVddDialog() {
 // --- Software Update ---
 
 void startUpdateCheck(bool manual) {
-    if (dialogs.updateCheckBusy || dialogs.updateApplyBusy ||
+    static ULONGLONG lastCheckedAtMs = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (!manual && lastCheckedAtMs && now - lastCheckedAtMs < 300000) return;
+    if (dialogs.updateCheckBusy) {
+        dialogs.updateCheckManualPending |= manual;
+        return;
+    }
+    if (dialogs.updateApplyBusy ||
         model.updateState == "downloading" || model.updateState == "verifying" || model.updateState == "installing")
         return;
+    lastCheckedAtMs = now;
     dialogs.updateCheckBusy = true;
+    dialogs.updateCheckManualPending = false;
     HWND owner = mainWindow;
     std::string lang = model.language;
     std::string skipped = model.skippedUpdateVersion;
@@ -516,11 +525,8 @@ void promptAvailableUpdate() {
     int pressed = 0;
     const HRESULT hr = TaskDialogIndirect(&cfg, &pressed, nullptr, nullptr);
     dialogs.updatePromptOpen = false;
-    const std::string currentVer = model.updateAvailable.empty() && dialogs.activeUpdateInfo
-                                       ? dialogs.activeUpdateInfo->version
-                                       : model.updateAvailable;
     if (SUCCEEDED(hr) && pressed == kBtnUpdateNow && mainWindow && IsWindow(mainWindow) &&
-        model.updateState == "available" && currentVer == verStr) {
+        model.updateState == "available") {
         startUpdateInstall();
     }
 }
@@ -591,13 +597,14 @@ void startUpdateInstall() {
             }
         } else if (!hostReachable) {
             std::optional<tv::updater::UpdateInfo> offlineInfo = fallbackInfo;
-            if (!offlineInfo || offlineInfo->urls.empty() || offlineInfo->sha256.empty()) {
-                auto refreshed = tv::updater::checkForUpdates(lang, true, "");
-                if (refreshed.ok && refreshed.updateAvailable) {
-                    offlineInfo = std::move(refreshed.info);
-                } else {
-                    result->error = refreshed.error.empty() ? "No update available." : refreshed.error;
-                }
+            auto refreshed = tv::updater::checkForUpdates(lang, true, "");
+            if (refreshed.ok && refreshed.updateAvailable) {
+                offlineInfo = std::move(refreshed.info);
+            } else if (refreshed.ok) {
+                offlineInfo.reset();
+                result->error = "No update available.";
+            } else if (!offlineInfo) {
+                result->error = refreshed.error.empty() ? "No update available." : refreshed.error;
             }
             if (offlineInfo && !offlineInfo->urls.empty() && !offlineInfo->sha256.empty()) {
                 *result = tv::updater::downloadAndApplyUpdate(

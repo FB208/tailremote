@@ -14,6 +14,17 @@
         }                                                                       \
     } while (0)
 
+void tr_transfer_monitor_clipboard(tr_transfer_t *t, tr_clipboard_event_cb cb, void *ctx) {
+    (void)t; (void)cb; (void)ctx;
+}
+
+struct tr_capture {
+    tr_frame_cb on_frame;
+    void *userdata;
+    tr_frame_t cached;
+    bool pending;
+};
+
 static struct {
     int binary_calls;
     uint8_t binary_buf[64];
@@ -52,6 +63,11 @@ static struct {
     double magnify_amount;
 
     int settle_calls;
+    tr_capture_t capture;
+    tailrtc_config_t rtc;
+    int encode_calls;
+    const uint8_t *pixels;
+    bool idr;
 } g_rec;
 
 static void reset_rec(void) {
@@ -75,7 +91,11 @@ int tailrtc_send_datachannel(tailrtc_t *rtc, const char *utf8, size_t len) {
     return 0;
 }
 
-tailrtc_t *tailrtc_create(const tailrtc_config_t *config) { (void)config; return NULL; }
+void tailrtc_set_media_clock(tailrtc_t *rtc, uint64_t host_time_ns) { (void)rtc; (void)host_time_ns; }
+tailrtc_t *tailrtc_create(const tailrtc_config_t *config) {
+    g_rec.rtc = *config;
+    return (tailrtc_t *)&g_rec.rtc;
+}
 void tailrtc_destroy(tailrtc_t *rtc) { (void)rtc; }
 int tailrtc_send_video_frame_ex(tailrtc_t *rtc, const tailrtc_video_frame_t *frame) { (void)rtc; (void)frame; return 0; }
 int tailrtc_send_audio_packet(tailrtc_t *rtc, const uint8_t *opus_data, size_t len, uint32_t rtp_ts_48khz) { (void)rtc; (void)opus_data; (void)len; (void)rtp_ts_48khz; return 0; }
@@ -134,17 +154,46 @@ void tr_input_release_all(tr_input_t *in) { (void)in; }
 void tr_input_set_portal_session(tr_input_t *in, struct tr_portal_session *portal) { (void)in; (void)portal; }
 void tr_input_destroy(tr_input_t *in) { (void)in; }
 
-tr_capture_t *tr_capture_create(const char *display_id, int fps, tr_frame_cb cb, void *userdata) { (void)display_id; (void)fps; (void)cb; (void)userdata; return NULL; }
+tr_capture_t *tr_capture_create(const char *display_id, int fps, tr_frame_cb cb, void *userdata) {
+    (void)display_id;
+    (void)fps;
+    g_rec.capture.on_frame = cb;
+    g_rec.capture.userdata = userdata;
+    return &g_rec.capture;
+}
+int tr_capture_list_displays_cached(tr_display_t *out, int max_out) { (void)out; (void)max_out; return 0; }
+void tr_capture_set_hdr(tr_capture_t *cap, bool hdr) { (void)cap; (void)hdr; }
 void tr_capture_set_show_cursor(tr_capture_t *cap, bool show_cursor) { (void)cap; (void)show_cursor; }
 void tr_capture_stop(tr_capture_t *cap) { (void)cap; }
 void tr_capture_destroy(tr_capture_t *cap) { (void)cap; }
 void tr_capture_disable_dmabuf(tr_capture_t *cap) { (void)cap; }
 int tr_capture_get_drm_render_idx(const tr_capture_t *cap) { (void)cap; return 0; }
-void tr_capture_request_settle(tr_capture_t *cap) { (void)cap; g_rec.settle_calls++; }
+void tr_capture_request_settle(tr_capture_t *cap) {
+    g_rec.settle_calls++;
+    cap->pending = true;
+}
 
-tr_encoder_t *tr_encoder_create(const tr_encoder_cfg_t *cfg, tr_packet_cb cb, void *userdata) { (void)cfg; (void)cb; (void)userdata; return NULL; }
+static void dispatch_settle(tr_capture_t *cap) {
+    if (!cap->pending) return;
+    cap->pending = false;
+    cap->cached.pts_us++;
+    cap->on_frame(&cap->cached, cap->userdata);
+}
+
+tr_encoder_t *tr_encoder_create(const tr_encoder_cfg_t *cfg, tr_packet_cb cb, void *userdata) {
+    (void)cfg;
+    (void)cb;
+    (void)userdata;
+    return (tr_encoder_t *)&g_rec.encode_calls;
+}
 void tr_encoder_destroy(tr_encoder_t *enc) { (void)enc; }
-int tr_encoder_encode(tr_encoder_t *enc, const tr_frame_t *frame, bool force_idr) { (void)enc; (void)frame; (void)force_idr; return 0; }
+int tr_encoder_encode(tr_encoder_t *enc, const tr_frame_t *frame, bool force_idr) {
+    (void)enc;
+    g_rec.encode_calls++;
+    g_rec.pixels = frame->shm_data;
+    g_rec.idr = force_idr;
+    return 0;
+}
 int tr_encoder_set_bitrate(tr_encoder_t *enc, uint32_t bitrate_bps) { (void)enc; (void)bitrate_bps; return 0; }
 const char *tr_encoder_backend_name(const tr_encoder_t *enc) { (void)enc; return "sw_h264"; }
 tr_codec_t tr_encoder_codec(const tr_encoder_t *enc) { (void)enc; return TR_CODEC_H264; }
@@ -177,15 +226,18 @@ static void write_le_f32(uint8_t *p, float v) {
 }
 
 int main(void) {
+    tr_host_t host = {0};
+    pthread_mutex_init(&host.mu, NULL);
     tr_session_t s;
     memset(&s, 0, sizeof(s));
+    s.host = &host;
     pthread_mutex_init(&s.media_mu, NULL);
+    tr_stylus_uinput_init(&s.stylus);
     int dummy_rtc = 1;
     int dummy_input = 1;
-    int dummy_cap = 1;
     s.rtc = (tailrtc_t *)&dummy_rtc;
     s.input = (tr_input_t *)&dummy_input;
-    s.cap = (tr_capture_t *)&dummy_cap;
+    s.cap = &g_rec.capture;
 
     reset_rec();
     tr_host_media_on_datachannel_open(&s, "input");
@@ -195,6 +247,19 @@ int main(void) {
     CHECK(g_rec.binary_buf[1] == 0x00u);
     CHECK(g_rec.text_dc_calls == 0);
 
+    reset_rec();
+    const char *names[] = {"default", "none", "text", "pointer", "ew-resize", "ns-resize",
+        "nwse-resize", "nesw-resize", "move", "wait", "progress", "crosshair", "not-allowed", "grab", "grabbing"};
+    for (uint8_t shape = 0; shape < 15; ++shape) {
+        tr_host_media_cursor_shape(&s, shape);
+        CHECK(g_rec.binary_calls == shape + 1);
+        CHECK(g_rec.binary_buf[0] == 0x11 && g_rec.binary_buf[1] == strlen(names[shape]));
+        CHECK(g_rec.binary_len == strlen(names[shape]) + 2);
+        CHECK(memcmp(g_rec.binary_buf + 2, names[shape], strlen(names[shape])) == 0);
+        tr_host_media_cursor_shape(&s, shape);
+        CHECK(g_rec.binary_calls == shape + 1);
+        CHECK(g_rec.text_dc_calls == 0);
+    }
     reset_rec();
     atomic_store(&s.codec_mismatch, true);
     tr_host_media_on_datachannel_open(&s, "input");
@@ -289,7 +354,31 @@ int main(void) {
     CHECK(atomic_load(&s.force_idr) == true);
     CHECK(g_rec.settle_calls == 1);
 
+    reset_rec();
+    s.rtc = tr_host_create_rtc(&s);
+    s.cap = tr_host_create_capture(&s);
+    s.codec = TR_CODEC_H264;
+    atomic_store(&s.connected, true);
+    atomic_store(&s.codec_mismatch, false);
+    CHECK(g_rec.rtc.on_request_keyframe && s.cap && s.cap->on_frame);
+    static const uint8_t pixels[64 * 64 * 4] = {42};
+    s.cap->cached = (tr_frame_t){
+        .source_cap = s.cap, .width = 64, .height = 64, .stride = 256,
+        .drm_format = TR_DRM_FORMAT_XRGB8888, .shm_data = pixels, .shm_size = sizeof(pixels),
+    };
+    s.cap->on_frame(&s.cap->cached, s.cap->userdata);
+    CHECK(g_rec.encode_calls == 1 && g_rec.idr);
+
+    g_rec.rtc.on_request_keyframe(g_rec.rtc.user_data);
+    CHECK(g_rec.settle_calls == 1);
+    dispatch_settle(s.cap);
+    CHECK(g_rec.encode_calls == 2 && g_rec.pixels == pixels && g_rec.idr);
+    s.cap->on_frame(&s.cap->cached, s.cap->userdata);
+    CHECK(g_rec.encode_calls == 3 && !g_rec.idr);
+
+    tr_stylus_uinput_destroy(&s.stylus, NULL);
     pthread_mutex_destroy(&s.media_mu);
+    pthread_mutex_destroy(&host.mu);
     puts("test_host_media_wire: all checks passed");
     return 0;
 }

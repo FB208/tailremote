@@ -128,6 +128,98 @@ def _check_sound_mute_toggle(cdp: CDPClient, session_id: str) -> dict[str, Any]:
     ) or {"ok": False, "reason": "mute toggle evaluation failed"}
 
 
+def _sample_audio_neteq(cdp: CDPClient, session_id: str, window_ms: int = 3500) -> dict[str, Any]:
+    """Sample steady-state WebRTC inbound-rtp audio NetEQ stats over window_ms."""
+    return cdp.evaluate(
+        f"""(async () => {{
+          const pc = window.__smoke?.peer;
+          if (!pc) return {{ error: 'no-peer' }};
+          const readAudio = async () => {{
+            const stats = await pc.getStats();
+            for (const s of stats.values()) {{
+              if (s.type === 'inbound-rtp' && s.kind === 'audio') {{
+                return {{
+                  packetsReceived: Number(s.packetsReceived || 0),
+                  bytesReceived: Number(s.bytesReceived || 0),
+                  totalSamplesReceived: Number(s.totalSamplesReceived || 0),
+                  concealedSamples: Number(s.concealedSamples || 0),
+                  silentConcealedSamples: Number(s.silentConcealedSamples || 0),
+                  insertedSamplesForDeceleration: Number(s.insertedSamplesForDeceleration || 0),
+                  removedSamplesForAcceleration: Number(s.removedSamplesForAcceleration || 0),
+                  jitter: Number(s.jitter || 0),
+                }};
+              }}
+            }}
+            return null;
+          }};
+          const waitUntil = performance.now() + 4000;
+          let ready = await readAudio();
+          while (performance.now() < waitUntil && (!ready || ready.totalSamplesReceived < 24000)) {{
+            await new Promise(r => setTimeout(r, 150));
+            ready = await readAudio();
+          }}
+          await new Promise(r => setTimeout(r, 600));
+          const before = await readAudio();
+          if (!before) return {{ error: 'no-inbound-audio-stats' }};
+          const t0 = performance.now();
+          await new Promise(r => setTimeout(r, {int(window_ms)}));
+          const after = await readAudio();
+          const elapsedMs = performance.now() - t0;
+          if (!after) return {{ error: 'no-inbound-audio-stats-after' }};
+          const deltaPackets = Math.max(0, after.packetsReceived - before.packetsReceived);
+          const deltaBytes = Math.max(0, after.bytesReceived - before.bytesReceived);
+          const deltaSamples = Math.max(0, after.totalSamplesReceived - before.totalSamplesReceived);
+          const deltaConcealed = Math.max(0, after.concealedSamples - before.concealedSamples);
+          const deltaSilentConcealed = Math.max(0, after.silentConcealedSamples - before.silentConcealedSamples);
+          const deltaActiveConcealed = Math.max(0, deltaConcealed - deltaSilentConcealed);
+          const deltaInserted = Math.max(0, after.insertedSamplesForDeceleration - before.insertedSamplesForDeceleration);
+          const deltaRemoved = Math.max(0, after.removedSamplesForAcceleration - before.removedSamplesForAcceleration);
+          const deltaGlitch = deltaActiveConcealed + deltaInserted + deltaRemoved;
+          return {{
+            elapsedMs,
+            packetsReceived: after.packetsReceived,
+            bytesReceived: after.bytesReceived,
+            deltaPackets,
+            deltaBytes,
+            deltaSamples,
+            deltaConcealed: deltaActiveConcealed,
+            deltaSilentConcealed,
+            deltaInserted,
+            deltaRemoved,
+            glitchRatio: deltaSamples > 0 ? deltaGlitch / deltaSamples : 1.0,
+            concealRatio: deltaSamples > 0 ? deltaActiveConcealed / deltaSamples : 1.0,
+            jitterMs: after.jitter * 1000.0,
+          }};
+        }})()""",
+        session_id,
+        timeout=20.0,
+    ) or {"error": "neteq-eval-failed"}
+
+
+def _evaluate_neteq(neteq: dict[str, Any], window_ms: int = 3500, *, allow_idle: bool = False) -> tuple[bool, str]:
+    if "error" in neteq:
+        return False, f"neteq={neteq['error']}"
+    delta_packets = int(neteq.get("deltaPackets") or 0)
+    delta_samples = int(neteq.get("deltaSamples") or 0)
+    delta_concealed = int(neteq.get("deltaConcealed") or 0)
+    delta_inserted = int(neteq.get("deltaInserted") or 0)
+    delta_removed = int(neteq.get("deltaRemoved") or 0)
+    raw_glitch = neteq.get("glitchRatio")
+    raw_conceal = neteq.get("concealRatio")
+    glitch_ratio = float(raw_glitch) if raw_glitch is not None else 1.0
+    conceal_ratio = float(raw_conceal) if raw_conceal is not None else 1.0
+    min_samples = int(48000 * (window_ms / 1000.0) * 0.55)
+    if allow_idle and (delta_packets < 20 or delta_samples < min_samples):
+        return True, f"neteq(idle Δpackets={delta_packets}, Δsamples={delta_samples})"
+    ok = delta_samples >= min_samples and glitch_ratio <= 0.02 and conceal_ratio <= 0.02
+    note = (
+        f"neteq(Δsamples={delta_samples}, conceal={delta_concealed}, "
+        f"decel={delta_inserted}, accel={delta_removed}, "
+        f"glitch={glitch_ratio * 100:.2f}%)"
+    )
+    return ok, note
+
+
 def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, temp_wav: Path) -> CheckResult:
     # Ensure audio is unmuted / enabled in the viewer
     cdp.evaluate(
@@ -170,41 +262,23 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
     should_play_tone = not args.skip_audio_tone and (bool(args.tone_cmd) or is_loopback_url(args.url))
 
     if not should_play_tone:
-        # Wait briefly for audio RTP packets even without tone playback
-        time.sleep(1.0)
-        audio_stats = cdp.evaluate(
-            """(async () => {
-              const pc = window.__smoke?.peer;
-              if (!pc) return {};
-              const stats = await pc.getStats();
-              let a = null;
-              for (const s of stats.values()) {
-                if (s.type === 'inbound-rtp' && s.kind === 'audio') { a = s; break; }
-              }
-              return {
-                packetsReceived: a?.packetsReceived || 0,
-                bytesReceived: a?.bytesReceived || 0,
-                totalAudioEnergy: a?.totalAudioEnergy || 0,
-                audioLevel: a?.audioLevel || 0,
-              };
-            })()""",
-            session_id,
-        ) or {}
-        pkts = int(audio_stats.get("packetsReceived") or 0)
-        nbytes = int(audio_stats.get("bytesReceived") or 0)
+        neteq = _sample_audio_neteq(cdp, session_id, window_ms=3500)
+        neteq_ok, neteq_note = _evaluate_neteq(neteq, window_ms=3500, allow_idle=True)
+        pkts = int(neteq.get("packetsReceived") or 0)
+        nbytes = int(neteq.get("bytesReceived") or 0)
         reason = "--skip-audio-tone" if args.skip_audio_tone else "remote host without --tone-cmd"
-        c3_ok = has_audio_track and stereo_ok and pkts >= 20 and nbytes > 0
+        c3_ok = has_audio_track and stereo_ok and pkts >= 20 and nbytes > 0 and neteq_ok
         return CheckResult(
             "3. Audio 440Hz E2E",
             c3_ok,
-            f"tone skipped ({reason}); packets={pkts}, bytes={nbytes}, {stereo_note}",
+            f"tone skipped ({reason}); packets={pkts}, bytes={nbytes}, {neteq_note}, {stereo_note}",
             skipped=True,
         )
 
     if not args.tone_cmd:
-        generate_sine_wav(temp_wav, freq_hz=440.0, duration_s=1.5, sample_rate=48000, dbfs=-12.0)
+        generate_sine_wav(temp_wav, freq_hz=440.0, duration_s=4.5, sample_rate=48000, dbfs=-12.0)
 
-    # Start in-page Web Audio FFT + RTP energy sampler concurrently with tone playback
+    # Start in-page Web Audio FFT + RTP energy + NetEQ sampler concurrently with tone playback
     fft_holder: dict[str, Any] = {}
     fft_err: list[Exception] = []
 
@@ -223,14 +297,23 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
                     for (const s of stats.values()) {
                       if (s.type === 'inbound-rtp' && s.kind === 'audio') {
                         return {
-                          packetsReceived: s.packetsReceived || 0,
-                          bytesReceived: s.bytesReceived || 0,
-                          totalAudioEnergy: s.totalAudioEnergy || 0,
-                          audioLevel: s.audioLevel || 0,
+                          packetsReceived: Number(s.packetsReceived || 0),
+                          bytesReceived: Number(s.bytesReceived || 0),
+                          totalAudioEnergy: Number(s.totalAudioEnergy || 0),
+                          audioLevel: Number(s.audioLevel || 0),
+                          totalSamplesReceived: Number(s.totalSamplesReceived || 0),
+                          concealedSamples: Number(s.concealedSamples || 0),
+                          silentConcealedSamples: Number(s.silentConcealedSamples || 0),
+                          insertedSamplesForDeceleration: Number(s.insertedSamplesForDeceleration || 0),
+                          removedSamplesForAcceleration: Number(s.removedSamplesForAcceleration || 0),
                         };
                       }
                     }
-                    return { packetsReceived: 0, bytesReceived: 0, totalAudioEnergy: 0, audioLevel: 0 };
+                    return {
+                      packetsReceived: 0, bytesReceived: 0, totalAudioEnergy: 0, audioLevel: 0,
+                      totalSamplesReceived: 0, concealedSamples: 0, silentConcealedSamples: 0,
+                      insertedSamplesForDeceleration: 0, removedSamplesForAcceleration: 0,
+                    };
                   };
 
                   const before = await getAudioRtp();
@@ -244,6 +327,8 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
                   let bestPeakHz = null;
                   let bestPeakDb = -Infinity;
                   let maxAudioLevel = 0;
+                  let neteqBefore = null;
+                  const startAt = performance.now();
 
                   if (ctxState === 'running') {
                     const stream = new MediaStream([track]);
@@ -262,7 +347,7 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
                     const minBin = Math.max(1, Math.floor(80 / binHz));
                     const maxBin = Math.min(bins.length - 1, Math.ceil(4000 / binHz));
 
-                    const endAt = performance.now() + 2600;
+                    const endAt = startAt + 3800;
                     while (performance.now() < endAt) {
                       analyser.getFloatFrequencyData(bins);
                       let localMaxDb = -Infinity;
@@ -285,17 +370,30 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
                       }
                       const cur = await getAudioRtp();
                       if (cur.audioLevel > maxAudioLevel) maxAudioLevel = cur.audioLevel;
+                      if (!neteqBefore && performance.now() - startAt >= 700 && cur.totalSamplesReceived >= 24000) {
+                        neteqBefore = cur;
+                      }
                       await new Promise(r => setTimeout(r, 60));
                     }
                     src.disconnect();
                     analyser.disconnect();
                     silentGain.disconnect();
                   } else {
-                    await new Promise(r => setTimeout(r, 2200));
+                    await new Promise(r => setTimeout(r, 700));
+                    neteqBefore = await getAudioRtp();
+                    await new Promise(r => setTimeout(r, 3100));
                   }
 
                   try { await ctx.close(); } catch (_) {}
                   const after = await getAudioRtp();
+                  const nb = neteqBefore || before;
+                  const deltaSamples = Math.max(0, after.totalSamplesReceived - nb.totalSamplesReceived);
+                  const deltaConcealed = Math.max(0, after.concealedSamples - nb.concealedSamples);
+                  const deltaSilent = Math.max(0, after.silentConcealedSamples - nb.silentConcealedSamples);
+                  const deltaActiveConcealed = Math.max(0, deltaConcealed - deltaSilent);
+                  const deltaInserted = Math.max(0, after.insertedSamplesForDeceleration - nb.insertedSamplesForDeceleration);
+                  const deltaRemoved = Math.max(0, after.removedSamplesForAcceleration - nb.removedSamplesForAcceleration);
+                  const deltaGlitch = deltaActiveConcealed + deltaInserted + deltaRemoved;
                   return {
                     ctxState,
                     sampleRate,
@@ -308,6 +406,15 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
                     maxAudioLevel: Math.max(maxAudioLevel, after.audioLevel),
                     peakHz: bestPeakHz,
                     peakDb: Number.isFinite(bestPeakDb) ? bestPeakDb : null,
+                    neteq: {
+                      deltaPackets: Math.max(0, after.packetsReceived - nb.packetsReceived),
+                      deltaSamples,
+                      deltaConcealed: deltaActiveConcealed,
+                      deltaInserted,
+                      deltaRemoved,
+                      glitchRatio: deltaSamples > 0 ? deltaGlitch / deltaSamples : 1.0,
+                      concealRatio: deltaSamples > 0 ? deltaActiveConcealed / deltaSamples : 1.0,
+                    },
                   };
                 })()""",
                 session_id,
@@ -354,15 +461,17 @@ def run_audio_smoke(cdp: CDPClient, session_id: str, args: argparse.Namespace, t
     else:
         fft_note = f"peak={peak_hz if peak_hz is None else f'{float(peak_hz):.1f}Hz'} (expected 440±35Hz)"
 
+    neteq_ok, neteq_note = _evaluate_neteq(adata.get("neteq") or {"error": "missing-neteq"}, window_ms=3100)
+
     mute_res: dict[str, Any] = {"ok": True}
     if tone_play_error is None and rtp_ok and fft_ok:
         mute_res = _check_sound_mute_toggle(cdp, session_id)
 
     mute_ok = bool(mute_res.get("ok"))
-    c3_ok = (tone_play_error is None) and stereo_ok and rtp_ok and fft_ok and mute_ok
+    c3_ok = (tone_play_error is None) and stereo_ok and rtp_ok and fft_ok and neteq_ok and mute_ok
     c3_detail = (
         f"Δpackets={delta_pkts}, Δbytes={delta_bytes}, Δenergy={delta_energy:.4f}, "
-        f"level={level:.3f}, {fft_note}, {stereo_note}, mute={'ok' if mute_ok else mute_res}"
+        f"level={level:.3f}, {fft_note}, {neteq_note}, {stereo_note}, mute={'ok' if mute_ok else mute_res}"
     )
     if tone_play_error:
         c3_detail += f", tone_err={tone_play_error}"

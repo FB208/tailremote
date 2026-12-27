@@ -17,6 +17,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <roapi.h>
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -31,11 +32,24 @@ int runInstaller(HINSTANCE instance, int show);
 
 namespace {
 std::atomic_bool quitting = false;
+std::atomic_bool quitRequested = false;
 HANDLE stopEvent = nullptr;
 NOTIFYICONDATAW icon{sizeof(icon)};
 constexpr UINT tray = WM_APP + 1;
 constexpr UINT msgStartupWarning = WM_APP + 2;
+constexpr UINT msgOpenPanel = WM_APP + 3;
+constexpr wchar_t kPanelWindowClass[] = L"TailRemote.NativePanel";
+constexpr wchar_t kPanelPortProp[] = L"TailRemote.ApiPort";
 UINT taskbarCreatedMsg = 0;
+
+struct LaunchedPanel {
+    HANDLE process = nullptr;
+    DWORD pid = 0;
+};
+
+std::mutex panelLaunchMutex;
+std::vector<LaunchedPanel> launchedPanels;
+std::vector<DWORD> quitClosedPanelPids;
 
 std::mutex startupWarningMutex;
 std::wstring startupWarningText;
@@ -130,13 +144,17 @@ std::wstring trayUpdateLabel(std::string_view lang, const TrayUpdateState& u) {
     return {};
 }
 
-bool isServiceHostRunning() {
-    HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, L"Global\\TailRemote.Host");
+bool isMutexPresent(const wchar_t* name) {
+    HANDLE m = OpenMutexW(SYNCHRONIZE, FALSE, name);
     if (m) {
         CloseHandle(m);
         return true;
     }
     return GetLastError() == ERROR_ACCESS_DENIED;
+}
+
+bool isServiceHostRunning() {
+    return isMutexPresent(L"Global\\TailRemote.Host");
 }
 
 void waitForServiceHost(DWORD timeoutMs) {
@@ -146,7 +164,47 @@ void waitForServiceHost(DWORD timeoutMs) {
     }
 }
 
-void panel(const wchar_t* params = nullptr);
+bool spawnPanelProcess(const wchar_t* params, PROCESS_INFORMATION& pi) {
+    auto dir = tv::executableDirectory();
+    auto app = tv::fs::join(dir, L"TailRemote.exe");
+    std::wstring cmdLine = L"\"" + app + L"\" --panel";
+    if (params && *params) {
+        cmdLine += L" ";
+        cmdLine += params;
+    }
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
+    if (!CreateProcessW(app.c_str(), cmdLine.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+        return false;
+    }
+    AllowSetForegroundWindow(pi.dwProcessId);
+    CloseHandle(pi.hThread);
+    return true;
+}
+
+void requestOpenPanelOnExistingTray() {
+    const ULONGLONG deadline = GetTickCount64() + 5000;
+    while (true) {
+        if (HWND existing = FindWindowW(L"TailRemoteHost", nullptr)) {
+            DWORD pid = 0;
+            if (GetWindowThreadProcessId(existing, &pid) && pid) {
+                AllowSetForegroundWindow(pid);
+            }
+            if (PostMessageW(existing, msgOpenPanel, 0, 0)) return;
+            if (GetLastError() == ERROR_ACCESS_DENIED) {
+                PROCESS_INFORMATION pi{};
+                if (spawnPanelProcess(nullptr, pi)) CloseHandle(pi.hProcess);
+            }
+            return;
+        }
+        if (!isMutexPresent(L"Local\\TailRemote.Tray") && !isMutexPresent(L"Local\\TailRemote.Host")) {
+            return;
+        }
+        if (GetTickCount64() >= deadline) return;
+        Sleep(25);
+    }
+}
 
 void closeExistingTrayAndWait(DWORD timeoutMs) {
     HWND existing = FindWindowW(L"TailRemoteHost", nullptr);
@@ -166,16 +224,16 @@ void closeExistingTrayAndWait(DWORD timeoutMs) {
 
 HANDLE acquireTrayMutexWithHandoff(bool serviceMode, bool managedService, bool openPanelOnExisting) {
     HANDLE traySingle = CreateMutexW(nullptr, FALSE, L"Local\\TailRemote.Tray");
-    if (!traySingle) return nullptr;
-    if (GetLastError() != ERROR_ALREADY_EXISTS) return traySingle;
+    const DWORD err = GetLastError();
+    const bool trayExists = (traySingle && err == ERROR_ALREADY_EXISTS) ||
+                            (!traySingle && err == ERROR_ACCESS_DENIED);
+    if (!traySingle && !trayExists) return nullptr;
+    if (!trayExists) return traySingle;
 
     // Wait for an existing Local\TailRemote.Tray mutex to clear during mode transitions.
     bool shouldReplace = !serviceMode;
-    if (serviceMode) {
-        if (HANDLE oldHost = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\TailRemote.Host")) {
-            CloseHandle(oldHost);
-            shouldReplace = true;
-        }
+    if (serviceMode && isMutexPresent(L"Local\\TailRemote.Host")) {
+        shouldReplace = true;
     }
     if (!shouldReplace) {
         if (openPanelOnExisting) {
@@ -193,13 +251,13 @@ HANDLE acquireTrayMutexWithHandoff(bool serviceMode, bool managedService, bool o
             } else if (serviceMode) {
                 waitForServiceHost(2000);
             }
-            panel();
+            requestOpenPanelOnExistingTray();
         }
-        CloseHandle(traySingle);
+        if (traySingle) CloseHandle(traySingle);
         return nullptr;
     }
 
-    CloseHandle(traySingle);
+    if (traySingle) CloseHandle(traySingle);
     closeExistingTrayAndWait(5000);
     const ULONGLONG deadline = GetTickCount64() + 5000;
     while (GetTickCount64() < deadline) {
@@ -212,14 +270,97 @@ HANDLE acquireTrayMutexWithHandoff(bool serviceMode, bool managedService, bool o
     return nullptr;
 }
 
-void panel(const wchar_t* params) {
-    auto app = tv::fs::join(tv::executableDirectory(), L"TailRemote.exe");
-    std::wstring fullParams = L"--panel";
-    if (params && *params) {
-        fullParams += L" ";
-        fullParams += params;
+void pruneExitedPanelsLocked() {
+    auto it = launchedPanels.begin();
+    while (it != launchedPanels.end()) {
+        if (!it->process || WaitForSingleObject(it->process, 0) != WAIT_TIMEOUT) {
+            if (it->process) CloseHandle(it->process);
+            it = launchedPanels.erase(it);
+        } else {
+            ++it;
+        }
     }
-    ShellExecuteW(nullptr, L"open", app.c_str(), fullParams.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+void panel(const wchar_t* params = nullptr) {
+    std::lock_guard lock(panelLaunchMutex);
+    if (quitting.load()) return;
+    pruneExitedPanelsLocked();
+    PROCESS_INFORMATION pi{};
+    if (spawnPanelProcess(params, pi)) {
+        launchedPanels.push_back({pi.hProcess, pi.dwProcessId});
+    }
+}
+
+void closeOpenPanelsForPort(uint16_t targetPort, std::vector<DWORD>& closedPids, bool* accessDeniedOut = nullptr) {
+    struct EnumCtx {
+        uint16_t targetPort = 17581;
+        std::vector<DWORD>* closedPids = nullptr;
+        bool accessDenied = false;
+    } ctx{targetPort, &closedPids};
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<EnumCtx*>(lp);
+        wchar_t cls[64]{};
+        if (!GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) || wcscmp(cls, kPanelWindowClass) != 0) return TRUE;
+        const auto rawPort = reinterpret_cast<uintptr_t>(GetPropW(hwnd, kPanelPortProp));
+        const uint16_t port = (rawPort >= 1024 && rawPort <= 65535) ? static_cast<uint16_t>(rawPort) : 17581;
+        if (port != c->targetPort) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid && std::find(c->closedPids->begin(), c->closedPids->end(), pid) != c->closedPids->end()) {
+            return TRUE;
+        }
+        if (PostMessageW(hwnd, WM_CLOSE, 0, 0)) {
+            if (pid) c->closedPids->push_back(pid);
+        } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+            c->accessDenied = true;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    if (accessDeniedOut) *accessDeniedOut = ctx.accessDenied;
+}
+
+bool hasPendingUnclosedPanel(const std::vector<DWORD>& closedPids) {
+    std::lock_guard lock(panelLaunchMutex);
+    pruneExitedPanelsLocked();
+    for (const auto& entry : launchedPanels) {
+        if (std::find(closedPids.begin(), closedPids.end(), entry.pid) == closedPids.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool isPanelMutexPresent(uint16_t port) {
+    std::wstring name = (port != 17581)
+        ? (L"Local\\TailRemote.NativePanel." + std::to_wstring(port))
+        : L"Local\\TailRemote.NativePanel";
+    return isMutexPresent(name.c_str());
+}
+
+void finishClosingPanelForQuit() {
+    if (!quitRequested) return;
+    const uint16_t port = trayApiPort();
+    auto needsWait = [&] {
+        return hasPendingUnclosedPanel(quitClosedPanelPids) ||
+               (quitClosedPanelPids.empty() && isPanelMutexPresent(port));
+    };
+    if (!needsWait()) return;
+    const ULONGLONG deadline = GetTickCount64() + 3000;
+    while (GetTickCount64() < deadline) {
+        bool accessDenied = false;
+        closeOpenPanelsForPort(port, quitClosedPanelPids, &accessDenied);
+        if (accessDenied || !needsWait()) return;
+        Sleep(25);
+    }
+    closeOpenPanelsForPort(port, quitClosedPanelPids);
+    std::lock_guard lock(panelLaunchMutex);
+    pruneExitedPanelsLocked();
+    for (const auto& entry : launchedPanels) {
+        if (std::find(quitClosedPanelPids.begin(), quitClosedPanelPids.end(), entry.pid) == quitClosedPanelPids.end()) {
+            TerminateProcess(entry.process, 0);
+        }
+    }
 }
 
 LRESULT CALLBACK messages(HWND window, UINT msg, WPARAM w, LPARAM l) {
@@ -239,6 +380,7 @@ LRESULT CALLBACK messages(HWND window, UINT msg, WPARAM w, LPARAM l) {
         }
         return 0;
     }
+    if (msg == msgOpenPanel) { panel(); return 0; }
     if (msg == tray && l == WM_LBUTTONUP) { panel(); return 0; }
     if (msg == tray && l == WM_RBUTTONUP) {
         auto lang = tv::resolvedLanguage();
@@ -265,7 +407,16 @@ LRESULT CALLBACK messages(HWND window, UINT msg, WPARAM w, LPARAM l) {
                                   cachedUpdate.state == "installing";
             panel(inFlight ? nullptr : L"--check-updates");
         }
-        if (choice == 2 && IsWindow(window)) DestroyWindow(window);
+        if (choice == 2 && IsWindow(window)) {
+            {
+                std::lock_guard lock(panelLaunchMutex);
+                quitting = true;
+                quitRequested = true;
+            }
+            if (stopEvent) SetEvent(stopEvent);
+            closeOpenPanelsForPort(trayApiPort(), quitClosedPanelPids);
+            DestroyWindow(window);
+        }
         return 0;
     }
     if (msg == WM_DESTROY) {
@@ -353,10 +504,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     HANDLE hostSingle = nullptr;
     if (!serviceMode) {
         hostSingle = CreateMutexW(nullptr, FALSE, L"Local\\TailRemote.Host");
-        if (!hostSingle) return 1;
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            if (arg != L"--tray") panel();
-            CloseHandle(hostSingle);
+        const DWORD err = GetLastError();
+        const bool hostExists = (hostSingle && err == ERROR_ALREADY_EXISTS) ||
+                                (!hostSingle && err == ERROR_ACCESS_DENIED);
+        if (!hostSingle && !hostExists) return 1;
+        if (hostExists) {
+            if (arg != L"--tray") requestOpenPanelOnExistingTray();
+            if (hostSingle) CloseHandle(hostSingle);
             return 0;
         }
     }
@@ -437,9 +591,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
     quitting = true;
     if (stopEvent) SetEvent(stopEvent);
     if (serviceStartup.joinable()) serviceStartup.join();
+    finishClosingPanelForQuit();
     if (updatePoller.joinable()) updatePoller.join();
     if (bridge.joinable()) bridge.join();
     if (host.joinable()) host.join();
+    {
+        std::lock_guard lock(panelLaunchMutex);
+        for (auto& entry : launchedPanels) {
+            if (entry.process) CloseHandle(entry.process);
+        }
+        launchedPanels.clear();
+    }
     if (stopEvent) {
         CloseHandle(stopEvent);
         stopEvent = nullptr;

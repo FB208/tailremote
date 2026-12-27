@@ -429,7 +429,14 @@ class HTTPContract(unittest.TestCase):
             body = b'{}' if method == 'POST' else b''
             self.assertEqual(self.request(path, method, extra, body, include_local_key=False)[0], 403)
             self.assertEqual(self.request(path, method, dict(extra, **{'X-TailRemote-Local': wrong}), body, include_local_key=False)[0], 403)
-        self.assertEqual(self.request('/api/status')[0], 200)
+        st_resp = self.request('/api/status')
+        self.assertEqual(st_resp[0], 200)
+        st_json = json.loads(st_resp[2])
+        dev_resp = self.request('/api/device')
+        self.assertEqual(dev_resp[0], 200)
+        dev_json = json.loads(dev_resp[2])
+        self.assertTrue(isinstance(st_json.get('deviceId'), str) and len(st_json['deviceId']) >= 16)
+        self.assertEqual(st_json['deviceId'], dev_json.get('deviceId'))
         self.assertEqual(self.request('/api/direct', 'POST', {}, b'{}')[0], 403)
         self.assertEqual(self.post('/api/direct', b'{}')[0], 200)
 

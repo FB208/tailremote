@@ -254,6 +254,23 @@ def run_virtual_display_smoke(cdp: CDPClient, session_id: str) -> CheckResult:
                 );
                 if (!backResp.ok) {
                   cleanupErrors.push('restore session display failed: HTTP ' + backResp.status);
+                } else {
+                  const before = await readVideoStats();
+                  const deadline = Date.now() + 3000;
+                  const portrait = Number(activeDisp?.height) > Number(activeDisp?.width);
+                  let restored = false;
+                  let seq = 800;
+                  while (Date.now() < deadline) {
+                    nudgeInput(seq++);
+                    await new Promise((r) => setTimeout(r, 100));
+                    const after = await readVideoStats();
+                    if (after.framesDecoded - before.framesDecoded >= 3 && after.frameWidth > 0 &&
+                        (after.frameHeight > after.frameWidth) === portrait) {
+                      restored = true;
+                      break;
+                    }
+                  }
+                  if (!restored) cleanupErrors.push('video did not resume on the original display');
                 }
               } catch (err) {
                 cleanupErrors.push('restore session display error: ' + String(err?.message || err));

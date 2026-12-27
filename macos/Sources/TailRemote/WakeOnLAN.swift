@@ -20,6 +20,7 @@ extension LANInterface {
 
 struct CachedPeerWOL: Equatable, Sendable {
     let id, name, dns: String
+    let deviceId: String?
     let hostName: String?
     let deviceType: String?
     let mac, ip, broadcast, subnet: String
@@ -27,11 +28,12 @@ struct CachedPeerWOL: Equatable, Sendable {
     var updatedAt: TimeInterval = Date().timeIntervalSince1970
 
     init(
-        id: String, name: String, dns: String, hostName: String? = nil, deviceType: String?,
+        id: String, deviceId: String? = nil, name: String, dns: String, hostName: String? = nil, deviceType: String?,
         mac: String, ip: String, broadcast: String, subnet: String, lan: [LANInterface],
         updatedAt: TimeInterval = Date().timeIntervalSince1970
     ) {
         self.id = id
+        self.deviceId = SettingsStore.isValidDeviceID(deviceId) ? deviceId : nil
         self.name = name
         self.dns = dns
         self.hostName = hostName
@@ -49,6 +51,7 @@ struct CachedPeerWOL: Equatable, Sendable {
             "name": name, "dns": dns, "mac": mac, "ip": ip,
             "broadcast": broadcast, "subnet": subnet, "lan": lan.map(\.dictionary), "updatedAt": updatedAt
         ]
+        if let deviceId, !deviceId.isEmpty { dict["deviceId"] = deviceId }
         if let hostName, !hostName.isEmpty { dict["hostName"] = hostName }
         if let deviceType, !deviceType.isEmpty { dict["deviceType"] = deviceType }
         return dict
@@ -65,8 +68,11 @@ extension CachedPeerWOL {
             parsedLAN = [LANInterface(mac: mac, ip: ip, broadcast: broadcast, subnet: subnet)]
         }
         let rawHost = (dict["hostName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDeviceId = (dict["deviceId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.init(
-            id: id, name: name, dns: (dict["dns"] as? String) ?? "",
+            id: id,
+            deviceId: SettingsStore.isValidDeviceID(rawDeviceId) ? rawDeviceId : nil,
+            name: name, dns: (dict["dns"] as? String) ?? "",
             hostName: rawHost?.isEmpty == false ? rawHost : nil,
             deviceType: dict["deviceType"] as? String,
             mac: mac, ip: ip, broadcast: broadcast, subnet: subnet, lan: parsedLAN,
@@ -174,11 +180,22 @@ enum WakeOnLAN {
         return a.network == b.network && a.prefixLength == b.prefixLength
     }
 
-    static func matchesSubnet(interfaces: [LANInterface], subnet: String?, ip: String? = nil) -> Bool {
-        interfaces.contains { iface in
-            (subnet.map { !$0.isEmpty && ((!iface.subnet.isEmpty && subnetsMatch(iface.subnet, $0)) || ipInSubnet(iface.ip, cidr: $0)) } ?? false) ||
-            (ip.map { !$0.isEmpty && !iface.subnet.isEmpty && ipInSubnet($0, cidr: iface.subnet) } ?? false)
+    static func findMatchingLAN(interfaces: [LANInterface], subnet: String?, ip: String? = nil) -> LANInterface? {
+        let targetIP = (ip?.isEmpty == false) ? ip : nil
+        let targetSubnet = (subnet?.isEmpty == false) ? subnet : nil
+        guard targetIP != nil || targetSubnet != nil else { return nil }
+        for iface in interfaces where !iface.subnet.isEmpty {
+            if let targetIP {
+                if ipInSubnet(targetIP, cidr: iface.subnet) { return iface }
+            } else if let targetSubnet, subnetsMatch(iface.subnet, targetSubnet) {
+                return iface
+            }
         }
+        return nil
+    }
+
+    static func matchesSubnet(interfaces: [LANInterface], subnet: String?, ip: String? = nil) -> Bool {
+        findMatchingLAN(interfaces: interfaces, subnet: subnet, ip: ip) != nil
     }
 
     // MARK: - Active LAN Interface Discovery (macOS)
@@ -324,11 +341,6 @@ enum WakeOnLAN {
                                   localDeviceName: localDeviceName, localLANs: localLANs, localSender: localSender, relaySender: relaySender)
     }
 
-    private static func effectiveBroadcast(_ override: String?, for iface: LANInterface) -> String? {
-        if let override, !override.isEmpty { return override }
-        return iface.broadcast.isEmpty ? nil : iface.broadcast
-    }
-
     @inline(never)
     private static func tryLocalWake(
         _ interfaces: [LANInterface], broadcastOverride: String?,
@@ -336,17 +348,19 @@ enum WakeOnLAN {
         localSender: ((_ mac: String, _ broadcast: String?) throws -> Void)?
     ) throws -> WakeResult? {
         guard !interfaces.isEmpty else { throw PlatformError("No cached LAN interfaces available for Wake-on-LAN.", status: 404) }
-        if let broadcastOverride, !broadcastOverride.isEmpty, !isValidBroadcastIPv4(broadcastOverride) {
+        let explicitBcast = (broadcastOverride?.isEmpty == false) ? broadcastOverride : nil
+        if let explicitBcast, !isValidBroadcastIPv4(explicitBcast) {
             throw PlatformError("Invalid broadcast IPv4 address.", status: 400)
         }
         let currentLANs = localLANs ?? activeLANInterfaces()
         for iface in interfaces {
-            if (iface.subnet.isEmpty && iface.ip.isEmpty) || matchesSubnet(interfaces: currentLANs, subnet: iface.subnet, ip: iface.ip) {
-                let bcast = effectiveBroadcast(broadcastOverride, for: iface)
-                if let localSender { try localSender(iface.mac, bcast) }
-                else { try sendMagicPacket(mac: iface.mac, broadcast: bcast) }
-                return WakeResult(mac: iface.mac, via: localDeviceName, relayed: false)
-            }
+            let noSubnetInfo = iface.subnet.isEmpty && iface.ip.isEmpty
+            let matched = noSubnetInfo ? nil : findMatchingLAN(interfaces: currentLANs, subnet: iface.subnet, ip: iface.ip)
+            guard noSubnetInfo || matched != nil else { continue }
+            let bcast = explicitBcast ?? matched.flatMap { $0.broadcast.isEmpty ? nil : $0.broadcast }
+            if let localSender { try localSender(iface.mac, bcast) }
+            else { try sendMagicPacket(mac: iface.mac, broadcast: bcast, localLANs: currentLANs) }
+            return WakeResult(mac: iface.mac, via: localDeviceName, relayed: false)
         }
         return nil
     }
@@ -363,13 +377,13 @@ enum WakeOnLAN {
             return local
         }
         let sendRelay = relaySender ?? relayWake
+        let explicitBcast = (broadcastOverride?.isEmpty == false) ? broadcastOverride : nil
         var lastRelayError: Error?
         for iface in interfaces {
-            let bcast = effectiveBroadcast(broadcastOverride, for: iface)
             for peer in onlinePeers where peer.available && matchesSubnet(interfaces: peer.lan, subnet: iface.subnet, ip: iface.ip) {
                 guard let url = peer.url else { continue }
                 do {
-                    let via = try sendRelay(url, iface.mac, bcast)
+                    let via = try sendRelay(url, iface.mac, explicitBcast)
                     return WakeResult(mac: iface.mac, via: via.isEmpty ? peer.name : via, relayed: true)
                 } catch { lastRelayError = error }
             }
@@ -402,8 +416,10 @@ enum WakeOnLAN {
             var map = (root["wolPeers"] as? [String: Any]) ?? [:]
             for peer in updates {
                 guard let pri = peer.lan.first else { continue }
+                let prevDeviceId = (map[peer.id] as? [String: Any])?["deviceId"] as? String
                 map[peer.id] = CachedPeerWOL(
-                    id: peer.id, name: peer.name, dns: peer.url?.host ?? "", hostName: peer.hostName, deviceType: peer.deviceType,
+                    id: peer.id, deviceId: peer.deviceId ?? prevDeviceId,
+                    name: peer.name, dns: peer.url?.host ?? "", hostName: peer.hostName, deviceType: peer.deviceType,
                     mac: pri.mac, ip: pri.ip, broadcast: pri.broadcast, subnet: pri.subnet, lan: peer.lan, updatedAt: now
                 ).dictionary
             }

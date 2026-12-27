@@ -7,6 +7,11 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 namespace tv {
 enum class TailnetErrKind { None, Transient, Fatal };
 enum class ServeRouteState {
@@ -241,7 +246,7 @@ inline std::string resolvePeerDisplayName(
 bool isTailscaleInstalled();
 bool tailscale(std::wstring args, std::string& out, std::string& err, TailnetErrKind* kindOut = nullptr);
 struct TailnetPeer {
-    std::string id, name, hostName, dns, os, curAddr, peerRelay, relay, url, deviceType, lastSeen;
+    std::string id, deviceId, name, hostName, dns, os, curAddr, peerRelay, relay, url, deviceType, lastSeen;
     bool online = true;
     bool active = false;
     bool available = true;
@@ -250,13 +255,59 @@ struct TailnetPeer {
     std::string networkPath;
     std::vector<std::string> ips;
     std::vector<LanInterface> lan;
-    std::string activeNetworkPath() const;
+
+    static std::string trimPathField(const std::string& s) {
+        const size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return {};
+        const size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    }
+
+    std::string networkPathValue() const {
+        if (!trimPathField(curAddr).empty()) return "direct";
+        if (!trimPathField(peerRelay).empty()) return "peer-relay";
+        if (auto r = trimPathField(relay); !r.empty()) return "relay:" + r;
+        return {};
+    }
+
+    std::string activeNetworkPath() const {
+        auto path = networkPathValue();
+        return (!active && path.rfind("relay:", 0) == 0) ? std::string{} : path;
+    }
 };
+inline std::vector<std::string> orderCandidateIps(const std::vector<std::string>& ips) {
+    std::vector<std::string> v4;
+    std::vector<std::string> v6;
+    auto pushUnique = [](std::vector<std::string>& dst, const std::string& ip) {
+        for (const auto& existing : dst) {
+            if (existing == ip) return;
+        }
+        dst.push_back(ip);
+    };
+    for (const auto& ip : ips) {
+        if (ip.empty()) continue;
+        if (ip.find(':') == std::string::npos) {
+            pushUnique(v4, ip);
+        } else {
+            pushUnique(v6, ip);
+        }
+    }
+    v4.insert(v4.end(), v6.begin(), v6.end());
+    return v4;
+}
+
 struct Tailnet {
     std::string authority, ip, error;
     std::vector<std::string> selfIps;
     std::vector<std::string> certDomains;
     std::vector<TailnetPeer> peers;
+
+    std::vector<std::string> candidateIps() const {
+        auto ordered = orderCandidateIps(selfIps);
+        if (!ordered.empty()) return ordered;
+        if (!ip.empty()) return {ip};
+        return {};
+    }
 };
 struct TailnetResult {
     Tailnet net;
@@ -265,9 +316,26 @@ struct TailnetResult {
     bool ok() const { return errKind == TailnetErrKind::None; }
 };
 TailnetResult readTailnet();
-std::vector<TailnetPeer> availableDesktops(
-    const std::vector<TailnetPeer>& peers,
-    std::function<void(const std::vector<TailnetPeer>&)> onPartial = nullptr);
+std::vector<TailnetPeer> availableDesktops(const std::vector<TailnetPeer>& peers);
+class PeerCache {
+public:
+    explicit PeerCache(std::chrono::milliseconds ttl = std::chrono::seconds(5));
+    ~PeerCache();
+    void setTtl(std::chrono::milliseconds ttl);
+    std::vector<TailnetPeer> get(const std::vector<TailnetPeer>& nodes, bool refresh = false);
+    std::vector<TailnetPeer> getFresh(const std::vector<TailnetPeer>& nodes);
+private:
+    std::vector<TailnetPeer> get(const std::vector<TailnetPeer>& nodes, bool refresh, bool wait);
+    void run();
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::chrono::milliseconds ttl_;
+    std::atomic_bool stopping_{false};
+    bool requested_ = false, ready_ = false;
+    std::chrono::steady_clock::time_point refreshed_{};
+    std::vector<TailnetPeer> nodes_, peers_;
+    std::thread worker_;
+};
 bool reverseActive(const std::string& dns, bool switchDirection);
 std::string deviceName();
 std::string deviceType();

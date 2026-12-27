@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tr_panel_view.h"
+#include "host/tr_update.h"
 
 #include <limits.h>
 #include <pthread.h>
@@ -38,6 +39,7 @@ typedef struct {
     struct wl_keyboard *keyboard;
 
     struct wl_surface *surface;
+    struct wl_callback *frame_cb;
     struct xdg_surface *xdg_surface;
     struct xdg_toplevel *xdg_toplevel;
     struct zxdg_toplevel_decoration_v1 *toplevel_decoration;
@@ -45,6 +47,7 @@ typedef struct {
     struct wp_viewport *viewport;
     uint32_t pending_decoration_mode;
     bool has_pending_decoration_mode;
+    bool suspended;
 
     struct wl_cursor_theme *cursor_theme;
     struct wl_surface *cursor_surface;
@@ -73,8 +76,11 @@ typedef struct {
     double ptr_y;
     bool ptr_inside;
     double scroll_y;
+    bool scroll_dragging;
+    double scroll_drag_offset;
     tr_hit_t hovered;
     tr_hit_t pressed;
+    tr_hit_t focused;
     uint32_t kbd_mods;
 
     /* Live Omarchy theme inotify */
@@ -99,9 +105,10 @@ typedef struct {
     bool probe_thread_active;
     bool probe_done;
     bool probe_has_result;
-    tr_panel_peer_t probe_result[TR_TS_MAX_PEERS];
+    tr_panel_peer_t probe_result[TR_DISCOVERY_MAX_PEERS];
     size_t probe_result_count;
     int64_t next_probe_ms;
+    int64_t next_peer_age_sec;
 
     /* Async Wake-on-LAN worker */
     pthread_t wake_thread;
@@ -133,6 +140,9 @@ typedef struct {
     bool update_thread_active;
     bool update_done;
     char update_toast[96];
+    bool update_show_sheet;
+    uint64_t update_checked_ms;
+    tr_update_info_t update_result;
 
     /* Async Launch-at-Login toggle worker */
     pthread_t autostart_thread;
@@ -217,6 +227,7 @@ void tr_panel_inject_pointer_button(tr_wl_panel_t *p, bool pressed);
 void tr_panel_inject_pointer_axis(tr_wl_panel_t *p, double delta);
 void tr_panel_inject_keyboard_key(tr_wl_panel_t *p, uint32_t key);
 void tr_panel_inject_toplevel_configure(tr_wl_panel_t *p, int32_t width, int32_t height);
+bool tr_panel_focus_key(tr_wl_panel_t *p, uint32_t key);
 void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng);
 
 #define TR_KEY_ESC       1
@@ -224,6 +235,12 @@ void tr_panel_fuzz_step(tr_wl_panel_t *p, uint64_t *rng);
 #define TR_KEY_9         10
 #define TR_KEY_0         11
 #define TR_KEY_BACKSPACE 14
+#define TR_KEY_TAB       15
+#define TR_KEY_SPACE     57
+#define TR_KEY_HOME      102
+#define TR_KEY_PAGEUP    104
+#define TR_KEY_END       107
+#define TR_KEY_PAGEDOWN  109
 #define TR_KEY_Q         16
 #define TR_KEY_R         19
 #define TR_KEY_ENTER     28

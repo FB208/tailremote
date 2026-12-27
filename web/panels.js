@@ -1,6 +1,6 @@
 import { api } from './api.js';
-import { displayModeControls, getDisplayModeVersion, resolveOfferMaxSize, sameOfferMaxSize, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
-import { localizeError, t } from './i18n.js';
+import { displayModeControls, getDisplayModeVersion, resolveOfferMaxSize, viewerMatchTarget, windowsDisplayModes } from './display-mode.js';
+import { localizeError, onLanguageChange, t } from './i18n.js';
 import { el, formatNetworkPath, renderStreamPanel, segmentedField } from './panel-stream.js';
 
 export { formatNetworkPath };
@@ -48,12 +48,13 @@ export function installPanels({
   getCurrent,
   save,
   streamMode,
-  codecName,
   selectDisplay,
   beginSelection,
   getSelectionGeneration,
   isSelectionCurrent,
   connect,
+  hdrChanged,
+  onHdrChange,
   load,
   refreshBadges,
   refreshHud,
@@ -62,7 +63,6 @@ export function installPanels({
   scheduleHide,
   clearHideTimer,
   onHostUpdate,
-  onCodecChange,
   showToast,
   restoreStageFocus,
 }) {
@@ -185,6 +185,7 @@ export function installPanels({
   document.addEventListener('pointerdown', (e) => {
     if (!panel.open) return;
     if (panel.contains(e.target) || toolbar.contains(e.target)) return;
+    if (panel.querySelector('details[open]')) return;
     closePanel();
   });
   document.addEventListener('keydown', (e) => {
@@ -347,8 +348,9 @@ export function installPanels({
         } else if (applied) {
           syncOpenDisplayPanel?.(updated);
         }
+        if (!applied) return onHdrChange();
         const connState = getCurrent()?.pc?.connectionState;
-        if (applied && (updated.reconnectRequired || !getCurrent()?.id || connState === 'failed' || connState === 'disconnected' || connState === 'closed')) return connect();
+        if (hdrChanged() || updated.reconnectRequired || !getCurrent()?.id || connState === 'failed' || connState === 'disconnected' || connState === 'closed') return connect();
       };
       if (hostData.platform === 'windows') {
         disposeModes = windowsDisplayModes(modeHost, getDisplay(), modeChanged, () => getCurrent()?.id);
@@ -471,10 +473,12 @@ export function installPanels({
     const displayChanged =
       resized ||
       (latestDisplay &&
-        (Boolean(latestDisplay.canRestore) !== Boolean(prevDisplay.canRestore) ||
+        (Boolean(latestDisplay.hdr) !== Boolean(prevDisplay.hdr) ||
+          Boolean(latestDisplay.canRestore) !== Boolean(prevDisplay.canRestore) ||
           Boolean(latestDisplay.isVirtual) !== Boolean(prevDisplay.isVirtual)));
     if (displayChanged) {
       setDisplay(latestDisplay);
+      onHdrChange();
       refreshBadges();
       if (!touchViewer && resized && getPrefs()) zoom.setViewMode(getPrefs().view);
     }
@@ -510,30 +514,26 @@ export function installPanels({
     content.append(filesBtn, folderBtn);
   };
 
-  function preference(key, value) {
-    const prefs = getPrefs();
-    if (prefs[key] === value) return;
-    prefs[key] = value;
-    if (key === 'codec') onCodecChange?.();
-    save();
-    refreshBadges();
-    connect();
-  }
-
-  function updateLiveStream(payload) {
+  function updateLiveStream(payload, onSuccess) {
     const session = getCurrent();
     streamUpdates = streamUpdates.then(async () => {
       if (getCurrent() !== session) return;
-      await applyLiveStream(payload);
+      await applyLiveStream(payload, onSuccess);
     });
   }
 
-  async function applyLiveStream(payload) {
+  async function applyLiveStream(payload, onSuccess) {
     const current = getCurrent();
     if (current?.id) {
       try {
-        await api('/api/sessions/' + encodeURIComponent(current.id) + '/stream', 'POST', payload);
-        return;
+        const sizeChanged = payload.updateMaxSize &&
+          ((current.offerMaxSize?.maxWidth ?? 0) !== payload.maxWidth ||
+           (current.offerMaxSize?.maxHeight ?? 0) !== payload.maxHeight);
+        const res = await api('/api/sessions/' + encodeURIComponent(current.id) + '/stream', 'POST', payload);
+        if (!sizeChanged || res?.maxSizeApplied === true) {
+          if (getCurrent() === current) onSuccess?.(current);
+          return;
+        }
       } catch {
       }
     }
@@ -550,16 +550,18 @@ export function installPanels({
     save();
     refreshBadges();
     syncDataSaverUi?.(currentPrefs.dataSaver);
-    const current = getCurrent();
+    if (hdrChanged()) return connect();
     const nextMaxSize = resolveOfferMaxSize(touchViewer, getDisplay(), currentPrefs.dataSaver);
-    if (current && !sameOfferMaxSize(current.offerMaxSize, nextMaxSize)) {
-      connect();
-      return;
-    }
     updateLiveStream({
       fps: mode.fps,
       updateBitrate: true,
       maxBitrateMbps: mode.maxBitrateMbps,
+      updateMaxSize: true,
+      maxWidth: nextMaxSize?.maxWidth ?? 0,
+      maxHeight: nextMaxSize?.maxHeight ?? 0,
+    }, (session) => {
+      session.offerMaxSize = nextMaxSize;
+      session.fps = mode.fps;
     });
   }
 
@@ -571,24 +573,176 @@ export function installPanels({
       touchViewer,
       input,
       getHost,
-      getDisplay,
       getPrefs,
       getSwapCtrlCmd,
       setSwapCtrlCmd,
       getCurrent,
       save,
-      codecName,
-      preference,
       setDataSaver,
       refreshHud,
       subscribeRtcStats,
       getLatestRtcStats,
       closePanel,
-      showToast,
     });
     syncDataSaverUi = streamPanel.syncDataSaverUi;
     disposeStream = streamPanel.dispose;
   };
 
   return { closePanel, openDisplayPanel, refreshUpdate, setDataSaver };
+}
+
+export function initConnectionAuth({ showConnection, getHost, load }) {
+  const authForm = $('authForm');
+  const connection = $('connection');
+  const syncAuthViewport = () => {
+    const vv = window.visualViewport;
+    if (!vv || connection.hidden || (authForm.hidden && $('unlockForm').hidden)) {
+      connection.style.removeProperty('--auth-lift');
+      return;
+    }
+    const card = connection.querySelector('.connectionCard').getBoundingClientRect();
+    const currentLift = parseFloat(connection.style.getPropertyValue('--auth-lift')) || 0;
+    const top = vv.offsetTop + Math.max(8, (vv.height - card.height) / 2);
+    const lift = top - card.top + currentLift;
+    connection.style.setProperty('--auth-lift', lift + 'px');
+  };
+  window.addEventListener('resize', syncAuthViewport);
+  window.visualViewport?.addEventListener('resize', syncAuthViewport);
+  window.visualViewport?.addEventListener('scroll', syncAuthViewport);
+  new MutationObserver(syncAuthViewport).observe(connection, {
+    attributes: true, attributeFilter: ['hidden'], subtree: true,
+  });
+  const authCells = [...authForm.querySelectorAll('.authCode input')];
+  let authPending = false;
+  let authComposing = false;
+  let legacyToken = '';
+  const authReady = () => authForm.classList.toggle('pending', authPending);
+  const canSubmitAuth = () => !authPending && (Boolean(legacyToken) || authCells.every(cell => cell.value));
+  const editAuth = () => {
+    legacyToken = '';
+    authForm.classList.remove('invalid');
+    $('authError').hidden = true;
+    for (const cell of authCells) cell.removeAttribute('aria-invalid');
+  };
+  const fillAuth = (text, index) => {
+    editAuth();
+    const raw = text.trim();
+    if (/^[a-f0-9]{7,}$/i.test(raw)) legacyToken = raw;
+    const code = raw.replace(/[\s-]/g, '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (code.length >= 6) index = 0;
+    const chars = code.slice(0, 6 - index);
+    for (let i = 0; i < chars.length; i++) authCells[index + i].value = chars[i];
+    if (!chars.length) authCells[index].value = '';
+    authCells[Math.min(index + chars.length, 5)].focus();
+    authReady();
+    if (canSubmitAuth()) authForm.requestSubmit();
+  };
+  authCells.forEach((cell, index) => {
+    cell.onfocus = () => cell.select();
+    cell.addEventListener('compositionstart', () => { authComposing = true; });
+    cell.addEventListener('compositionend', () => { authComposing = false; fillAuth(cell.value, index); });
+    cell.oninput = event => {
+      if (!authComposing && !event.isComposing) fillAuth(event.data || cell.value, index);
+    };
+    cell.onpaste = event => {
+      event.preventDefault();
+      fillAuth(event.clipboardData.getData('text'), index);
+    };
+    cell.onkeydown = event => {
+      if (authComposing || event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Backspace') {
+        event.preventDefault();
+        editAuth();
+        const target = cell.value ? index : Math.max(index - 1, 0);
+        authCells[target].value = '';
+        authCells[target].focus();
+        authReady();
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault();
+        authCells[Math.max(0, Math.min(5, index + (event.key === 'ArrowLeft' ? -1 : 1)))].focus();
+      }
+    };
+  });
+  const showAuth = (invalid = false) => {
+    showConnection(t('conn.authPlaceholder'));
+    authForm.reset();
+    legacyToken = '';
+    authForm.hidden = false;
+    $('authError').textContent = '';
+    $('authError').hidden = true;
+    authForm.classList.toggle('invalid', Boolean(invalid));
+    for (const cell of authCells) cell.setAttribute('aria-invalid', String(Boolean(invalid)));
+    authReady();
+    setTimeout(() => authCells[0].focus(), 0);
+  };
+  onLanguageChange(() => {
+    if (!authForm.hidden) $('connectionTitle').textContent = t('conn.authPlaceholder');
+    if (!$('unlockForm').hidden) $('connectionTitle').textContent = t('unlock.title');
+  });
+  authForm.onsubmit = async (event) => {
+    event.preventDefault();
+    if (authPending || (!legacyToken && !authCells.every(cell => cell.value))) return;
+    const token = legacyToken || authCells.map(cell => cell.value).join('');
+    authPending = true;
+    authReady();
+    try {
+      await api('/api/auth', 'POST', { token });
+      authForm.reset();
+      legacyToken = '';
+      showConnection(t('conn.connecting'));
+      await load();
+    } catch {
+      showAuth(true);
+    } finally {
+      authPending = false;
+      authReady();
+    }
+  };
+
+  const unlockForm = $('unlockForm');
+  const unlockInput = $('unlockInput');
+  const showLocked = (canUnlock = getHost()?.canUnlock) => {
+    if (!canUnlock) { showConnection(t('conn.sessionLocked'), true); return; }
+    showConnection(t('unlock.title'));
+    unlockForm.classList.remove('invalid');
+    unlockInput.removeAttribute('aria-invalid');
+    $('unlockError').hidden = true;
+    $('unlockSubmit').disabled = false;
+    unlockForm.hidden = false;
+    setTimeout(() => unlockInput.focus(), 0);
+  };
+  unlockInput.oninput = () => {
+    unlockForm.classList.remove('invalid');
+    unlockInput.removeAttribute('aria-invalid');
+    $('unlockError').hidden = true;
+  };
+  unlockForm.onsubmit = async event => {
+    event.preventDefault();
+    if ($('unlockSubmit').disabled) return;
+    const password = unlockInput.value;
+    unlockInput.value = '';
+    if (!password) return;
+    $('unlockSubmit').disabled = true;
+    $('unlockError').hidden = true;
+    try {
+      await api('/api/unlock', 'POST', { password });
+      showConnection(t('conn.connecting'));
+      await load();
+    } catch (error) {
+      if (error.authRequired) showAuth(true);
+      else {
+        unlockForm.classList.remove('invalid');
+        void unlockForm.offsetWidth;
+        unlockForm.classList.add('invalid');
+        unlockInput.setAttribute('aria-invalid', 'true');
+        const showMsg = error.status === 429 || error.code === 'unlock-rate-limited';
+        $('unlockError').textContent = showMsg ? error.message : '';
+        $('unlockError').hidden = !showMsg;
+        unlockInput.focus();
+      }
+    } finally {
+      $('unlockSubmit').disabled = false;
+    }
+  };
+  return { showAuth, showLocked };
 }

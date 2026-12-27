@@ -1,10 +1,12 @@
 #include "tr_host_internal.h"
 #include "transfer_pacer.h"
+#include "capture/tr_cursor_hash.h"
 
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static uint16_t read_le16(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
@@ -27,10 +29,7 @@ static void on_encoded_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
     if (!s || !s->rtc || !pkt || !pkt->data || pkt->size == 0) return;
     if (s->enc && tr_encoder_codec(s->enc) != s->codec) return;
 
-    if (s->first_video_pts_us == 0) s->first_video_pts_us = pkt->pts_us;
-    int64_t delta_us = pkt->pts_us - s->first_video_pts_us;
-    if (delta_us < 0) delta_us = 0;
-    uint32_t rtp_ts = (uint32_t)(((uint64_t)delta_us * 90ULL) / 1000ULL);
+    uint32_t rtp_ts = (uint32_t)(((uint64_t)pkt->pts_us * 90ULL) / 1000ULL);
 
     tailrtc_video_frame_t vf;
     memset(&vf, 0, sizeof(vf));
@@ -46,12 +45,31 @@ static void on_encoded_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
     s->total_encode_sec += pkt->encode_ms / 1000.0;
 }
 
+void tr_host_media_cursor_shape(tr_session_t *s, uint8_t shape) {
+    if (!s || !s->rtc || shape >= TR_CURSOR_SHAPE_COUNT ||
+        (s->cursor_shape_sent && s->cursor_shape == shape)) return;
+    const char *name = tr_cursor_shape_name(shape);
+    size_t len = strlen(name);
+    uint8_t frame[32] = {0x11u, (uint8_t)len};
+    memcpy(frame + 2, name, len);
+    if (tailrtc_send_datachannel_binary(s->rtc, frame, len + 2) == 0) {
+        s->cursor_shape_sent = true;
+        s->cursor_shape = shape;
+    }
+}
+
 static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || !frame || frame->width == 0 || frame->height == 0) return;
-    if (!atomic_load(&s->connected) || atomic_load(&s->tearing_down)) return;
+    if (atomic_load(&s->tearing_down) || atomic_load(&s->startup_failed)) return;
 
     pthread_mutex_lock(&s->media_mu);
+    if (frame->source_cap != s->cap || !s->cap || atomic_load(&s->tearing_down) ||
+        (frame->hdr && !s->hdr_requested)) {
+        pthread_mutex_unlock(&s->media_mu);
+        return;
+    }
+    if (frame->has_cursor_shape) tr_host_media_cursor_shape(s, frame->cursor_shape);
     bool congested = false;
     bool bitrate_updated = false;
     if (atomic_exchange_explicit(&s->pending_bitrate_dirty, false, memory_order_acquire)) {
@@ -74,7 +92,7 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
                         &s->capture_limits, s->max_capture_width, s->max_capture_height,
                         &enc_w, &enc_h);
 
-    if (!s->enc || s->frame_width != enc_w || s->frame_height != enc_h || s->enc_fps != cur_fps) {
+    if (!s->enc || s->frame_width != enc_w || s->frame_height != enc_h || s->enc_fps != cur_fps || s->hdr != (s->hdr_requested && frame->hdr)) {
         if (s->enc) {
             tr_encoder_destroy(s->enc);
             s->enc = NULL;
@@ -82,6 +100,7 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
         tr_encoder_cfg_t ecfg;
         memset(&ecfg, 0, sizeof(ecfg));
         ecfg.codec = s->codec;
+        ecfg.hdr = s->hdr_requested && frame->hdr;
         ecfg.width = enc_w;
         ecfg.height = enc_h;
         ecfg.fps = (uint32_t)cur_fps;
@@ -91,14 +110,20 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
         ecfg.preferred_render_idx = s->cap ? tr_capture_get_drm_render_idx(s->cap) : 0;
 
         s->enc = tr_encoder_create(&ecfg, on_encoded_packet, s);
+        if (!s->enc && ecfg.hdr) {
+            s->hdr_requested = false;
+            if (s->cap) tr_capture_set_hdr(s->cap, false);
+        }
         if (!s->enc) {
             snprintf(s->last_error, sizeof(s->last_error), "Video encoder initialization failed");
+            if (!ecfg.hdr) atomic_store(&s->startup_failed, true);
             pthread_mutex_unlock(&s->media_mu);
             if (congested) {
                 tailhttp_pacer_note_congestion();
             }
             return;
         }
+        s->hdr = ecfg.hdr;
         s->frame_width = enc_w;
         s->frame_height = enc_h;
         s->enc_fps = cur_fps;
@@ -109,6 +134,10 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
         tr_encoder_set_bitrate(s->enc, s->target_bitrate_bps);
     }
 
+    if (!atomic_load(&s->connected)) {
+        pthread_mutex_unlock(&s->media_mu);
+        return;
+    }
     bool idr = atomic_exchange(&s->force_idr, false);
     int enc_rc = tr_encoder_encode(s->enc, frame, idr);
     const char *cur_backend = tr_encoder_backend_name(s->enc);
@@ -129,6 +158,10 @@ static void on_capture_frame(const tr_frame_t *frame, void *userdata) {
             atomic_store(&s->capture_dmabuf, false);
             tr_capture_disable_dmabuf(s->cap);
         } else {
+            if (s->hdr && s->cap) {
+                s->hdr_requested = false;
+                tr_capture_set_hdr(s->cap, false);
+            }
             snprintf(s->last_error, sizeof(s->last_error), "Frame encode error");
         }
     } else {
@@ -145,17 +178,35 @@ static void on_audio_packet(const uint8_t *opus_data, size_t opus_len,
                             int64_t pts_us, void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || !s->rtc || !opus_data || opus_len == 0) return;
-    if (s->first_audio_pts_us == 0) s->first_audio_pts_us = pts_us;
-    int64_t delta_us = pts_us - s->first_audio_pts_us;
-    if (delta_us < 0) delta_us = 0;
-    uint32_t rtp_ts = (uint32_t)(((uint64_t)delta_us * 48ULL) / 1000ULL);
+    uint32_t rtp_ts = (uint32_t)(((uint64_t)pts_us * 48ULL) / 1000ULL);
     tailrtc_send_audio_packet(s->rtc, opus_data, opus_len, rtp_ts);
+}
+
+static bool clipboard_event(void *ctx, const uint8_t *frame, size_t len, uint64_t revision) {
+    tr_host_t *host = ctx;
+    bool active = false;
+    pthread_mutex_lock(&host->mu);
+    for (int i = 0; i < TR_MAX_SESSIONS; i++) {
+        tr_session_t *s = host->sessions[i];
+        if (!s || !s->clipboard_ready || !atomic_load(&s->connected) ||
+            atomic_load(&s->tearing_down)) continue;
+        active = true;
+        if (frame && s->rtc && s->clipboard_revision != revision &&
+            tailrtc_send_datachannel_binary(s->rtc, frame, len) >= 0)
+            s->clipboard_revision = revision;
+    }
+    pthread_mutex_unlock(&host->mu);
+    return active;
 }
 
 static void on_rtc_connected(void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s || atomic_load(&s->tearing_down)) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    tailrtc_set_media_clock(s->rtc, (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec);
     atomic_store(&s->connected, true);
+    tr_transfer_monitor_clipboard(s->host->transfer, clipboard_event, s->host);
     atomic_store(&s->disconnected_ms, 0);
     atomic_store(&s->force_idr, true);
     pthread_mutex_lock(&s->media_mu);
@@ -186,6 +237,7 @@ static void on_rtc_disconnected(void *userdata) {
     pthread_mutex_unlock(&s->media_mu);
     if (atomic_load(&s->tearing_down)) return;
     tr_input_t *in = s->input ? s->input : (s->host ? s->host->input : NULL);
+    tr_stylus_uinput_close(&s->stylus, in);
     if (in) {
         tr_input_release_all(in);
     }
@@ -198,7 +250,10 @@ static void on_rtc_disconnected(void *userdata) {
 static void on_rtc_request_keyframe(void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s) return;
+    pthread_mutex_lock(&s->media_mu);
     atomic_store(&s->force_idr, true);
+    if (s->cap) tr_capture_request_settle(s->cap);
+    pthread_mutex_unlock(&s->media_mu);
 }
 
 static void on_rtc_target_bitrate(void *userdata, uint32_t bitrate_bps) {
@@ -211,8 +266,17 @@ static void on_rtc_target_bitrate(void *userdata, uint32_t bitrate_bps) {
 void tr_host_media_on_datachannel_open(tr_session_t *s, const char *label) {
     if (!s || !s->rtc || !label) return;
     if (strcmp(label, "input") == 0) {
+        pthread_mutex_lock(&s->host->mu);
+        s->clipboard_ready = true;
+        s->clipboard_revision = 0;
+        pthread_mutex_unlock(&s->host->mu);
+        tr_transfer_monitor_clipboard(s->host->transfer, clipboard_event, s->host);
         const uint8_t msg[2] = { 0x10u, 0u };
         tailrtc_send_datachannel_binary(s->rtc, msg, sizeof(msg));
+        pthread_mutex_lock(&s->media_mu);
+        s->cursor_shape_sent = false;
+        if (s->cap) tr_capture_request_settle(s->cap);
+        pthread_mutex_unlock(&s->media_mu);
         if (atomic_load(&s->codec_mismatch)) {
             static const char k_reneg[] = "display-configuration-changed";
             pthread_mutex_lock(&s->media_mu);
@@ -241,6 +305,7 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
             return;
         }
         s->last_pointer_seq = seq;
+        if (!tr_stylus_uinput_leave_proximity(&s->stylus, in, true)) return;
         double nx = (double)read_le16(data + 2) / 65535.0;
         double ny = (double)read_le16(data + 4) / 65535.0;
         tr_input_mouse_move(in, nx, ny);
@@ -251,12 +316,15 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
         double nx = (double)read_le16(data + 3) / 65535.0;
         double ny = (double)read_le16(data + 5) / 65535.0;
         s->last_pointer_seq = read_le32(data + 7);
+        tr_stylus_uinput_leave_proximity(&s->stylus, in, false);
         tr_input_mouse_move(in, nx, ny);
         tr_input_mouse_button(in, button, op == 0x02);
+        if (op == 0x03 && button == 0) tr_host_focus_request(s);
         return;
     }
     if (op == 0x04 && len == 15 && in) {
         uint8_t flags = data[2];
+        tr_stylus_uinput_leave_proximity(&s->stylus, in, false);
         if (flags & 0x02) {
             double nx = (double)read_le16(data + 3) / 65535.0;
             double ny = (double)read_le16(data + 5) / 65535.0;
@@ -300,6 +368,7 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
     if (op == 0x08 && len == 11 && in) {
         uint8_t phase_raw = data[1];
         if (phase_raw > 2) return;
+        tr_stylus_uinput_leave_proximity(&s->stylus, in, false);
         tr_magnify_phase_t phase = (phase_raw == 0) ? TR_MAGNIFY_BEGIN
                                  : (phase_raw == 1) ? TR_MAGNIFY_CHANGE
                                                     : TR_MAGNIFY_END;
@@ -311,12 +380,15 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
         tr_input_magnify(in, phase, has_pos, nx, ny, amount);
         return;
     }
+    if (op == 0x09 && len == 20) {
+        bool pen_up = false;
+        tr_stylus_uinput_handle(&s->stylus, data, len, in, &pen_up);
+        if (pen_up) tr_host_focus_request(s);
+        return;
+    }
 
     if (len == 16 && memcmp(data, "request-keyframe", 16) == 0) {
-        atomic_store(&s->force_idr, true);
-        pthread_mutex_lock(&s->media_mu);
-        if (s->cap) tr_capture_request_settle(s->cap);
-        pthread_mutex_unlock(&s->media_mu);
+        on_rtc_request_keyframe(s);
         return;
     }
     if (len == 11 && memcmp(data, "video-ready", 11) == 0) {
@@ -348,7 +420,10 @@ tailrtc_t *tr_host_create_rtc(tr_session_t *s) {
 
 tr_capture_t *tr_host_create_capture(tr_session_t *s) {
     tr_capture_t *new_cap = tr_capture_create(s->display_id, s->fps, on_capture_frame, s);
-    if (new_cap) tr_capture_set_show_cursor(new_cap, s->show_cursor);
+    if (new_cap) {
+        tr_capture_set_show_cursor(new_cap, s->show_cursor);
+        tr_capture_set_hdr(new_cap, s->hdr_requested);
+    }
     return new_cap;
 }
 
@@ -361,6 +436,11 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
     if (!s) return;
     atomic_store(&s->tearing_down, true);
     atomic_store(&s->connected, false);
+    tr_host_focus_stop(s);
+    if (s->startup_started) pthread_join(s->startup_thread, NULL);
+    pthread_mutex_lock(&s->media_mu);
+    while (s->captures_draining > 0) pthread_cond_wait(&s->capture_idle, &s->media_mu);
+    pthread_mutex_unlock(&s->media_mu);
     if (s->audio) {
         tr_audio_stop(s->audio);
         tr_audio_destroy(s->audio);
@@ -381,6 +461,8 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
         tailrtc_destroy(s->rtc);
         s->rtc = NULL;
     }
+    tr_stylus_uinput_destroy(&s->stylus, s->input ? s->input : (s->host ? s->host->input : NULL));
+    tr_host_focus_destroy(s);
     if (s->input) {
         tr_input_destroy(s->input);
         s->input = NULL;
@@ -394,6 +476,7 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
         s->enc = NULL;
     }
     pthread_mutex_unlock(&s->media_mu);
+    pthread_cond_destroy(&s->capture_idle);
     pthread_mutex_destroy(&s->media_mu);
     free(s);
 }

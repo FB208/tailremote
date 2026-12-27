@@ -223,16 +223,117 @@ static bool is_trusted_pkg_url(const char *url) {
            strncmp(url, kAgPrefix, sizeof(kAgPrefix) - 1) == 0;
 }
 
-const char *tr_update_platform_key(void) {
-    if (access("/var/lib/dpkg/status", R_OK) == 0 &&
-        access("/var/lib/pacman/local", F_OK) != 0) {
+static bool is_deb_platform(const char *platform_key) {
+    return platform_key &&
+           (strcmp(platform_key, "linux-deb-amd64") == 0 ||
+            strcmp(platform_key, "linux-deb-arm64") == 0);
+}
+
+static bool is_arch_platform(const char *platform_key) {
+    return platform_key && strcmp(platform_key, "linux-arch-x86_64") == 0;
+}
+
+static bool is_supported_platform(const char *platform_key) {
+    return is_deb_platform(platform_key) || is_arch_platform(platform_key);
+}
+
+const char *tr_update_platform_key_at(const char *root_dir) {
+    const char *prefix = (root_dir && root_dir[0]) ? root_dir : "";
+    char dpkg_path[512];
+    char pacman_path[512];
+    int dn = snprintf(dpkg_path, sizeof(dpkg_path), "%s/var/lib/dpkg/status", prefix);
+    int pn = snprintf(pacman_path, sizeof(pacman_path), "%s/var/lib/pacman/local", prefix);
+    if (dn <= 0 || (size_t)dn >= sizeof(dpkg_path) ||
+        pn <= 0 || (size_t)pn >= sizeof(pacman_path)) {
+        return NULL;
+    }
+
+    bool has_dpkg = (access(dpkg_path, R_OK) == 0);
+    bool has_pacman = (access(pacman_path, F_OK) == 0);
+    if (has_dpkg && !has_pacman) {
 #if defined(__aarch64__) || defined(__arm64__)
         return "linux-deb-arm64";
-#else
+#elif defined(__x86_64__) || defined(__amd64__)
         return "linux-deb-amd64";
+#else
+        return NULL;
 #endif
     }
-    return "linux-arch-x86_64";
+    if (has_pacman) {
+#if defined(__x86_64__) || defined(__amd64__)
+        return "linux-arch-x86_64";
+#else
+        return NULL;
+#endif
+    }
+    return NULL;
+}
+
+const char *tr_update_platform_key(void) {
+    return tr_update_platform_key_at(NULL);
+}
+
+static bool has_lang(const char *norm, const char *code) {
+    size_t n = strlen(code);
+    return strncmp(norm, code, n) == 0 && (norm[n] == '\0' || norm[n] == '-');
+}
+
+static bool has_subtag(const char *norm, const char *tag) {
+    size_t n = strlen(tag);
+    const char *p = norm;
+    while ((p = strchr(p, '-')) != NULL) {
+        p++;
+        if (strncmp(p, tag, n) == 0 && (p[n] == '\0' || p[n] == '-')) return true;
+    }
+    return false;
+}
+
+static const char *detect_notes_locale(void) {
+    static const char *const k_vars[] = { "LC_ALL", "LC_MESSAGES", "LANG" };
+    for (size_t i = 0; i < sizeof(k_vars) / sizeof(k_vars[0]); ++i) {
+        const char *raw = getenv(k_vars[i]);
+        if (!raw || !raw[0]) continue;
+
+        char norm[32];
+        size_t len = 0;
+        for (const char *p = raw; *p && *p != '.' && *p != '@' && len + 1 < sizeof(norm); ++p) {
+            unsigned char c = (unsigned char)*p;
+            norm[len++] = (c == '_') ? '-' : (char)tolower(c);
+        }
+        norm[len] = '\0';
+        if (len == 0 || strcmp(norm, "c") == 0 || strcmp(norm, "posix") == 0) continue;
+
+        if (has_lang(norm, "zh")) {
+            if (has_subtag(norm, "tw") || has_subtag(norm, "hk") ||
+                has_subtag(norm, "mo") || has_subtag(norm, "hant")) {
+                return "zh-Hant";
+            }
+            return "zh-Hans";
+        }
+        if (has_lang(norm, "ja")) return "ja";
+        if (has_lang(norm, "ko")) return "ko";
+        if (has_lang(norm, "de")) return "de";
+        if (has_lang(norm, "fr")) return "fr";
+        if (has_lang(norm, "es")) return "es";
+        if (has_lang(norm, "pt")) return "pt";
+        return "en";
+    }
+    return "en";
+}
+
+static const char *select_localized_notes(const tr_jv_t *root) {
+    const tr_jv_t *i18n = tr_jv_get(root, "notesI18n");
+    if (tr_jv_is_obj(i18n)) {
+        const char *locale = detect_notes_locale();
+        const char *localized = tr_jv_str(tr_jv_get(i18n, locale), NULL);
+        if (localized && localized[0]) return localized;
+        if (strcmp(locale, "en") != 0) {
+            const char *en = tr_jv_str(tr_jv_get(i18n, "en"), NULL);
+            if (en && en[0]) return en;
+        }
+    }
+    const char *notes = tr_jv_str(tr_jv_get(root, "notes"), NULL);
+    return (notes && notes[0]) ? notes : NULL;
 }
 
 bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
@@ -246,8 +347,6 @@ bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
     }
     if (!json || json_len == 0) return false;
 
-    const char *plat_key = (platform_key && platform_key[0]) ? platform_key : tr_update_platform_key();
-
     tr_jv_t *root = tr_json_parse(json, json_len);
     if (!root || !tr_jv_is_obj(root)) {
         tr_json_free(root);
@@ -255,8 +354,8 @@ bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
     }
 
     const tr_jv_t *platforms = tr_jv_get(root, "platforms");
-    const tr_jv_t *linux_plat = tr_jv_is_obj(platforms)
-                                    ? tr_jv_get(platforms, plat_key)
+    const tr_jv_t *linux_plat = (tr_jv_is_obj(platforms) && is_supported_platform(platform_key))
+                                    ? tr_jv_get(platforms, platform_key)
                                     : NULL;
 
     const char *raw_ver = NULL;
@@ -279,8 +378,8 @@ bool tr_update_parse_manifest_for_platform(const char *json, size_t json_len,
     snprintf(out->latest, sizeof(out->latest), "%s", norm_ver);
     out->available = current_version && tr_update_semver_is_newer(norm_ver, current_version);
 
-    const char *notes = tr_jv_str(tr_jv_get(root, "notes"), NULL);
-    if (notes && notes[0]) {
+    const char *notes = select_localized_notes(root);
+    if (notes) {
         snprintf(out->notes, sizeof(out->notes), "%s", notes);
     }
 
@@ -327,14 +426,18 @@ bool tr_update_format_command_for_platform(const char *latest_version, const cha
     if (!out || cap == 0) return false;
     out[0] = '\0';
 
+    if (!is_supported_platform(platform_key)) {
+        return false;
+    }
+
     tr_semver_t parsed;
     char norm_ver[64];
     if (!latest_version || !parse_semver_strict(latest_version, &parsed, norm_ver, sizeof(norm_ver))) {
         return false;
     }
 
-    const char *plat = (platform_key && platform_key[0]) ? platform_key : tr_update_platform_key();
-    bool is_deb = strcmp(plat, "linux-deb-amd64") == 0 || strcmp(plat, "linux-deb-arm64") == 0;
+    const char *plat = platform_key;
+    bool is_deb = is_deb_platform(plat);
 
     char url_buf[320];
     if (pkg_url && is_trusted_pkg_url(pkg_url)) {
@@ -428,10 +531,11 @@ bool tr_update_build_terminal_argv(const char *term, const char *cmd, const char
     return true;
 }
 
-bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url,
-                               const char *sha256) {
+bool tr_update_launch_terminal_for_platform(const char *latest_version, const char *pkg_url,
+                                            const char *sha256, const char *platform_key) {
     char cmd[1024];
-    if (!tr_update_format_command(latest_version, pkg_url, sha256, cmd, sizeof(cmd))) {
+    if (!tr_update_format_command_for_platform(latest_version, pkg_url, sha256, platform_key,
+                                               cmd, sizeof(cmd))) {
         return false;
     }
     char script[1152];
@@ -463,6 +567,12 @@ bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url,
         }
     }
     return false;
+}
+
+bool tr_update_launch_terminal(const char *latest_version, const char *pkg_url,
+                               const char *sha256) {
+    return tr_update_launch_terminal_for_platform(latest_version, pkg_url, sha256,
+                                                  tr_update_platform_key());
 }
 
 // 通过 curl 拉取指定 JSON 地址内容，支持外部取消标志
@@ -574,4 +684,15 @@ bool tr_update_fetch(const char *current_version, const atomic_bool *stop_flag,
     bool ok = tr_update_parse_manifest(body, body_len, current_version, out);
     free(body);
     return ok;
+}
+
+bool tr_update_refresh_if_stale(const char *current_version, const atomic_bool *stop_flag,
+                                 tr_update_info_t *cached, uint64_t *last_checked_ms,
+                                 uint64_t now_ms, uint64_t min_interval_ms) {
+    if (*last_checked_ms && now_ms - *last_checked_ms < min_interval_ms) return true;
+    *last_checked_ms = now_ms;
+    tr_update_info_t latest;
+    if (!tr_update_fetch(current_version, stop_flag, &latest)) return false;
+    *cached = latest;
+    return true;
 }

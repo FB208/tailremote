@@ -205,9 +205,6 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
                     }
                 }
                 int clip_rc = tr_clipboard_write("text/uri-list", (const uint8_t *)uris, uri_len);
-                if (clip_rc == 0) {
-                    tr_transfer_note_clipboard_write(host->transfer, "text/uri-list", (const uint8_t *)uris, uri_len);
-                }
                 free(uris);
                 free(paths);
                 tr_json_free(body);
@@ -249,9 +246,6 @@ void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tail
             }
 
             int clip_rc = tr_clipboard_write("text/uri-list", (const uint8_t *)uris, uri_len);
-            if (clip_rc == 0) {
-                tr_transfer_note_clipboard_write(host->transfer, "text/uri-list", (const uint8_t *)uris, uri_len);
-            }
             free(uris);
             free(paths);
             if (clip_rc != 0) {

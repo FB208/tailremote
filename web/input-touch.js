@@ -5,11 +5,8 @@ const clamp = (n) => Math.max(0, Math.min(1, n));
 
 export function mouseGain(frameWidth, speedPxPerMs) {
   if (!Number.isFinite(frameWidth) || !Number.isFinite(speedPxPerMs)) return 1;
-  const zoomT = clamp((frameWidth - 400) / 800);
-  const base = 1 + 0.5 * zoomT;
-  const accel = 1.0 - 0.2 * zoomT;
-  const t = clamp((speedPxPerMs - 0.14) / 0.96);
-  return base + accel * t * t * (3 - 2 * t);
+  const t = clamp((speedPxPerMs - 0.35) / 1.15);
+  return 1 + 0.6 * t * t * (3 - 2 * t);
 }
 
 export function installTouchInput({
@@ -35,6 +32,9 @@ export function installTouchInput({
   releaseLatchedCodes,
   onBeforePaste,
   onRemoteClipboardAction,
+  onHardwareKey,
+  onProxyBlur,
+  isCapturingPaste,
 }) {
   const { latched } = state;
   const mouseDock = document.getElementById('mouseDock');
@@ -46,7 +46,16 @@ export function installTouchInput({
   if (touchViewer && mouseDock) {
     window.addEventListener('resize', invalidateDockRect, { passive: true });
     window.visualViewport?.addEventListener('resize', invalidateDockRect, { passive: true });
-    new MutationObserver(invalidateDockRect).observe(mouseDock, { attributes: true, attributeFilter: ['hidden', 'aria-hidden'] });
+    let dockHidden = mouseDock.hidden || mouseDock.classList.contains('dock-hidden');
+    new MutationObserver(() => {
+      const hidden = mouseDock.hidden || mouseDock.classList.contains('dock-hidden');
+      if (hidden !== dockHidden) {
+        dockHidden = hidden;
+        invalidateDockRect();
+      }
+    }).observe(mouseDock, { attributes: true, attributeFilter: ['hidden', 'class'] });
+    mouseDock.addEventListener('transitionend', invalidateDockRect, { passive: true });
+    new ResizeObserver(invalidateDockRect).observe(mouseDock);
   }
   if (statsHud) {
     window.addEventListener('resize', invalidateHudRect, { passive: true });
@@ -197,12 +206,17 @@ export function installTouchInput({
       const sx = frame.left + frame.width * state.pos.x;
       const sy = frame.top + frame.height * state.pos.y;
       const margin = Math.min(32, viewport.width * 0.12, viewport.height * 0.12);
+      let bottom = viewport.bottom - margin;
+      if (mouseDock && !mouseDock.hidden && !mouseDock.classList.contains('dock-hidden')) {
+        if (!dockRect) dockRect = mouseDock.getBoundingClientRect();
+        if (dockRect.height > 0) bottom = Math.max(viewport.top + margin, Math.min(bottom, dockRect.top - 28));
+      }
       let panX = 0,
         panY = 0;
       if (sx < viewport.left + margin) panX = viewport.left + margin - sx;
       else if (sx > viewport.right - margin) panX = viewport.right - margin - sx;
       if (sy < viewport.top + margin) panY = viewport.top + margin - sy;
-      else if (sy > viewport.bottom - margin) panY = viewport.bottom - margin - sy;
+      else if (sy > bottom) panY = bottom - sy;
       if (panX || panY) zoom.panBy(panX, panY);
     }
     renderCursor();
@@ -537,7 +551,7 @@ export function installTouchInput({
             clearPendingTap();
             pointer('move', 0, modifiers());
             pointer('down', 0, modifiers());
-            try { navigator.vibrate?.(10); } catch {}
+            try { navigator.vibrate?.(4); } catch {}
           }, 380);
         }
       } else {
@@ -721,6 +735,7 @@ export function installTouchInput({
 
   const softKb = installSoftKeyboard({
     stage,
+    touchViewer,
     softKeyboard,
     latched,
     modifiers,
@@ -735,6 +750,9 @@ export function installTouchInput({
     releaseLatchedCodes,
     onBeforePaste,
     onRemoteClipboardAction,
+    onHardwareKey,
+    onProxyBlur,
+    isCapturingPaste,
   });
 
   return {

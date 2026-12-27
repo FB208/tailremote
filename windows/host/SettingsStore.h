@@ -12,8 +12,13 @@ inline constexpr const wchar_t* kLocalKeyHeaderW = L"X-TailRemote-Local";
 inline constexpr size_t kLocalKeyBytes = 32;
 inline constexpr size_t kLocalKeyHexLen = kLocalKeyBytes * 2;
 
+bool isValidDeviceId(std::string_view id);
+std::string loadOrCreateDeviceId();
+
 // Thread-safe read of %LOCALAPPDATA%\TailRemote\settings.json (returns {} on missing/corrupt).
 JsonDoc read();
+bool preserveServiceUser();
+bool restoreServiceUserAccess();
 
 // Thread-safe atomic read-modify-write of %LOCALAPPDATA%\TailRemote\settings.json.
 // Holds a process-wide mutex across read -> mutate -> atomic temp-file replace.

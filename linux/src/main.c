@@ -1,3 +1,4 @@
+#include "cli/tr_cli.h"
 #include "tr_capture.h"
 #include "tr_encoder.h"
 #include "host/tr_host.h"
@@ -64,26 +65,38 @@ static void print_help(void) {
     printf(
         "TailRemote %s (Linux / Omarchy native host)\n\n"
         "Usage:\n"
-        "  tailremote                  Open the native Wayland Hub UI (or 'up' when headless)\n"
-        "  tailremote panel [options]  Open the native Wayland / Omarchy Hub UI\n"
-        "  tailremote up [options]     Start the TailRemote host server\n"
-        "  tailremote status           Show Tailscale, display, encoder, and Omarchy status\n"
-        "  tailremote --version, -v    Print version\n"
-        "  tailremote --help, -h       Show this help\n\n"
+        "  tailremote                         Open the native Wayland Hub UI (or 'up' when headless)\n"
+        "  tailremote start                   Start tailremote-host.service and wait until ready\n"
+        "  tailremote stop                    Stop the running TailRemote host\n"
+        "  tailremote status                  Show host status, URL, displays, and diagnostics\n"
+        "  tailremote direct on [--port N]    Enable Direct Network (LAN / VPN) listener\n"
+        "  tailremote direct off              Disable Direct Network listener\n"
+        "  tailremote direct rotate-token     Generate a new Direct Network access token\n"
+        "  tailremote direct port <N>         Set Direct Network listener port\n"
+        "  tailremote direct status           Show Direct Network status and share URLs\n"
+        "  tailremote direct token            Print the Direct Network access token\n"
+        "  tailremote update [--check]        Check for updates and install if available\n"
+        "  tailremote wake <peer|mac> [--broadcast <ip>]\n"
+        "                                     Send Wake-on-LAN packet to an offline peer or MAC\n"
+        "  tailremote panel [options]         Open the native Wayland / Omarchy Hub UI\n"
+        "  tailremote up [options]            Run the TailRemote host server in the foreground\n"
+        "  tailremote --version, -v           Print version\n"
+        "  tailremote --help, -h              Show this help\n\n"
         "Options for 'panel':\n"
-        "  --port <N>                  Local host HTTP port to query (default: 7442)\n"
-        "  --theme <colors.toml>       Override Omarchy theme palette file\n"
-        "  --render-preview <out.png>  Render headless 2x HiDPI PNG screenshot and exit\n"
-        "  --scale <1..4>              Scale factor for --render-preview (default: 2)\n\n"
+        "  --port <N>                         Local host HTTP port to query (default: 7442)\n"
+        "  --theme <colors.toml>              Override Omarchy theme palette file\n"
+        "  --render-preview <out.png>         Render headless 2x HiDPI PNG screenshot and exit\n"
+        "  --scale <1..4>                     Scale factor for --render-preview (default: 2)\n\n"
         "Options for 'up':\n"
-        "  --port <N>                  Local HTTP listen port (default: 7442)\n"
-        "  --https-port <N>            Tailscale Serve HTTPS port (default: 7443)\n"
-        "  --web-dir <DIR>             Path to web/ static assets\n"
-        "  --headless                  Create a headless Hyprland output if no display exists\n"
-        "  --direct                    Direct Network mode (0.0.0.0 + session token auth)\n"
-        "  --token <TOKEN>             Custom token for --direct mode\n"
-        "  --no-serve                  Do not run 'tailscale serve --bg'\n"
-        "  --allow-local               Allow WebRTC offers from 127.0.0.1 (testing)\n",
+        "  --port <N>                         Local HTTP listen port (default: 7442)\n"
+        "  --https-port <N>                   Tailscale Serve HTTPS port (default: 7443)\n"
+        "  --web-dir <DIR>                    Path to web/ static assets\n"
+        "  --headless                         Create a headless Hyprland output if no display exists\n"
+        "  --direct                           Direct Network mode (0.0.0.0 + session token auth)\n"
+        "  --token <TOKEN>                    Custom token for --direct mode\n"
+        "  --no-serve                         Do not run 'tailscale serve --bg'\n"
+        "  --allow-local                      Allow WebRTC offers from 127.0.0.1 (testing)\n\n"
+        "Troubleshooting & agent guide: https://tailremote.com/SKILL.md\n",
         TAILREMOTE_VERSION);
 }
 
@@ -663,12 +676,27 @@ int main(int argc, char **argv) {
         printf("tailremote %s (%s)\n", TAILREMOTE_VERSION, detect_platform_tag(NULL));
         return 0;
     }
-    if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+    if (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_help();
         return 0;
     }
+    if (strcmp(argv[1], "start") == 0) {
+        return tr_cli_cmd_start(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "stop") == 0) {
+        return tr_cli_cmd_stop(argc - 2, argv + 2);
+    }
     if (strcmp(argv[1], "status") == 0) {
         return cmd_status(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "direct") == 0) {
+        return tr_cli_cmd_direct(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "update") == 0) {
+        return tr_cli_cmd_update(argc - 2, argv + 2);
+    }
+    if (strcmp(argv[1], "wake") == 0) {
+        return tr_cli_cmd_wake(argc - 2, argv + 2);
     }
     if (strcmp(argv[1], "panel") == 0) {
         return cmd_panel(argc - 2, argv + 2);
@@ -679,7 +707,7 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "up") == 0) {
         return cmd_up(argc - 2, argv + 2);
     }
-    fprintf(stderr, "Unknown command: %s\n\n", argv[1]);
+    fprintf(stderr, "Error: Unknown command: %s\n\n", argv[1]);
     print_help();
-    return 1;
+    return 2;
 }

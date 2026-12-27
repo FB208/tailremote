@@ -1,5 +1,6 @@
 #include "tr_host_internal.h"
 #include "tr_settings.h"
+#include "transfer/tr_transfer_internal.h"
 #include "tr_tailscale_proxy_peer.h"
 
 #include <arpa/inet.h>
@@ -553,6 +554,11 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         }
     }
 
+    if (strcmp(req->method, "POST") == 0 && strcmp(req->path, "/api/unlock") == 0) {
+        tr_host_handle_unlock(host, conn, req);
+        return;
+    }
+
     /* API Routes */
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/device") == 0) {
         tr_host_handle_device(host, conn, req, is_direct_req);
@@ -633,7 +639,10 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     }
 
     if (strcmp(req->path, "/api/clipboard") == 0) {
+        bool writing = strcmp(req->method, "POST") == 0;
+        if (writing) tr_transfer_clipboard_begin(host->transfer);
         tr_host_handle_clipboard(host, conn, req);
+        if (writing) tr_transfer_clipboard_suppress(host->transfer);
         return;
     }
 
@@ -643,7 +652,7 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
     }
 
     if (strcmp(req->method, "GET") == 0 && strcmp(req->path, "/api/files/download") == 0) {
-        tailhttp_send_error(conn, 404, "File is no longer available.", NULL, false);
+        tr_transfer_download(host->transfer, conn, req);
         return;
     }
 

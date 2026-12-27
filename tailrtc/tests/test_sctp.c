@@ -1,166 +1,12 @@
-#include "tailrtc_internal.h"
-#include "test_common.h"
+#include "sctp/support.h"
 
-#include <stdlib.h>
-#include <string.h>
-
-typedef struct pkt_slot_s {
-    uint8_t data[1500];
-    size_t len;
-} pkt_slot_t;
-
-#define WIRE_CAP 1024u
-
-typedef struct wire_queue_s {
-    pkt_slot_t pkts[WIRE_CAP];
-    uint32_t head;
-    uint32_t tail;
-    int drop_every_n;
-    int tx_counter;
-    int dropped_count;
-    int want_write_count;
-} wire_queue_t;
-
-typedef struct endpoint_ctx_s {
-    wire_queue_t *tx_wire;
-    int dc_open_count;
-    char dc_label[64];
-    uint16_t dc_stream_id;
-
-    int msg_count;
-    size_t last_msg_len;
-    uint8_t last_msg[TAILRTC_SCTP_MAX_MSG_SIZE];
-    const uint8_t *expected_80k;
-    int saw_80k;
-    int saw_80k_match;
-    int saw_sentinel;
-    int sentinel_after_80k;
-    char ordered_log[16][16];
-    int ordered_log_count;
-} endpoint_ctx_t;
-
-typedef struct sctp_ep_s {
-    wire_queue_t *wire;
-    endpoint_ctx_t *ctx;
-    tailrtc_sctp_t *sctp;
-} sctp_ep_t;
-
-static int wire_send_cb(void *ctx, const uint8_t *buf, size_t len)
-{
-    endpoint_ctx_t *ep = (endpoint_ctx_t *)ctx;
-    wire_queue_t *q = ep->tx_wire;
-    if (q->want_write_count > 0) {
-        q->want_write_count--;
-        return 0; /* simulated DTLS WANT_WRITE / EAGAIN */
-    }
-    q->tx_counter++;
-    if (q->drop_every_n > 0 && (q->tx_counter % q->drop_every_n) == 0) {
-        q->dropped_count++;
-        return (int)len; /* simulated network drop */
-    }
-    if ((q->head - q->tail) >= WIRE_CAP || len > sizeof(q->pkts[0].data)) {
-        return -1;
-    }
-    pkt_slot_t *s = &q->pkts[q->head % WIRE_CAP];
-    memcpy(s->data, buf, len);
-    s->len = len;
-    q->head++;
-    return (int)len;
-}
-
-static void on_dc_open_cb(void *ctx, uint16_t stream_id, const char *label)
-{
-    endpoint_ctx_t *ep = (endpoint_ctx_t *)ctx;
-    ep->dc_open_count++;
-    ep->dc_stream_id = stream_id;
-    size_t n = strlen(label);
-    if (n >= sizeof(ep->dc_label)) n = sizeof(ep->dc_label) - 1u;
-    memcpy(ep->dc_label, label, n);
-    ep->dc_label[n] = '\0';
-}
-
-static void on_dc_msg_cb(void *ctx, uint16_t stream_id, uint32_t ppid,
-                         const uint8_t *data, size_t len)
-{
-    (void)stream_id;
-    (void)ppid;
-    endpoint_ctx_t *ep = (endpoint_ctx_t *)ctx;
-    ep->msg_count++;
-    ep->last_msg_len = len;
-    if (len <= sizeof(ep->last_msg) && len > 0) {
-        memcpy(ep->last_msg, data, len);
-    }
-    if (ep->ordered_log_count < 16 && len < sizeof(ep->ordered_log[0])) {
-        memcpy(ep->ordered_log[ep->ordered_log_count], data, len);
-        ep->ordered_log[ep->ordered_log_count][len] = '\0';
-        ep->ordered_log_count++;
-    }
-    if (len == 81920u) {
-        ep->saw_80k = 1;
-        if (ep->expected_80k && memcmp(data, ep->expected_80k, 81920u) == 0) {
-            ep->saw_80k_match = 1;
-        }
-    } else if (len == 14u && memcmp(data, "ORDER_SENTINEL", 14) == 0) {
-        ep->saw_sentinel = 1;
-        if (ep->saw_80k) {
-            ep->sentinel_after_80k = 1;
-        }
-    }
-}
-
-static void sctp_ep_init(sctp_ep_t *ep, int is_client)
-{
-    ep->wire = (wire_queue_t *)calloc(1, sizeof(*ep->wire));
-    ep->ctx = (endpoint_ctx_t *)calloc(1, sizeof(*ep->ctx));
-    CHECK(ep->wire != NULL && ep->ctx != NULL);
-    ep->ctx->tx_wire = ep->wire;
-
-    tailrtc_sctp_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.local_port = 5000;
-    cfg.remote_port = 5000;
-    cfg.is_client = is_client;
-    cfg.cb_ctx = ep->ctx;
-    cfg.send_cb = wire_send_cb;
-    cfg.on_dc_open = on_dc_open_cb;
-    cfg.on_dc_message = on_dc_msg_cb;
-
-    ep->sctp = tailrtc_sctp_create(&cfg);
-    CHECK(ep->sctp != NULL);
-}
-
-static void sctp_ep_destroy(sctp_ep_t *ep)
-{
-    tailrtc_sctp_destroy(ep->sctp);
-    free(ep->wire);
-    free(ep->ctx);
-}
-
-static void pump_wires(tailrtc_sctp_t *a, wire_queue_t *a_to_b,
-                       tailrtc_sctp_t *b, wire_queue_t *b_to_a,
-                       uint64_t *now_ms, int steps)
-{
-    for (int s = 0; s < steps; s++) {
-        int progressed = 0;
-        while (a_to_b->tail != a_to_b->head) {
-            pkt_slot_t *p = &a_to_b->pkts[a_to_b->tail % WIRE_CAP];
-            a_to_b->tail++;
-            CHECK(tailrtc_sctp_feed_packet(b, p->data, p->len, *now_ms) == 0);
-            progressed = 1;
-        }
-        while (b_to_a->tail != b_to_a->head) {
-            pkt_slot_t *p = &b_to_a->pkts[b_to_a->tail % WIRE_CAP];
-            b_to_a->tail++;
-            CHECK(tailrtc_sctp_feed_packet(a, p->data, p->len, *now_ms) == 0);
-            progressed = 1;
-        }
-        if (!progressed) {
-            *now_ms += 25ULL;
-        }
-        tailrtc_sctp_tick(a, *now_ms);
-        tailrtc_sctp_tick(b, *now_ms);
-    }
-}
+void test_sctp_receive_credit_and_gap_limit(void);
+void test_sctp_input_burst_across_loss(void);
+void test_sctp_input_loss_reorder_soak(void);
+void test_sctp_bidirectional_loss_recovery(void);
+void test_abort_vtag_validation(void);
+void test_pr_sctp_and_dual_channel(void);
+void test_pr_sctp_ooo_and_forward_tsn_edge_cases(void);
 
 static void test_crc32c(void)
 {
@@ -210,123 +56,6 @@ static void test_malformed_packets(tailrtc_sctp_t *srv)
     trunc[10] = (uint8_t)((crc >> 16) & 0xFFu);
     trunc[11] = (uint8_t)((crc >> 24) & 0xFFu);
     CHECK(tailrtc_sctp_feed_packet(srv, trunc, sizeof(trunc), now) == -3);
-}
-
-static void put_be16(uint8_t *p, uint16_t v)
-{
-    p[0] = (uint8_t)((v >> 8) & 0xFFu);
-    p[1] = (uint8_t)(v & 0xFFu);
-}
-
-static void put_be32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)((v >> 24) & 0xFFu);
-    p[1] = (uint8_t)((v >> 16) & 0xFFu);
-    p[2] = (uint8_t)((v >> 8) & 0xFFu);
-    p[3] = (uint8_t)(v & 0xFFu);
-}
-
-static uint16_t get_be16(const uint8_t *p)
-{
-    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
-static uint32_t get_be32(const uint8_t *p)
-{
-    return ((uint32_t)p[0] << 24) |
-           ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8)  |
-           (uint32_t)p[3];
-}
-
-static size_t build_raw_sctp_pkt(uint8_t *out, size_t cap, uint32_t vtag,
-                                 const uint8_t *chunk, size_t chunk_len)
-{
-    CHECK(12u + chunk_len <= cap);
-    put_be16(out + 0u, 5000u);
-    put_be16(out + 2u, 5000u);
-    put_be32(out + 4u, vtag);
-    memset(out + 8u, 0, 4u);
-    memcpy(out + 12u, chunk, chunk_len);
-    size_t total = 12u + chunk_len;
-    uint32_t crc = tailrtc_crc32c(out, total);
-    out[8]  = (uint8_t)(crc & 0xFFu);
-    out[9]  = (uint8_t)((crc >> 8) & 0xFFu);
-    out[10] = (uint8_t)((crc >> 16) & 0xFFu);
-    out[11] = (uint8_t)((crc >> 24) & 0xFFu);
-    return total;
-}
-
-static size_t build_data_pkt(uint8_t *out, size_t cap, uint32_t vtag,
-                             uint32_t tsn, uint16_t stream_id, uint16_t stream_seq,
-                             uint32_t ppid, uint8_t flags,
-                             const uint8_t *payload, size_t payload_len)
-{
-    uint8_t chunk[16 + 256];
-    size_t clen = 16u + payload_len;
-    size_t padded = (clen + 3u) & ~3u;
-    CHECK(padded <= sizeof(chunk));
-    memset(chunk, 0, padded);
-    chunk[0] = 0u; /* DATA */
-    chunk[1] = flags;
-    put_be16(chunk + 2u, (uint16_t)clen);
-    put_be32(chunk + 4u, tsn);
-    put_be16(chunk + 8u, stream_id);
-    put_be16(chunk + 10u, stream_seq);
-    put_be32(chunk + 12u, ppid);
-    if (payload_len > 0) {
-        memcpy(chunk + 16u, payload, payload_len);
-    }
-    return build_raw_sctp_pkt(out, cap, vtag, chunk, padded);
-}
-
-/* Performs a synthetic INIT -> INIT-ACK -> COOKIE-ECHO handshake with a caller-chosen
- * peer_init_tsn, returning the server's verification tag and cookie. */
-static void handshake_synthetic_peer(tailrtc_sctp_t *server, wire_queue_t *s_to_c,
-                                     uint32_t peer_vtag, uint32_t peer_init_tsn,
-                                     uint64_t now_ms, uint32_t *out_server_vtag,
-                                     uint8_t out_cookie[48], int complete_handshake)
-{
-    uint8_t init_chunk[20];
-    memset(init_chunk, 0, sizeof(init_chunk));
-    init_chunk[0] = 1u; /* INIT */
-    put_be16(init_chunk + 2u, 20u);
-    put_be32(init_chunk + 4u, peer_vtag);
-    put_be32(init_chunk + 8u, 262144u);
-    put_be16(init_chunk + 12u, 64u);
-    put_be16(init_chunk + 14u, 64u);
-    put_be32(init_chunk + 16u, peer_init_tsn);
-
-    uint8_t pkt[256];
-    size_t plen = build_raw_sctp_pkt(pkt, sizeof(pkt), 0u, init_chunk, sizeof(init_chunk));
-    CHECK(tailrtc_sctp_feed_packet(server, pkt, plen, now_ms) == 0);
-    CHECK(s_to_c->head - s_to_c->tail == 1u);
-
-    pkt_slot_t *ack = &s_to_c->pkts[s_to_c->tail % WIRE_CAP];
-    s_to_c->tail++;
-    CHECK(ack->len >= 12u + 24u + 48u);
-    CHECK(ack->data[12] == 2u); /* INIT-ACK */
-    uint32_t srv_vtag = get_be32(ack->data + 12u + 4u);
-    CHECK(srv_vtag != 0u);
-    if (out_server_vtag) {
-        *out_server_vtag = srv_vtag;
-    }
-    if (out_cookie) {
-        memcpy(out_cookie, ack->data + 12u + 24u, 48u);
-    }
-
-    if (complete_handshake) {
-        uint8_t ce_chunk[4 + 48];
-        ce_chunk[0] = 10u; /* COOKIE-ECHO */
-        ce_chunk[1] = 0u;
-        put_be16(ce_chunk + 2u, (uint16_t)sizeof(ce_chunk));
-        memcpy(ce_chunk + 4u, ack->data + 12u + 24u, 48u);
-        plen = build_raw_sctp_pkt(pkt, sizeof(pkt), srv_vtag, ce_chunk, sizeof(ce_chunk));
-        CHECK(tailrtc_sctp_feed_packet(server, pkt, plen, now_ms + 5ULL) == 0);
-        CHECK(tailrtc_sctp_is_established(server) == 1);
-        /* Drain COOKIE-ACK */
-        s_to_c->tail = s_to_c->head;
-    }
 }
 
 static void test_cookie_echo_adversarial(void)
@@ -723,363 +452,111 @@ static void test_peer_max_message_size_enforcement(void)
     tailrtc_destroy(rtc);
 }
 
-static int has_tlv_param(const uint8_t *params, size_t len, uint16_t want_type, uint16_t want_len)
+static void test_interactive_immediate_sack(void)
 {
-    size_t off = 0u;
-    while (off + 4u <= len) {
-        uint16_t ptype = get_be16(params + off);
-        uint16_t plen = get_be16(params + off + 2u);
-        if (plen < 4u || off + plen > len) {
-            break;
+    sctp_ep_t server;
+    sctp_ep_init(&server, 0);
+    uint32_t vtag;
+    uint8_t cookie[48], packet[512];
+    uint64_t now = 1000;
+    uint32_t tsn = 100;
+    handshake_synthetic_peer(server.sctp, server.wire, 1234, tsn, now, &vtag, cookie, 1);
+    const char *labels[] = {"input", "mouse", "bulk"};
+    for (uint16_t sid = 0; sid < 3; sid++) {
+        uint8_t open[32] = {3};
+        size_t label_len = strlen(labels[sid]);
+        put_be16(open + 8, (uint16_t)label_len);
+        memcpy(open + 12, labels[sid], label_len);
+        size_t len = build_data_pkt(packet, sizeof(packet), vtag, tsn++, sid, 0,
+                                   50, 3, open, 12 + label_len);
+        CHECK(tailrtc_sctp_feed_packet(server.sctp, packet, len, now) == 0);
+        tailrtc_sctp_tick(server.sctp, now + 25);
+        server.wire->tail = server.wire->head;
+        now += 30;
+        for (uint16_t seq = 1; seq <= 3; seq++) {
+            const uint8_t move[10] = {1};
+            len = build_data_pkt(packet, sizeof(packet), vtag, tsn++, sid, seq,
+                                 53, 3, move, sizeof(move));
+            int before = server.ctx->msg_count;
+            CHECK(tailrtc_sctp_feed_packet(server.sctp, packet, len, now + 30) == 0);
+            CHECK(server.ctx->msg_count == before + 1);
+            CHECK(server.ctx->last_msg_len == sizeof(move));
+            CHECK(memcmp(server.ctx->last_msg, move, sizeof(move)) == 0);
+            if (sid < 2) {
+                CHECK(server.wire->head - server.wire->tail == 1);
+                pkt_slot_t *ack = &server.wire->pkts[server.wire->tail % WIRE_CAP];
+                CHECK(ack->data[12] == 3);
+                CHECK(get_be32(ack->data + 16) == tsn - 1);
+                server.wire->tail = server.wire->head;
+                tailrtc_sctp_tick(server.sctp, now + 31);
+                CHECK(server.wire->head == server.wire->tail);
+            } else if (seq == 1) {
+                CHECK(server.wire->head == server.wire->tail);
+                CHECK(tailrtc_sctp_next_timeout_ms(server.sctp, now + 35) == 15ULL);
+                tailrtc_sctp_tick(server.sctp, now + 50);
+                CHECK(server.wire->head - server.wire->tail == 1);
+                server.wire->tail = server.wire->head;
+                break;
+            }
+            now += 2;
         }
-        if (ptype == want_type && plen == want_len) {
-            return 1;
-        }
-        size_t step = ((size_t)plen + 3u) & ~3u;
-        if (step > len - off) {
-            break;
-        }
-        off += step;
-    }
-    return 0;
-}
-
-static size_t build_forward_tsn_pkt(uint8_t *out, size_t cap, uint32_t vtag,
-                                    uint32_t new_cum_tsn,
-                                    const uint16_t *sids, const uint16_t *sseqs,
-                                    size_t num_streams)
-{
-    uint8_t chunk[8 + 16 * 4];
-    size_t clen = 8u + num_streams * 4u;
-    CHECK(clen <= sizeof(chunk));
-    chunk[0] = 192u; /* FORWARD-TSN (0xC0) */
-    chunk[1] = 0u;
-    put_be16(chunk + 2u, (uint16_t)clen);
-    put_be32(chunk + 4u, new_cum_tsn);
-    for (size_t i = 0; i < num_streams; i++) {
-        put_be16(chunk + 8u + i * 4u, sids[i]);
-        put_be16(chunk + 10u + i * 4u, sseqs[i]);
-    }
-    return build_raw_sctp_pkt(out, cap, vtag, chunk, clen);
-}
-
-static void test_pr_sctp_and_dual_channel(void)
-{
-    /* 1. Verify Forward-TSN-Supported (0xC000, len=4) in INIT and INIT-ACK */
-    sctp_ep_t cli, srv;
-    sctp_ep_init(&cli, 1);
-    sctp_ep_init(&srv, 0);
-    uint64_t now_ms = 30000ULL;
-
-    tailrtc_sctp_start(cli.sctp, now_ms);
-    CHECK(cli.wire->head - cli.wire->tail == 1u);
-    pkt_slot_t *init_pkt = &cli.wire->pkts[cli.wire->tail % WIRE_CAP];
-    cli.wire->tail++;
-    CHECK(init_pkt->len >= 12u + 24u);
-    CHECK(init_pkt->data[12] == 1u); /* INIT */
-    uint16_t init_clen = get_be16(init_pkt->data + 14u);
-    CHECK(init_clen >= 24u);
-    CHECK(has_tlv_param(init_pkt->data + 12u + 20u, (size_t)init_clen - 20u, 0xC000u, 4u) == 1);
-
-    /* Feed INIT to server -> verify INIT-ACK also advertises Forward-TSN-Supported */
-    CHECK(tailrtc_sctp_feed_packet(srv.sctp, init_pkt->data, init_pkt->len, now_ms) == 0);
-    CHECK(srv.wire->head - srv.wire->tail == 1u);
-    pkt_slot_t *ack_pkt = &srv.wire->pkts[srv.wire->tail % WIRE_CAP];
-    CHECK(ack_pkt->data[12] == 2u); /* INIT-ACK */
-    uint16_t ack_clen = get_be16(ack_pkt->data + 14u);
-    CHECK(ack_clen >= 24u + 48u + 4u);
-    CHECK(has_tlv_param(ack_pkt->data + 12u + 20u, (size_t)ack_clen - 20u, 0xC000u, 4u) == 1);
-
-    /* Complete handshake */
-    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
-    CHECK(tailrtc_sctp_is_established(cli.sctp) == 1);
-    CHECK(tailrtc_sctp_is_established(srv.sctp) == 1);
-
-    /* 5a. Open "input" on stream 0, then "mouse" on stream 2:
-     * outbound server messages MUST remain on stream 0 ("input"). */
-    uint8_t open_input[12 + 5];
-    memset(open_input, 0, sizeof(open_input));
-    open_input[0] = 0x03u; /* DCEP_TYPE_OPEN */
-    open_input[9] = 5u;
-    memcpy(open_input + 12, "input", 5);
-    CHECK(tailrtc_sctp_send_message(cli.sctp, 0u, 50u, open_input, sizeof(open_input), now_ms) == 0);
-    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
-    CHECK(srv.ctx->dc_open_count == 1);
-
-    uint8_t open_mouse[12 + 5];
-    memset(open_mouse, 0, sizeof(open_mouse));
-    open_mouse[0] = 0x03u; /* DCEP_TYPE_OPEN */
-    open_mouse[1] = 0x81u; /* PARTIAL_RELIABLE_REXMIT_UNORDERED */
-    open_mouse[9] = 5u;
-    memcpy(open_mouse + 12, "mouse", 5);
-    CHECK(tailrtc_sctp_send_message(cli.sctp, 2u, 50u, open_mouse, sizeof(open_mouse), now_ms) == 0);
-    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
-    CHECK(srv.ctx->dc_open_count == 2);
-
-    srv.wire->tail = srv.wire->head;
-    CHECK(tailrtc_sctp_enqueue_text(srv.sctp, "cursor", 6u) == 0);
-    tailrtc_sctp_tick(srv.sctp, now_ms);
-    CHECK(srv.wire->head - srv.wire->tail == 1u);
-    pkt_slot_t *out_pkt = &srv.wire->pkts[srv.wire->tail % WIRE_CAP];
-    CHECK(out_pkt->data[12] == 0u); /* DATA */
-    CHECK(get_be16(out_pkt->data + 12u + 8u) == 0u); /* stream_id == 0 ("input"), NOT 2! */
-
-    sctp_ep_destroy(&cli);
-    sctp_ep_destroy(&srv);
-
-    /* 5b. If "mouse" (stream 2) opens BEFORE "input" (stream 0),
-     * "mouse" must NOT set dc_open_atomic or route outbound text onto stream 2;
-     * once "input" opens on stream 0, dc_open_atomic becomes 1 and outbound text goes on stream 0. */
-    sctp_ep_init(&cli, 1);
-    sctp_ep_init(&srv, 0);
-    tailrtc_sctp_start(cli.sctp, now_ms);
-    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
-    CHECK(tailrtc_sctp_send_message(cli.sctp, 2u, 50u, open_mouse, sizeof(open_mouse), now_ms) == 0);
-    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
-    CHECK(srv.ctx->dc_open_count == 1);
-    CHECK(tailrtc_sctp_is_dc_open(srv.sctp) == 0);
-    CHECK(tailrtc_sctp_enqueue_text(srv.sctp, "early", 5u) == -2);
-    CHECK(tailrtc_sctp_send_message(cli.sctp, 0u, 50u, open_input, sizeof(open_input), now_ms) == 0);
-    pump_wires(cli.sctp, cli.wire, srv.sctp, srv.wire, &now_ms, 10);
-    CHECK(srv.ctx->dc_open_count == 2);
-    CHECK(tailrtc_sctp_is_dc_open(srv.sctp) == 1);
-    srv.wire->tail = srv.wire->head;
-    CHECK(tailrtc_sctp_enqueue_text(srv.sctp, "cursor2", 7u) == 0);
-    tailrtc_sctp_tick(srv.sctp, now_ms);
-    CHECK(srv.wire->head - srv.wire->tail == 1u);
-    CHECK(get_be16(srv.wire->pkts[srv.wire->tail % WIRE_CAP].data + 12u + 8u) == 0u);
-    sctp_ep_destroy(&cli);
-    sctp_ep_destroy(&srv);
-
-    /* 2, 3, 4. Synthetic peer tests for U|B|E fast-path, independent-stream B|E fast-path,
-     * and RFC 3758 FORWARD-TSN handling. */
-    sctp_ep_t s;
-    sctp_ep_init(&s, 0);
-    uint32_t srv_vtag = 0;
-    uint32_t base_tsn = 500u;
-    handshake_synthetic_peer(s.sctp, s.wire, 0xABCD1234u, base_tsn, now_ms, &srv_vtag, NULL, 1);
-
-    uint8_t pkt[512];
-    size_t plen;
-
-    /* TSN 500: lost unordered mouse move on stream 2 (not fed yet) */
-
-    /* 2. TSN 501: unordered U|B|E (flags=0x07) on stream 2 arrives across TSN 500 gap ->
-     * MUST be delivered immediately with 0 ms HoL delay! */
-    plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, base_tsn + 1u,
-                          2u, 0u, 51u, 0x07u, (const uint8_t *)"MOVE_1", 6u);
-    CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-    CHECK(s.ctx->msg_count == 1);
-    CHECK(s.ctx->last_msg_len == 6u && memcmp(s.ctx->last_msg, "MOVE_1", 6u) == 0);
-
-    /* Duplicate of TSN 501 before catch-up must NOT re-deliver */
-    CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-    CHECK(s.ctx->msg_count == 1);
-
-    /* 3. TSN 502: ordered B|E (flags=0x03) on stream 0 ("input", ssn=0 == in_ssn[0]) arrives
-     * while TSN 500 on stream 2 is still missing -> MUST be delivered immediately (0 ms HoL)! */
-    plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, base_tsn + 2u,
-                          0u, 0u, 51u, 0x03u, (const uint8_t *)"CLICK_0", 7u);
-    CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-    CHECK(s.ctx->msg_count == 2);
-    CHECK(s.ctx->last_msg_len == 7u && memcmp(s.ctx->last_msg, "CLICK_0", 7u) == 0);
-
-    /* TSN 504: ordered B|E on stream 0 with ssn=2 (while in_ssn[0]==1, ssn=1 missing) ->
-     * MUST be buffered, NOT delivered out of order! */
-    plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, base_tsn + 4u,
-                          0u, 2u, 51u, 0x03u, (const uint8_t *)"CLICK_2", 7u);
-    CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-    CHECK(s.ctx->msg_count == 2);
-
-    /* Now TSN 500 arrives late -> cum_tsn catches up through 500, 501, 502!
-     * TSN 500 is delivered once; TSN 501 & 502 (already delivered) MUST NOT duplicate! */
-    plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, base_tsn + 0u,
-                          2u, 0u, 51u, 0x07u, (const uint8_t *)"MOVE_0", 6u);
-    CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-    CHECK(s.ctx->msg_count == 3);
-    CHECK(s.ctx->last_msg_len == 6u && memcmp(s.ctx->last_msg, "MOVE_0", 6u) == 0);
-
-    /* 4. TSN 503 (stream 0, ssn=1) is abandoned via RFC 3758 FORWARD-TSN(new_cum_tsn=503,
-     * stream 0 -> sseq=1). This must advance peer_cum_tsn to 503, advance in_ssn[0] to 2,
-     * drain buffered TSN 504 ("CLICK_2", ssn=2 -> in_ssn[0]=3), and send SACK with cum_tsn=504! */
-    s.wire->tail = s.wire->head;
-    uint16_t f_sids[1] = {0u};
-    uint16_t f_sseqs[1] = {1u};
-    plen = build_forward_tsn_pkt(pkt, sizeof(pkt), srv_vtag, base_tsn + 3u, f_sids, f_sseqs, 1u);
-    CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-    CHECK(s.ctx->msg_count == 4);
-    CHECK(s.ctx->last_msg_len == 7u && memcmp(s.ctx->last_msg, "CLICK_2", 7u) == 0);
-    CHECK(s.wire->head - s.wire->tail == 1u);
-    pkt_slot_t *sack = &s.wire->pkts[s.wire->tail % WIRE_CAP];
-    CHECK(sack->data[12] == 3u); /* SACK */
-    CHECK(get_be32(sack->data + 12u + 4u) == base_tsn + 4u); /* cum_tsn == 504 */
-
-    /* Verify in_ssn[0] is now 3: TSN 506 (stream 0, ssn=3) across a missing TSN 505 gap
-     * delivers immediately via Fast-path B! */
-    plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, base_tsn + 6u,
-                          0u, 3u, 51u, 0x03u, (const uint8_t *)"CLICK_3", 7u);
-    CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-    CHECK(s.ctx->msg_count == 5);
-    CHECK(s.ctx->last_msg_len == 7u && memcmp(s.ctx->last_msg, "CLICK_3", 7u) == 0);
-
-    /* Forward-TSN skipping only missing unordered TSN 505 (no stream pairs) advances
-     * cum_tsn cleanly to 506 without duplicating CLICK_3! */
-    s.wire->tail = s.wire->head;
-    plen = build_forward_tsn_pkt(pkt, sizeof(pkt), srv_vtag, base_tsn + 5u, NULL, NULL, 0u);
-    CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-    CHECK(s.ctx->msg_count == 5);
-    CHECK(s.wire->head - s.wire->tail == 1u);
-    CHECK(get_be32(s.wire->pkts[s.wire->tail % WIRE_CAP].data + 12u + 4u) == base_tsn + 6u);
-
-    sctp_ep_destroy(&s);
-}
-
-static void test_pr_sctp_ooo_and_forward_tsn_edge_cases(void)
-{
-    uint64_t now_ms = 40000ULL;
-    uint8_t pkt[512];
-    size_t plen;
-
-    /* 1. Large FORWARD-TSN (gap >= 128) wrapping ring index 0 delivers fragmented
-     * reliable message in exact ascending TSN order without dropping it. */
-    {
-        sctp_ep_t s;
-        sctp_ep_init(&s, 0);
-        uint32_t srv_vtag = 0;
-        uint32_t base_tsn = 500u; /* 511&127==127, 512&127==0, 513&127==1 */
-        handshake_synthetic_peer(s.sctp, s.wire, 0x13572468u, base_tsn, now_ms, &srv_vtag, NULL, 1);
-
-        /* TSN 500 is missing; feed 3-fragment message spanning ring wrap at 511, 512, 513 */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 511u,
-                              0u, 0u, 51u, 0x02u, (const uint8_t *)"PART1_", 6u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 512u,
-                              0u, 0u, 51u, 0x00u, (const uint8_t *)"PART2_", 6u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 513u,
-                              0u, 0u, 51u, 0x01u, (const uint8_t *)"PART3", 5u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 0);
-
-        /* FORWARD-TSN with gap = 650 - 499 = 151 >= 128 */
-        s.wire->tail = s.wire->head;
-        plen = build_forward_tsn_pkt(pkt, sizeof(pkt), srv_vtag, 650u, NULL, NULL, 0u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 1);
-        CHECK(s.ctx->last_msg_len == 17u);
-        CHECK(memcmp(s.ctx->last_msg, "PART1_PART2_PART3", 17u) == 0);
-        CHECK(s.wire->head - s.wire->tail == 1u);
-        CHECK(get_be32(s.wire->pkts[s.wire->tail % WIRE_CAP].data + 12u + 4u) == 650u);
-
-        sctp_ep_destroy(&s);
     }
 
-    /* 2. Abandoned fragmented message (BEGIN 501 + missing 502 + END 503 + FORWARD-TSN 503)
-     * must be discarded and must NOT deliver truncated "BEGINEND". */
-    {
-        sctp_ep_t s;
-        sctp_ep_init(&s, 0);
-        uint32_t srv_vtag = 0;
-        uint32_t base_tsn = 500u;
-        handshake_synthetic_peer(s.sctp, s.wire, 0x24681357u, base_tsn, now_ms, &srv_vtag, NULL, 1);
+    uint8_t bundled[128];
+    uint8_t c1[28] = {0, 3, 0, 26};
+    uint8_t c2[28] = {0, 3, 0, 26};
+    put_be32(c1 + 4, tsn); put_be16(c1 + 8, 0); put_be16(c1 + 10, 4); put_be32(c1 + 12, 53);
+    put_be32(c2 + 4, tsn + 1); put_be16(c2 + 8, 0); put_be16(c2 + 10, 5); put_be32(c2 + 12, 53);
+    uint8_t both[56];
+    memcpy(both, c1, 28);
+    memcpy(both + 28, c2, 28);
+    size_t blen = build_raw_sctp_pkt(bundled, sizeof(bundled), vtag, both, sizeof(both));
+    tsn += 2;
+    server.wire->tail = server.wire->head;
+    CHECK(tailrtc_sctp_feed_packet(server.sctp, bundled, blen, now + 60) == 0);
+    CHECK(server.wire->head - server.wire->tail == 1);
+    CHECK(get_be32(server.wire->pkts[server.wire->tail % WIRE_CAP].data + 16) == tsn - 1);
+    server.wire->tail = server.wire->head;
 
-        /* TSN 500 missing; TSN 501 = BEGIN, TSN 502 missing, TSN 503 = END */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 501u,
-                              0u, 0u, 51u, 0x02u, (const uint8_t *)"BEGIN", 5u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 503u,
-                              0u, 0u, 51u, 0x01u, (const uint8_t *)"END", 3u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 0);
+    uint8_t frag_pkt[1400];
+    uint8_t frag_body[1024];
+    memset(frag_body, 0x42, sizeof(frag_body));
+    uint8_t fchunk[16 + 1024];
+    memset(fchunk, 0, sizeof(fchunk));
+    put_be16(fchunk + 2, 16 + 1024);
+    put_be16(fchunk + 8, 0);
+    put_be16(fchunk + 10, 6);
+    put_be32(fchunk + 12, 53);
+    memcpy(fchunk + 16, frag_body, sizeof(frag_body));
 
-        uint16_t f_sids[1] = {0u};
-        uint16_t f_sseqs[1] = {0u};
-        plen = build_forward_tsn_pkt(pkt, sizeof(pkt), srv_vtag, 503u, f_sids, f_sseqs, 1u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 0);
+    fchunk[1] = 0x02u;
+    put_be32(fchunk + 4, tsn++);
+    blen = build_raw_sctp_pkt(frag_pkt, sizeof(frag_pkt), vtag, fchunk, sizeof(fchunk));
+    CHECK(tailrtc_sctp_feed_packet(server.sctp, frag_pkt, blen, now + 70) == 0);
+    CHECK(server.wire->head == server.wire->tail);
 
-        /* Next valid message at TSN 504 (SSN 1) delivers cleanly */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 504u,
-                              0u, 1u, 51u, 0x03u, (const uint8_t *)"AFTER", 5u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 1);
-        CHECK(s.ctx->last_msg_len == 5u && memcmp(s.ctx->last_msg, "AFTER", 5u) == 0);
+    fchunk[1] = 0x00u;
+    put_be32(fchunk + 4, tsn++);
+    blen = build_raw_sctp_pkt(frag_pkt, sizeof(frag_pkt), vtag, fchunk, sizeof(fchunk));
+    CHECK(tailrtc_sctp_feed_packet(server.sctp, frag_pkt, blen, now + 71) == 0);
+    CHECK(server.wire->head - server.wire->tail == 1);
+    server.wire->tail = server.wire->head;
 
-        sctp_ep_destroy(&s);
-    }
+    fchunk[1] = 0x01u;
+    put_be32(fchunk + 4, tsn++);
+    blen = build_raw_sctp_pkt(frag_pkt, sizeof(frag_pkt), vtag, fchunk, sizeof(fchunk));
+    CHECK(tailrtc_sctp_feed_packet(server.sctp, frag_pkt, blen, now + 72) == 0);
+    CHECK(server.wire->head - server.wire->tail == 1);
+    CHECK(get_be32(server.wire->pkts[server.wire->tail % WIRE_CAP].data + 16) == tsn - 1);
+    server.wire->tail = server.wire->head;
 
-    /* 3. Out-of-order stream 0 arrival behind missing mouse TSN 500:
-     * TSN 502 (SSN 1) arrives first, then TSN 501 (SSN 0) -> immediately delivers
-     * BOTH SSN 0 and SSN 1 in order without waiting for TSN 500! */
-    {
-        sctp_ep_t s;
-        sctp_ep_init(&s, 0);
-        uint32_t srv_vtag = 0;
-        uint32_t base_tsn = 500u;
-        handshake_synthetic_peer(s.sctp, s.wire, 0x99887766u, base_tsn, now_ms, &srv_vtag, NULL, 1);
+    const uint8_t key_ev[5] = {5, 0, 0, 1, 'k'};
+    blen = build_data_pkt(packet, sizeof(packet), vtag, tsn++, 4, 0, 53, 3, key_ev, sizeof(key_ev));
+    CHECK(tailrtc_sctp_feed_packet(server.sctp, packet, blen, now + 75) == 0);
+    CHECK(server.wire->head - server.wire->tail == 1);
+    CHECK(get_be32(server.wire->pkts[server.wire->tail % WIRE_CAP].data + 16) == tsn - 1);
 
-        /* TSN 500 (mouse on stream 2) is missing; TSN 502 (SSN 1) arrives first */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 502u,
-                              0u, 1u, 51u, 0x03u, (const uint8_t *)"SSN_1", 5u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 0);
-
-        /* TSN 501 (SSN 0) arrives next -> delivers SSN_0 then releases buffered SSN_1 */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 501u,
-                              0u, 0u, 51u, 0x03u, (const uint8_t *)"SSN_0", 5u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 2);
-        CHECK(s.ctx->ordered_log_count == 2);
-        CHECK(strcmp(s.ctx->ordered_log[0], "SSN_0") == 0);
-        CHECK(strcmp(s.ctx->ordered_log[1], "SSN_1") == 0);
-
-        /* Late TSN 500 arrives -> delivers MOUSE_0 only, no duplicate SSN_0/SSN_1 */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 500u,
-                              2u, 0u, 51u, 0x07u, (const uint8_t *)"MOUSE_0", 7u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 3);
-        CHECK(s.ctx->ordered_log_count == 3);
-        CHECK(strcmp(s.ctx->ordered_log[2], "MOUSE_0") == 0);
-
-        sctp_ep_destroy(&s);
-    }
-
-    /* 4. Contiguous stream 0 arrival releasing buffered SSN 1 across missing mouse TSN 501:
-     * TSN 502 (stream 0, SSN 1) arrives first, then TSN 500 (stream 0, SSN 0, contiguous!)
-     * with TSN 501 (mouse) missing -> MUST deliver BOTH SSN 0 and SSN 1 immediately! */
-    {
-        sctp_ep_t s;
-        sctp_ep_init(&s, 0);
-        uint32_t srv_vtag = 0;
-        uint32_t base_tsn = 500u;
-        handshake_synthetic_peer(s.sctp, s.wire, 0x77665544u, base_tsn, now_ms, &srv_vtag, NULL, 1);
-
-        /* TSN 502 (stream 0, SSN 1) arrives first -> buffered */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 502u,
-                              0u, 1u, 51u, 0x03u, (const uint8_t *)"SSN_1", 5u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 0);
-
-        /* TSN 500 (stream 0, SSN 0, contiguous diff==1) arrives with TSN 501 missing ->
-         * MUST deliver BOTH SSN_0 and SSN_1 immediately! */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 500u,
-                              0u, 0u, 51u, 0x03u, (const uint8_t *)"SSN_0", 5u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 2);
-        CHECK(s.ctx->ordered_log_count == 2);
-        CHECK(strcmp(s.ctx->ordered_log[0], "SSN_0") == 0);
-        CHECK(strcmp(s.ctx->ordered_log[1], "SSN_1") == 0);
-
-        /* Late TSN 501 (mouse) arrives -> delivers MOUSE_1 only, no duplicate SSN_1 */
-        plen = build_data_pkt(pkt, sizeof(pkt), srv_vtag, 501u,
-                              2u, 0u, 51u, 0x07u, (const uint8_t *)"MOUSE_1", 7u);
-        CHECK(tailrtc_sctp_feed_packet(s.sctp, pkt, plen, now_ms) == 0);
-        CHECK(s.ctx->msg_count == 3);
-        CHECK(s.ctx->ordered_log_count == 3);
-        CHECK(strcmp(s.ctx->ordered_log[2], "MOUSE_1") == 0);
-
-        sctp_ep_destroy(&s);
-    }
+    sctp_ep_destroy(&server);
 }
 
 int main(void)
@@ -1181,6 +658,12 @@ int main(void)
     sctp_ep_destroy(&cli);
     sctp_ep_destroy(&srv);
 
+    test_sctp_receive_credit_and_gap_limit();
+    test_sctp_input_burst_across_loss();
+    test_sctp_input_loss_reorder_soak();
+    test_sctp_bidirectional_loss_recovery();
+    test_abort_vtag_validation();
+    test_interactive_immediate_sack();
     test_cookie_echo_adversarial();
     test_fragment_mismatch_sack_hb_and_tsn_wrap();
     test_dtls_want_write_retry();

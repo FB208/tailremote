@@ -1,20 +1,7 @@
-#include "../host/media/Encoder.h"
+#include "MockAsyncMft.h"
 
-#include <mfapi.h>
-#include <mferror.h>
-#include <mfidl.h>
-#include <mftransform.h>
-#include <objbase.h>
-#include <windows.h>
-
-#include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,155 +19,10 @@ static std::atomic<int> g_checks{0};
         }                                                                                \
     } while (0)
 
-namespace {
-
-class MockAsyncMft final : public IMFTransform, public IMFMediaEventGenerator, public IMFShutdown {
-public:
-    std::atomic<ULONG> refs{1};
-    std::mutex mu;
-    ComPtr<IMFAsyncCallback> pendingCallback;
-    ComPtr<IUnknown> pendingState;
-    MediaEventType nextEvent = MEUnknown;
-    bool hasNextEvent = false;
-    std::atomic<int> beginGetEventCalls{0};
-    std::atomic<int> endGetEventCalls{0};
-    std::atomic<int> processInputCalls{0};
-    std::atomic<int> drainMessages{0};
-    std::atomic<int> shutdownCalls{0};
-
-    std::mutex blockMu;
-    std::condition_variable blockCv;
-    bool blockProcessOutput = false;
-    bool enteredProcessOutput = false;
-    bool releaseProcessOutput = false;
-
-    void firePendingEvent(MediaEventType type) {
-        ComPtr<IMFAsyncCallback> cb;
-        ComPtr<IUnknown> state;
-        {
-            std::lock_guard lk(mu);
-            cb = std::move(pendingCallback);
-            state = std::move(pendingState);
-            nextEvent = type;
-            hasNextEvent = true;
-        }
-        if (!cb) return;
-        ComPtr<IMFAsyncResult> ar;
-        CHECK(SUCCEEDED(MFCreateAsyncResult(nullptr, cb.Get(), state.Get(), &ar)));
-        cb->Invoke(ar.Get());
-    }
-
-    // IUnknown
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == __uuidof(IMFTransform)) {
-            *ppv = static_cast<IMFTransform*>(this);
-        } else if (riid == __uuidof(IMFMediaEventGenerator)) {
-            *ppv = static_cast<IMFMediaEventGenerator*>(this);
-        } else if (riid == __uuidof(IMFShutdown)) {
-            *ppv = static_cast<IMFShutdown*>(this);
-        } else {
-            *ppv = nullptr;
-            return E_NOINTERFACE;
-        }
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG n = refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (n == 0) delete this;
-        return n;
-    }
-
-    // IMFMediaEventGenerator
-    HRESULT STDMETHODCALLTYPE GetEvent(DWORD, IMFMediaEvent**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE BeginGetEvent(IMFAsyncCallback* cb, IUnknown* state) override {
-        if (!cb) return E_POINTER;
-        ++beginGetEventCalls;
-        std::lock_guard lk(mu);
-        pendingCallback = cb;
-        pendingState = state;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE EndGetEvent(IMFAsyncResult*, IMFMediaEvent** outEvent) override {
-        if (!outEvent) return E_POINTER;
-        ++endGetEventCalls;
-        MediaEventType type = MEUnknown;
-        {
-            std::lock_guard lk(mu);
-            if (!hasNextEvent) return MF_E_NO_EVENTS_AVAILABLE;
-            type = nextEvent;
-            hasNextEvent = false;
-        }
-        return MFCreateMediaEvent(type, GUID_NULL, S_OK, nullptr, outEvent);
-    }
-    HRESULT STDMETHODCALLTYPE QueueEvent(MediaEventType, REFGUID, HRESULT, const PROPVARIANT*) override {
-        return E_NOTIMPL;
-    }
-
-    // IMFShutdown
-    HRESULT STDMETHODCALLTYPE Shutdown() override {
-        ++shutdownCalls;
-        // Intentionally do NOT invoke pendingCallback, simulating a wedged driver MFT.
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetShutdownStatus(MFSHUTDOWN_STATUS* status) override {
-        if (!status) return E_POINTER;
-        *status = shutdownCalls.load() > 0 ? MFSHUTDOWN_COMPLETED : MFSHUTDOWN_INITIATED;
-        return S_OK;
-    }
-
-    // IMFTransform
-    HRESULT STDMETHODCALLTYPE GetStreamLimits(DWORD*, DWORD*, DWORD*, DWORD*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetStreamCount(DWORD* in, DWORD* out) override {
-        if (in) *in = 1;
-        if (out) *out = 1;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE GetStreamIDs(DWORD, DWORD*, DWORD, DWORD*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetInputStreamInfo(DWORD, MFT_INPUT_STREAM_INFO*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetOutputStreamInfo(DWORD, MFT_OUTPUT_STREAM_INFO*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetAttributes(IMFAttributes**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetInputStreamAttributes(DWORD, IMFAttributes**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetOutputStreamAttributes(DWORD, IMFAttributes**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE DeleteInputStream(DWORD) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE AddInputStreams(DWORD, DWORD*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetInputAvailableType(DWORD, DWORD, IMFMediaType**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetOutputAvailableType(DWORD, DWORD, IMFMediaType**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE SetInputType(DWORD, IMFMediaType*, DWORD) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE SetOutputType(DWORD, IMFMediaType*, DWORD) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE GetInputCurrentType(DWORD, IMFMediaType**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetOutputCurrentType(DWORD, IMFMediaType**) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetInputStatus(DWORD, DWORD*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetOutputStatus(DWORD*) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE ProcessEvent(DWORD, IMFMediaEvent*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE ProcessMessage(MFT_MESSAGE_TYPE msg, ULONG_PTR) override {
-        if (msg == MFT_MESSAGE_COMMAND_DRAIN) ++drainMessages;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE ProcessInput(DWORD, IMFSample*, DWORD) override {
-        ++processInputCalls;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER*, DWORD*) override {
-        std::unique_lock lk(blockMu);
-        if (blockProcessOutput) {
-            enteredProcessOutput = true;
-            blockCv.notify_all();
-            blockCv.wait(lk, [&] { return releaseProcessOutput; });
-        }
-        return MF_E_TRANSFORM_NEED_MORE_INPUT;
-    }
-};
-
-} // namespace
-
 namespace tv {
 struct EncoderTestAccess {
     static bool attachMock(Encoder& enc, MockAsyncMft* mock, int width, int height,
-                           unsigned inputTimeoutMs, std::string* err) {
+                           unsigned inputTimeoutMs, std::string* err, bool providesSamples = false) {
         enc.async_ = true;
         enc.software_ = true;
         enc.width_ = width;
@@ -190,8 +32,36 @@ struct EncoderTestAccess {
         enc.st_->mft = static_cast<IMFTransform*>(mock);
         enc.st_->events = static_cast<IMFMediaEventGenerator*>(mock);
         enc.st_->shutdown = static_cast<IMFShutdown*>(mock);
+        enc.st_->providesSamples = providesSamples;
         enc.st_->outBufferSize = 1024 * 1024;
         return enc.startAsyncEvents(err);
+    }
+
+    static void attachSyncMock(Encoder& enc, MockAsyncMft* mock, int width, int height,
+                               bool providesSamples = false) {
+        enc.async_ = false;
+        enc.software_ = true;
+        enc.width_ = width;
+        enc.height_ = height;
+        enc.fps_ = 30;
+        enc.st_->mft = static_cast<IMFTransform*>(mock);
+        enc.st_->shutdown = static_cast<IMFShutdown*>(mock);
+        enc.st_->providesSamples = providesSamples;
+        enc.st_->outBufferSize = 1024 * 1024;
+    }
+
+    static void setConfiguredOutputType(Encoder& enc, IMFMediaType* type) {
+        enc.st_->configuredOutType = type;
+    }
+
+    static int pendingOutputs(const Encoder& enc) {
+        std::lock_guard lk(enc.st_->stateMutex);
+        return enc.st_->pendingOutputs;
+    }
+
+    static bool hasAsyncError(const Encoder& enc) {
+        std::lock_guard lk(enc.st_->stateMutex);
+        return enc.st_->hasAsyncError;
     }
 };
 } // namespace tv
@@ -317,6 +187,329 @@ static void testHungProcessOutputDestroysAndCleansUpAfterUnblock() {
     CHECK(mock->shutdownCalls.load() == 1);
 }
 
+static void testAsyncStreamChangeWaitsForNextHaveOutput() {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->enforceStrictOutputContract = true;
+    mock->providesSamples = false;
+    mock->outBufferSize = 1024 * 1024;
+    mock->outputSteps.push_back({
+        MF_E_TRANSFORM_STREAM_CHANGE, {}, 0, false, 0, true, true, 2 * 1024 * 1024
+    });
+    mock->outputSteps.push_back({
+        S_OK, {0x00, 0x00, 0x00, 0x01, 0x67, 0x42}, 0, true, 0, false, false, 0
+    });
+
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+    std::vector<std::vector<uint8_t>> packets;
+    std::vector<int64_t> ptsList;
+    std::vector<bool> keyList;
+
+    Encoder enc;
+    enc.setPacketCallback([&](const EncodedPacket& p) {
+        packets.emplace_back(p.data, p.data + p.size);
+        ptsList.push_back(p.pts);
+        keyList.push_back(p.key);
+    });
+    std::string err;
+    CHECK(EncoderTestAccess::attachMock(enc, mock.Get(), 64, 64, 200, &err, false));
+
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 9000, true, &err));
+    CHECK(EncoderTestAccess::pendingOutputs(enc) == 1);
+
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->processOutputCalls.load() == 1);
+    CHECK(mock->unexpectedProcessOutputCalls.load() == 0);
+    CHECK(mock->getOutputAvailableTypeCalls.load() == 1);
+    CHECK(mock->setOutputTypeCalls.load() == 1);
+    CHECK(mock->getOutputStreamInfoCalls.load() == 1);
+    CHECK(mock->beginGetEventCalls.load() == 3);
+    CHECK(packets.empty());
+    CHECK(EncoderTestAccess::pendingOutputs(enc) == 1);
+    CHECK(!EncoderTestAccess::hasAsyncError(enc));
+
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->processOutputCalls.load() == 2);
+    CHECK(mock->unexpectedProcessOutputCalls.load() == 0);
+    CHECK(packets.size() == 1);
+    CHECK(packets[0] == (std::vector<uint8_t>{0x00, 0x00, 0x00, 0x01, 0x67, 0x42}));
+    CHECK(ptsList[0] == 9000);
+    CHECK(keyList[0]);
+    CHECK(enc.waitPending(200, &err));
+    CHECK(EncoderTestAccess::pendingOutputs(enc) == 0);
+
+    std::thread drainThread([&] {
+        std::unique_lock lk(mock->mu);
+        CHECK(mock->drainCv.wait_for(lk, std::chrono::seconds(2), [&] {
+            return mock->drainMessages.load() > 0;
+        }));
+        lk.unlock();
+        mock->firePendingEvent(METransformDrainComplete);
+    });
+    CHECK(enc.drain(200, &err));
+    drainThread.join();
+}
+
+static ComPtr<IMFMediaType> makeVideoMediaType(const GUID& subtype, UINT32 w, UINT32 h,
+                                               UINT32 bitrate = 0, UINT32 profile = 0) {
+    ComPtr<IMFMediaType> t;
+    CHECK(SUCCEEDED(MFCreateMediaType(&t)));
+    CHECK(SUCCEEDED(t->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)));
+    if (subtype != GUID_NULL) CHECK(SUCCEEDED(t->SetGUID(MF_MT_SUBTYPE, subtype)));
+    if (w > 0 && h > 0) CHECK(SUCCEEDED(MFSetAttributeSize(t.Get(), MF_MT_FRAME_SIZE, w, h)));
+    if (bitrate > 0) CHECK(SUCCEEDED(t->SetUINT32(MF_MT_AVG_BITRATE, bitrate)));
+    if (profile > 0) CHECK(SUCCEEDED(t->SetUINT32(MF_MT_MPEG2_PROFILE, profile)));
+    return t;
+}
+
+static void testAsyncStreamChangeSelectsCompatibleCandidatePast16() {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->enforceStrictOutputContract = true;
+    for (int i = 0; i < 16; ++i) {
+        mock->availableOutputTypes.push_back(makeVideoMediaType(MFVideoFormat_HEVC, 1920, 1080));
+    }
+    // Index 16 is a partial H.264 candidate missing frame size and bitrate.
+    mock->availableOutputTypes.push_back(makeVideoMediaType(MFVideoFormat_H264, 0, 0));
+    mock->outputSteps.push_back({MF_E_TRANSFORM_STREAM_CHANGE, {}, 0, false, 0, false, false, 0});
+    mock->outputSteps.push_back({S_OK, {0x11, 0x22}, 0, true, 0, false, false, 0});
+
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+    std::vector<std::vector<uint8_t>> packets;
+    Encoder enc;
+    enc.setPacketCallback([&](const EncodedPacket& p) {
+        packets.emplace_back(p.data, p.data + p.size);
+    });
+    std::string err;
+    CHECK(EncoderTestAccess::attachMock(enc, mock.Get(), 64, 64, 200, &err));
+    auto configured = makeVideoMediaType(MFVideoFormat_H264, 64, 64, 4000000, 100);
+    EncoderTestAccess::setConfiguredOutputType(enc, configured.Get());
+
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 0, true, &err));
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->getOutputAvailableTypeCalls.load() == 17);
+    CHECK(mock->setOutputTypeCalls.load() == 1);
+    CHECK(mock->lastSetOutputType != nullptr);
+    UINT32 setW = 0, setH = 0, setBitrate = 0, setProfile = 0;
+    CHECK(SUCCEEDED(MFGetAttributeSize(mock->lastSetOutputType.Get(), MF_MT_FRAME_SIZE, &setW, &setH)));
+    CHECK(setW == 64 && setH == 64);
+    CHECK(SUCCEEDED(mock->lastSetOutputType->GetUINT32(MF_MT_AVG_BITRATE, &setBitrate)) && setBitrate == 4000000);
+    CHECK(SUCCEEDED(mock->lastSetOutputType->GetUINT32(MF_MT_MPEG2_PROFILE, &setProfile)) && setProfile == 100);
+
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->unexpectedProcessOutputCalls.load() == 0);
+    CHECK(packets.size() == 1);
+    CHECK(packets[0] == (std::vector<uint8_t>{0x11, 0x22}));
+    CHECK(enc.waitPending(200, &err));
+}
+
+static void testAsyncStreamChangePreservesHdrColorAttributes() {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->enforceStrictOutputContract = true;
+    auto wrongRange = makeVideoMediaType(MFVideoFormat_HEVC, 64, 64);
+    CHECK(SUCCEEDED(wrongRange->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255)));
+    mock->availableOutputTypes.push_back(wrongRange);
+    mock->availableOutputTypes.push_back(makeVideoMediaType(MFVideoFormat_HEVC, 0, 0));
+    mock->outputSteps.push_back({MF_E_TRANSFORM_STREAM_CHANGE, {}, 0, false, 0, false, false, 0});
+    mock->outputSteps.push_back({S_OK, {0x33}, 0, true, 0, false, false, 0});
+
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+    Encoder enc;
+    std::string err;
+    CHECK(EncoderTestAccess::attachMock(enc, mock.Get(), 64, 64, 200, &err));
+    auto cfg = makeVideoMediaType(MFVideoFormat_HEVC, 64, 64);
+    CHECK(SUCCEEDED(cfg->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10)));
+    CHECK(SUCCEEDED(cfg->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020)));
+    CHECK(SUCCEEDED(cfg->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084)));
+    CHECK(SUCCEEDED(cfg->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235)));
+    EncoderTestAccess::setConfiguredOutputType(enc, cfg.Get());
+
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 0, true, &err));
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->getOutputAvailableTypeCalls.load() == 2);
+    CHECK(mock->setOutputTypeCalls.load() == 1);
+    UINT32 val = 0;
+    CHECK(SUCCEEDED(mock->lastSetOutputType->GetUINT32(MF_MT_YUV_MATRIX, &val)) && val == MFVideoTransferMatrix_BT2020_10);
+    CHECK(SUCCEEDED(mock->lastSetOutputType->GetUINT32(MF_MT_VIDEO_PRIMARIES, &val)) && val == MFVideoPrimaries_BT2020);
+    CHECK(SUCCEEDED(mock->lastSetOutputType->GetUINT32(MF_MT_TRANSFER_FUNCTION, &val)) && val == MFVideoTransFunc_2084);
+    CHECK(SUCCEEDED(mock->lastSetOutputType->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &val)) && val == MFNominalRange_16_235);
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->unexpectedProcessOutputCalls.load() == 0);
+    CHECK(enc.waitPending(200, &err));
+}
+
+static void testAsyncNoSampleAndStreamEndStatusHandling() {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->enforceStrictOutputContract = true;
+    mock->outputSteps.push_back({S_OK, {}, 0, false, MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE, false, false, 0});
+    mock->outputSteps.push_back({S_OK, {0x55}, 0, true, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, false, false, 0});
+    mock->outputSteps.push_back({S_OK, {}, 0, false, MFT_OUTPUT_DATA_BUFFER_STREAM_END, false, false, 0});
+
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+    std::vector<std::vector<uint8_t>> packets;
+    Encoder enc;
+    enc.setPacketCallback([&](const EncodedPacket& p) {
+        packets.emplace_back(p.data, p.data + p.size);
+    });
+    std::string err;
+    CHECK(EncoderTestAccess::attachMock(enc, mock.Get(), 64, 64, 200, &err));
+
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 0, true, &err));
+
+    // NO_SAMPLE consumes one output event without emitting a packet or error.
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->processOutputCalls.load() == 1);
+    CHECK(packets.empty());
+    CHECK(EncoderTestAccess::pendingOutputs(enc) == 1);
+    CHECK(!EncoderTestAccess::hasAsyncError(enc));
+
+    // FORMAT_CHANGE (0x100) must not be confused with NO_SAMPLE (0x300).
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->processOutputCalls.load() == 2);
+    CHECK(packets.size() == 1);
+    CHECK(packets[0] == (std::vector<uint8_t>{0x55}));
+    CHECK(EncoderTestAccess::pendingOutputs(enc) == 0);
+
+    // STREAM_END (0x200) fails fast instead of being ignored as NO_SAMPLE.
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->processOutputCalls.load() == 3);
+    CHECK(mock->unexpectedProcessOutputCalls.load() == 0);
+    CHECK(EncoderTestAccess::hasAsyncError(enc));
+}
+
+static void testAsyncNormalOutputCallsProcessOutputOncePerEvent(bool providesSamples) {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->enforceStrictOutputContract = true;
+    mock->providesSamples = providesSamples;
+    mock->outputSteps.push_back({S_OK, {0x01, 0x02}, 0, true, 0, false, false, 0});
+    mock->outputSteps.push_back({S_OK, {0x03, 0x04, 0x05}, 333333, false, 0, false, false, 0});
+
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+    std::vector<std::vector<uint8_t>> packets;
+    std::vector<int64_t> ptsList;
+    std::vector<bool> keyList;
+
+    Encoder enc;
+    enc.setPacketCallback([&](const EncodedPacket& p) {
+        packets.emplace_back(p.data, p.data + p.size);
+        ptsList.push_back(p.pts);
+        keyList.push_back(p.key);
+    });
+    std::string err;
+    CHECK(EncoderTestAccess::attachMock(enc, mock.Get(), 64, 64, 200, &err, providesSamples));
+
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 1000, true, &err));
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 4000, false, &err));
+
+    mock->firePendingEvent(METransformHaveOutput);
+    mock->firePendingEvent(METransformHaveOutput);
+
+    CHECK(mock->processOutputCalls.load() == 2);
+    CHECK(mock->unexpectedProcessOutputCalls.load() == 0);
+    CHECK(packets.size() == 2);
+    CHECK(packets[0] == (std::vector<uint8_t>{0x01, 0x02}));
+    CHECK(packets[1] == (std::vector<uint8_t>{0x03, 0x04, 0x05}));
+    CHECK(ptsList[0] == 1000);
+    CHECK(ptsList[1] == 4000);
+    CHECK(keyList[0]);
+    CHECK(!keyList[1]);
+    CHECK(enc.waitPending(200, &err));
+}
+
+static void testAsyncStreamChangeReconfigureFailureFailsFast() {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->enforceStrictOutputContract = true;
+    mock->setOutputTypeHr = MF_E_INVALIDMEDIATYPE;
+    mock->outputSteps.push_back({MF_E_TRANSFORM_STREAM_CHANGE, {}, 0, false, 0, false, false, 0});
+
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+    Encoder enc;
+    std::string err;
+    CHECK(EncoderTestAccess::attachMock(enc, mock.Get(), 64, 64, 200, &err));
+
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 0, true, &err));
+
+    const int beginCallsBefore = mock->beginGetEventCalls.load();
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(mock->processOutputCalls.load() == 1);
+    CHECK(mock->beginGetEventCalls.load() == beginCallsBefore);
+    CHECK(EncoderTestAccess::hasAsyncError(enc));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string waitErr;
+    CHECK(!enc.waitPending(500, &waitErr));
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+    CHECK(elapsedMs.count() < 200);
+    CHECK(waitErr.find("SetOutputType after stream change") != std::string::npos);
+}
+
+static void testAsyncRepeatedStreamChangeLoopFailsFast() {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->enforceStrictOutputContract = true;
+    mock->repeatLastStep = true;
+    mock->outputSteps.push_back({MF_E_TRANSFORM_STREAM_CHANGE, {}, 0, false, 0, false, false, 0});
+
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+    Encoder enc;
+    std::string err;
+    CHECK(EncoderTestAccess::attachMock(enc, mock.Get(), 64, 64, 200, &err));
+
+    mock->firePendingEvent(METransformNeedInput);
+    CHECK(enc.encodeNv12(nv12.data(), 0, true, &err));
+
+    for (int i = 0; i < 8; ++i) {
+        mock->firePendingEvent(METransformHaveOutput);
+        CHECK(!EncoderTestAccess::hasAsyncError(enc));
+    }
+    mock->firePendingEvent(METransformHaveOutput);
+    CHECK(EncoderTestAccess::hasAsyncError(enc));
+    CHECK(mock->unexpectedProcessOutputCalls.load() == 0);
+    CHECK(!enc.waitPending(200, &err));
+}
+
+static void testSyncStreamChangeRetriesImmediately() {
+    ComPtr<MockAsyncMft> mock;
+    mock.Attach(new MockAsyncMft());
+    mock->providesSamples = false;
+    mock->outputSteps.push_back({
+        MF_E_TRANSFORM_STREAM_CHANGE, {}, 0, false, 0, true, false, 2 * 1024 * 1024
+    });
+    mock->outputSteps.push_back({
+        S_OK, {0xAA, 0xBB, 0xCC}, 0, true, 0, false, false, 0
+    });
+    mock->outputSteps.push_back({MF_E_TRANSFORM_NEED_MORE_INPUT, {}, 0, false, 0, false, false, 0});
+
+    std::vector<uint8_t> nv12(64 * 64 * 3 / 2, 0x80);
+    std::vector<std::vector<uint8_t>> packets;
+    Encoder enc;
+    enc.setPacketCallback([&](const EncodedPacket& p) {
+        packets.emplace_back(p.data, p.data + p.size);
+    });
+    EncoderTestAccess::attachSyncMock(enc, mock.Get(), 64, 64, false);
+
+    std::string err;
+    CHECK(enc.encodeNv12(nv12.data(), 1234, true, &err));
+    CHECK(mock->processOutputCalls.load() == 3);
+    CHECK(mock->getOutputAvailableTypeCalls.load() == 1);
+    CHECK(mock->setOutputTypeCalls.load() == 1);
+    CHECK(mock->getOutputStreamInfoCalls.load() == 1);
+    CHECK(packets.size() == 1);
+    CHECK(packets[0] == (std::vector<uint8_t>{0xAA, 0xBB, 0xCC}));
+}
+
 int main() {
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     CHECK(SUCCEEDED(comHr) || comHr == RPC_E_CHANGED_MODE);
@@ -326,6 +519,15 @@ int main() {
     testHungOutputTimesOutAndDestroysFast();
     testLateCallbackAfterDestroyIsSafe();
     testHungProcessOutputDestroysAndCleansUpAfterUnblock();
+    testAsyncStreamChangeWaitsForNextHaveOutput();
+    testAsyncStreamChangeSelectsCompatibleCandidatePast16();
+    testAsyncStreamChangePreservesHdrColorAttributes();
+    testAsyncNoSampleAndStreamEndStatusHandling();
+    testAsyncNormalOutputCallsProcessOutputOncePerEvent(false);
+    testAsyncNormalOutputCallsProcessOutputOncePerEvent(true);
+    testAsyncStreamChangeReconfigureFailureFailsFast();
+    testAsyncRepeatedStreamChangeLoopFailsFast();
+    testSyncStreamChangeRetriesImmediately();
 
     MFShutdown();
     if (SUCCEEDED(comHr)) CoUninitialize();

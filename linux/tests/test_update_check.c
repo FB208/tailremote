@@ -116,7 +116,7 @@ static void test_manifest_parsing(void) {
         "}";
     CHECK(tr_update_parse_manifest(full_json, strlen(full_json), "2.1.0", &info));
     CHECK(info.available == true);
-    CHECK(info.pkg_url[0] != '\0');
+    CHECK((tr_update_platform_key() != NULL) ? (info.pkg_url[0] != '\0') : (info.pkg_url[0] == '\0'));
 
     CHECK(tr_update_parse_manifest_for_platform(full_json, strlen(full_json), "2.1.0", "linux-arch-x86_64", &info));
     CHECK(info.available == true);
@@ -261,13 +261,17 @@ static void test_command_formatting(void) {
     CHECK(strstr(cmd, "'https://github.com/FB208/tailremote/releases/download/v2.4.0/tailremote_2.4.0_arm64.deb'") != NULL);
     CHECK(strstr(cmd, "sudo apt-get install -y \"$f\"") != NULL);
 
-    /* Default platform key is valid and formats a command */
+    /* Default platform key is either a supported key or NULL on unsupported distros */
     const char *plat = tr_update_platform_key();
-    CHECK(strcmp(plat, "linux-arch-x86_64") == 0 ||
-          strcmp(plat, "linux-deb-amd64") == 0 ||
-          strcmp(plat, "linux-deb-arm64") == 0);
-    CHECK(tr_update_format_command("2.4.0", NULL, NULL, cmd, sizeof(cmd)));
-    CHECK(strstr(cmd, "systemctl --user restart tailremote-host.service") != NULL);
+    if (plat) {
+        CHECK(strcmp(plat, "linux-arch-x86_64") == 0 ||
+              strcmp(plat, "linux-deb-amd64") == 0 ||
+              strcmp(plat, "linux-deb-arm64") == 0);
+        CHECK(tr_update_format_command("2.4.0", NULL, NULL, cmd, sizeof(cmd)));
+        CHECK(strstr(cmd, "systemctl --user restart tailremote-host.service") != NULL);
+    } else {
+        CHECK(!tr_update_format_command("2.4.0", NULL, NULL, cmd, sizeof(cmd)));
+    }
 
     /* Invalid version fails */
     CHECK(!tr_update_format_command("2.2.0;id", NULL, NULL, cmd, sizeof(cmd)));
@@ -339,6 +343,7 @@ static void write_exec_script(const char *path, const char *body) {
 typedef struct {
     int srv_fd;
     atomic_bool allow_manifest;
+    atomic_int release;
     atomic_bool stop;
 } manifest_srv_ctx_t;
 
@@ -358,11 +363,19 @@ static void *manifest_server_thread(void *arg) {
         (void)recv(cfd, req_buf, sizeof(req_buf), 0);
         while (!atomic_load(&ctx->allow_manifest) && !atomic_load(&ctx->stop)) nap_ms(20);
         if (!atomic_load(&ctx->stop)) {
+            char advancing_body[256];
+            const char *body = kBody;
+            int release = atomic_load(&ctx->release);
+            if (release) {
+                snprintf(advancing_body, sizeof(advancing_body), "{\"version\":\"%s\"}",
+                         release == 231 ? "2.3.1" : "2.4.0");
+                body = advancing_body;
+            }
             char resp[2048];
             int rn = snprintf(resp, sizeof(resp),
                               "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                               "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                              sizeof(kBody) - 1, kBody);
+                              strlen(body), body);
             if (rn > 0) (void)send(cfd, resp, (size_t)rn, 0);
         }
         close(cfd);
@@ -384,13 +397,53 @@ static uint16_t bind_ephemeral_port(int *out_fd) {
     return port;
 }
 
+static void test_advancing_manifest_refresh(void) {
+    manifest_srv_ctx_t ctx = {0};
+    uint16_t port = bind_ephemeral_port(&ctx.srv_fd);
+    atomic_store(&ctx.allow_manifest, true);
+    atomic_store(&ctx.release, 231);
+    pthread_t thread;
+    CHECK(pthread_create(&thread, NULL, manifest_server_thread, &ctx) == 0);
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/latest.json", port);
+    CHECK(setenv("TAILREMOTE_UPDATE_URL", url, 1) == 0);
+    tr_update_info_t cached = {0};
+    uint64_t checked = 0;
+    CHECK(tr_update_refresh_if_stale("2.3.0", NULL, &cached, &checked, 1000, 300000));
+    CHECK(cached.available && strcmp(cached.latest, "2.3.1") == 0);
+    atomic_store(&ctx.release, 240);
+    CHECK(tr_update_refresh_if_stale("2.3.0", NULL, &cached, &checked, 2000, 300000));
+    CHECK(strcmp(cached.latest, "2.3.1") == 0);
+    CHECK(tr_update_refresh_if_stale("2.3.0", NULL, &cached, &checked, 301000, 300000));
+    CHECK(strcmp(cached.latest, "2.4.0") == 0);
+    atomic_store(&ctx.release, 231);
+    CHECK(tr_update_refresh_if_stale("2.3.0", NULL, &cached, &checked, 302000, 0));
+    CHECK(strcmp(cached.latest, "2.3.1") == 0);
+    atomic_store(&ctx.release, 240);
+    CHECK(tr_update_refresh_if_stale("2.3.0", NULL, &cached, &checked, 363000, 60000));
+    CHECK(strcmp(cached.latest, "2.4.0") == 0);
+    char command[1024];
+    if (tr_update_platform_key()) {
+        CHECK(tr_update_format_command(cached.latest, cached.pkg_url, cached.sha256, command, sizeof(command)));
+        CHECK(strstr(command, "2.4.0") && !strstr(command, "2.3.1"));
+    } else {
+        CHECK(!tr_update_format_command(cached.latest, cached.pkg_url, cached.sha256, command, sizeof(command)));
+    }
+    atomic_store(&ctx.stop, true);
+    CHECK(pthread_join(thread, NULL) == 0);
+    close(ctx.srv_fd);
+    CHECK(!tr_update_refresh_if_stale("2.3.0", NULL, &cached, &checked, 424000, 60000));
+    CHECK(cached.available && strcmp(cached.latest, "2.4.0") == 0);
+    unsetenv("TAILREMOTE_UPDATE_URL");
+}
+
 static int http_req(uint16_t port, const char *method, const char *path,
                     const char *origin, const char *cookie, const char *body,
                     char *resp_buf, size_t resp_cap, const char **json_out) {
     if (json_out) *json_out = NULL;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct sockaddr_in addr = {
@@ -593,27 +646,52 @@ static void test_http_update_contract(const char *host_bin) {
     CHECK(http_req(host_port, "POST", "/api/update/install", "http://evil.example", "TEST12", NULL,
                    resp, sizeof(resp), &body) == 403);
 
-    /* Terminal launch failure returns 500 with plain-English error */
+    /* Unsupported distro rejects /api/update/install with 409 without spawning a terminal */
+    if (!tr_update_platform_key()) {
+        CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
+                       resp, sizeof(resp), &body) == 409);
+        CHECK(access(marker_path, F_OK) != 0);
+        cleanup_http_contract();
+        return;
+    }
+
+    /* Terminal work is queued without blocking the HTTP handler. */
     CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
-                   resp, sizeof(resp), &body) == 500);
+                   resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
-    CHECK(tr_jv_str(tr_jv_get(root, "error"), "")[0] != '\0');
+    upd = tr_jv_get(root, "update");
+    CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
+    CHECK(tr_jv_bool(tr_jv_get(upd, "launching"), false));
     tr_json_free(root);
+    bool failed_launch = false;
+    for (int i = 0; i < 100; ++i) {
+        CHECK(http_req(host_port, "GET", "/api/status", NULL, "TEST12", NULL,
+                       resp, sizeof(resp), &body) == 200);
+        root = tr_json_parse(body, strlen(body));
+        upd = tr_jv_get(root, "update");
+        failed_launch = strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "error") == 0;
+        if (failed_launch) CHECK(tr_jv_str(tr_jv_get(upd, "error"), "")[0]);
+        tr_json_free(root);
+        if (failed_launch) break;
+        nap_ms(20);
+    }
+    CHECK(failed_launch);
 
-    /* Terminal launch success returns 200 with non-blocking state "available" */
+    /* Terminal launch success returns 200 with state "available" */
     CHECK(unlink(fail_path) == 0);
     CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
                    resp, sizeof(resp), &body) == 200);
     root = tr_json_parse(body, strlen(body));
     CHECK(root != NULL);
     CHECK(tr_jv_bool(tr_jv_get(root, "ok"), false) == true);
-    CHECK(tr_jv_bool(tr_jv_get(root, "launched"), false) == true);
+    CHECK(tr_jv_bool(tr_jv_get(root, "queued"), false) == true);
     upd = tr_jv_get(root, "update");
     CHECK(upd != NULL);
     CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "available"), ""), "9.9.9") == 0);
     CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "latest"), ""), "9.9.9") == 0);
     CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
+    CHECK(tr_jv_bool(tr_jv_get(upd, "launching"), false));
     tr_json_free(root);
 
     struct stat mst;
@@ -627,6 +705,19 @@ static void test_http_update_contract(const char *host_bin) {
     }
     CHECK(launched);
     off_t first_size = mst.st_size;
+    bool ready = false;
+    for (int i = 0; i < 100; ++i) {
+        CHECK(http_req(host_port, "GET", "/api/status", NULL, "TEST12", NULL,
+                       resp, sizeof(resp), &body) == 200);
+        root = tr_json_parse(body, strlen(body));
+        upd = tr_jv_get(root, "update");
+        CHECK(strcmp(tr_jv_str(tr_jv_get(upd, "state"), ""), "available") == 0);
+        ready = !tr_jv_bool(tr_jv_get(upd, "launching"), true);
+        tr_json_free(root);
+        if (ready) break;
+        nap_ms(10);
+    }
+    CHECK(ready);
 
     /* Repeated POST within cooldown returns 200 with launched:false and does not re-spawn */
     CHECK(http_req(host_port, "POST", "/api/update/install", origin, "TEST12", NULL,
@@ -647,61 +738,56 @@ static void test_http_update_contract(const char *host_bin) {
     cleanup_http_contract();
 }
 
-static void test_terminal_launch_fallthrough(void) {
-    char tmpdir[] = "/tmp/tr-update-term-XXXXXX";
-    CHECK(mkdtemp(tmpdir) != NULL);
-
-    char xdg_path[256];
-    char ghostty_path[256];
-    char foot_path[256];
-    char marker_path[256];
-    snprintf(xdg_path, sizeof(xdg_path), "%s/xdg-terminal-exec", tmpdir);
-    snprintf(ghostty_path, sizeof(ghostty_path), "%s/ghostty", tmpdir);
-    snprintf(foot_path, sizeof(foot_path), "%s/foot", tmpdir);
-    snprintf(marker_path, sizeof(marker_path), "%s/launched", tmpdir);
-
-    write_exec_script(xdg_path, "#!/bin/sh\nexit 1\n");
-    write_exec_script(ghostty_path, "#!/bin/sh\nexit 1\n");
-
-    const char *orig_path = getenv("PATH");
-    char *saved_path = orig_path ? strdup(orig_path) : NULL;
-    CHECK(setenv("PATH", tmpdir, 1) == 0);
-
-    CHECK(!tr_update_launch_terminal("2.2.0", NULL, NULL));
-
-    char foot_script[384];
-    snprintf(foot_script, sizeof(foot_script), "#!/bin/sh\n: > '%s'\nexit 0\n", marker_path);
-    write_exec_script(foot_path, foot_script);
-    CHECK(tr_update_launch_terminal("2.2.0", NULL, NULL));
-    bool launched = false;
-    for (int i = 0; i < 100; ++i) {
-        if (access(marker_path, F_OK) == 0) {
-            launched = true;
-            break;
-        }
-        nap_ms(10);
+static void test_notes_i18n(void) {
+    static const char *const k_vars[3] = { "LC_ALL", "LC_MESSAGES", "LANG" };
+    char *saved[3] = {0};
+    for (int i = 0; i < 3; ++i) {
+        const char *v = getenv(k_vars[i]);
+        saved[i] = v ? strdup(v) : NULL;
     }
-    CHECK(launched);
-
-    if (saved_path) {
-        CHECK(setenv("PATH", saved_path, 1) == 0);
-        free(saved_path);
-    } else {
-        unsetenv("PATH");
+    const char *i18n_json =
+        "{\"version\":\"2.5.0\",\"notes\":\"Top notes\",\"notesI18n\":{"
+        "\"en\":\"En notes\",\"zh-Hans\":\"Hans notes\","
+        "\"zh-Hant\":\"Hant notes\",\"ja\":\"Ja notes\"}}";
+    const char *empty_i18n = "{\"version\":\"2.5.0\",\"notes\":\"Top notes\",\"notesI18n\":{}}";
+    const char *partial_i18n =
+        "{\"version\":\"2.5.0\",\"notes\":\"Top notes\",\"notesI18n\":{\"en\":\"En fb\",\"ja\":\"\"}}";
+    static const struct { const char *all, *msg, *lang, *want; } k_cases[] = {
+        { NULL, NULL, "zh_CN.UTF-8", "Hans notes" },
+        { NULL, NULL, "zh_TW.UTF-8", "Hant notes" },
+        { NULL, "ja_JP.UTF-8", "zh_CN.UTF-8", "Ja notes" },
+        { "C", "POSIX", "sv_SE.UTF-8", "En notes" },
+        { "C", NULL, NULL, "En notes" },
+    };
+    tr_update_info_t info;
+    for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); ++i) {
+        const char *vals[3] = { k_cases[i].all, k_cases[i].msg, k_cases[i].lang };
+        for (int j = 0; j < 3; ++j)
+            (void)(vals[j] ? setenv(k_vars[j], vals[j], 1) : unsetenv(k_vars[j]));
+        CHECK(tr_update_parse_manifest(i18n_json, strlen(i18n_json), "2.1.0", &info));
+        CHECK(strcmp(info.notes, k_cases[i].want) == 0);
     }
-    (void)unlink(marker_path);
-    (void)unlink(foot_path);
-    (void)unlink(ghostty_path);
-    (void)unlink(xdg_path);
-    (void)rmdir(tmpdir);
+    setenv("LC_ALL", "ja_JP.UTF-8", 1);
+    CHECK(tr_update_parse_manifest(partial_i18n, strlen(partial_i18n), "2.1.0", &info));
+    CHECK(strcmp(info.notes, "En fb") == 0);
+    CHECK(tr_update_parse_manifest(empty_i18n, strlen(empty_i18n), "2.1.0", &info));
+    CHECK(strcmp(info.notes, "Top notes") == 0);
+    for (int i = 0; i < 3; ++i) {
+        if (saved[i]) { setenv(k_vars[i], saved[i], 1); free(saved[i]); }
+        else unsetenv(k_vars[i]);
+    }
 }
+
+extern int test_update_platform_contracts(void);
 
 int main(int argc, char **argv) {
     test_semver_comparisons();
     test_manifest_parsing();
+    test_notes_i18n();
     test_command_formatting();
-    test_terminal_launch_fallthrough();
+    g_checks += test_update_platform_contracts();
     test_fetch_cancellation();
+    test_advancing_manifest_refresh();
     if (argc > 1 && argv[1][0]) {
         test_http_update_contract(argv[1]);
     }

@@ -41,6 +41,7 @@ struct tr_portal_session;
 tr_input_t *tr_input_create(void);
 tr_input_t *tr_input_create_for_display(const char *display_id);
 void tr_input_set_output(tr_input_t *in, const char *display_id);
+void tr_input_set_portal_stream(tr_input_t *in, struct tr_portal_session *portal, uint32_t node);
 void tr_input_set_portal_session(tr_input_t *in, struct tr_portal_session *portal);
 void tr_input_destroy(tr_input_t *in);
 
@@ -62,6 +63,8 @@ void tr_input_release_all(tr_input_t *in);
 
 /* Keep Hyprland / hypridle awake while a viewer session is active. */
 void tr_input_set_idle_inhibit(tr_input_t *in, bool active);
+
+bool tr_clipboard_can_poll(void);
 
 /* Rich clipboard via ext-data-control-v1 / zwlr-data-control-v1.
  * On success, *data_out is heap-allocated and NUL-terminated at (*data_out)[*len_out]; caller frees *data_out. */

@@ -43,10 +43,10 @@ bool extractProtectedPayloadFromSetupExe(const std::wstring &setupExePath,
         return false;
     }
     std::vector<uint8_t> tarData(static_cast<size_t>(hdr.uncompressedSize));
-    std::vector<uint16_t> probs((hdr.probsBytes + 1u) / sizeof(uint16_t));
+    std::vector<uint16_t> workspace((hdr.probsBytes + 1u) / sizeof(uint16_t));
     int okDecomp = TrLzmaBcjDecode(static_cast<const uint8_t *>(resData), resSize,
                                    tarData.data(), tarData.size(),
-                                   probs.data(), probs.size() * sizeof(uint16_t));
+                                   workspace.data(), workspace.size() * sizeof(uint16_t));
     FreeLibrary(modGuard.h);
     modGuard.h = nullptr;
     if (!okDecomp) {

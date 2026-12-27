@@ -133,6 +133,9 @@ typedef struct {
     int key_count;
     int32_t key_codes[64];
     uint32_t key_states[64];
+    int axis_count;
+    double last_axis_dx;
+    double last_axis_dy;
 } input_release_sink_t;
 
 static void sink_ref(void *ctx) { ((input_release_sink_t *)ctx)->refs++; }
@@ -143,7 +146,13 @@ static void sink_stream_size(void *ctx, uint32_t *w, uint32_t *h) {
     if (h) *h = 1080u;
 }
 static int sink_motion_abs(void *ctx, double x, double y) { (void)ctx; (void)x; (void)y; return 0; }
-static int sink_axis(void *ctx, double dx, double dy) { (void)ctx; (void)dx; (void)dy; return 0; }
+static int sink_axis(void *ctx, double dx, double dy) {
+    input_release_sink_t *s = (input_release_sink_t *)ctx;
+    s->axis_count++;
+    s->last_axis_dx = dx;
+    s->last_axis_dy = dy;
+    return 0;
+}
 static int sink_keysym(void *ctx, int32_t sym, uint32_t state) { (void)ctx; (void)sym; (void)state; return 0; }
 
 static int sink_button(void *ctx, int32_t code, uint32_t state) {
@@ -193,6 +202,11 @@ static void test_portal_input_release(void) {
     tr_input_portal_magnify(&p, TR_MAGNIFY_BEGIN, true, 0.5, 0.5, 0.5);
     TR_CHECK(sink.button_count == 2);
     TR_CHECK(sink.key_count == 3);
+
+    tr_input_portal_mouse_wheel(&p, 100.0, -120.0);
+    TR_CHECK(sink.axis_count == 2);
+    TR_CHECK(sink.last_axis_dx > 29.9 && sink.last_axis_dx < 30.1);
+    TR_CHECK(sink.last_axis_dy < -35.9 && sink.last_axis_dy > -36.1);
 
     tr_input_portal_release_all(&p);
     TR_CHECK(sink.button_count == 4);
@@ -293,7 +307,73 @@ static void test_virtual_restore_token_isolation(void) {
     unsetenv("XDG_CONFIG_HOME");
 }
 
-int main(void) {
+#ifdef TAILREMOTE_HAS_PIPEWIRE
+#include <spa/buffer/buffer.h>
+#include <spa/buffer/meta.h>
+
+void test_hdr_negotiation(void);
+void test_hdr_cursor(void);
+
+static void test_cursor_metadata(void) {
+    struct {
+        struct spa_meta_cursor cursor;
+        struct spa_meta_bitmap bitmap;
+        uint8_t pixels[32];
+    } data = {0};
+    data.cursor.id = 1;
+    data.cursor.bitmap_offset = sizeof(data.cursor);
+    data.bitmap.format = SPA_VIDEO_FORMAT_RGBA;
+    data.bitmap.size = SPA_RECTANGLE(2, 2);
+    data.bitmap.stride = 16;
+    data.bitmap.offset = sizeof(data.bitmap);
+    memset(data.pixels, 255, sizeof(data.pixels));
+    struct spa_meta meta = {SPA_META_Cursor, sizeof(data), &data};
+    struct spa_buffer buffer = {.n_metas = 1, .metas = &meta};
+    tr_pw_cursor_state_t state;
+    tr_pw_cursor_state_init(&state, false);
+    int32_t x = 0, y = 0;
+    bool has_pos = false;
+    tr_pw_update_cursor_meta(&state, &buffer, &x, &y, &has_pos);
+    TR_CHECK(state.shape_known && state.shape == 0 && state.bitmap_hash != 0);
+    TR_CHECK(has_pos);
+    uint64_t hash = state.bitmap_hash;
+    data.cursor.bitmap_offset = 0;
+    data.cursor.position.x = 37;
+    memset(data.pixels, 0, sizeof(data.pixels));
+    tr_pw_update_cursor_meta(&state, &buffer, &x, &y, &has_pos);
+    TR_CHECK(state.bitmap_hash == hash && x == 37);
+    data.cursor.bitmap_offset = UINT32_MAX;
+    tr_pw_update_cursor_meta(&state, &buffer, &x, &y, &has_pos);
+    TR_CHECK(state.bitmap_hash == hash);
+    data.cursor.bitmap_offset = sizeof(data.cursor);
+    data.bitmap.offset = UINT32_MAX;
+    tr_pw_update_cursor_meta(&state, &buffer, &x, &y, &has_pos);
+    data.cursor.id = 0;
+    tr_pw_update_cursor_meta(&state, &buffer, &x, &y, &has_pos);
+    TR_CHECK(state.bitmap_hash == hash);
+    tr_pw_cursor_state_destroy(&state);
+}
+#endif
+
+void test_portal_streams(void);
+
+int main(int argc, char **argv) {
+#ifdef TAILREMOTE_HAS_SDBUS
+    if (argc == 2 && strcmp(argv[1], "--gnome") == 0) {
+        extern void test_portal_gnome(void);
+        test_portal_gnome();
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
+    test_portal_streams();
+#ifdef TAILREMOTE_HAS_PIPEWIRE
+    test_cursor_metadata();
+    test_hdr_negotiation();
+    test_hdr_cursor();
+#endif
     test_restore_token_persistence();
     test_virtual_restore_token_isolation();
     test_pipewire_format_and_layout();

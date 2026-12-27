@@ -224,10 +224,20 @@ LRESULT handlePanelAppMessage(HWND w, UINT msg, WPARAM a, LPARAM b) {
     case updateChecked: {
         std::unique_ptr<tv::updater::CheckResult> res((tv::updater::CheckResult *)b);
         updateCheckBusy = false;
+        const bool manual = a != 0;
+        const bool manualPending = dialogs.updateCheckManualPending;
+        dialogs.updateCheckManualPending = false;
         if (!window || !IsWindow(w) || !res)
             return 0;
-        bool manual = a != 0;
+        if (!manual && manualPending) {
+            startUpdateCheck(true);
+            return 0;
+        }
         if (!res->ok) {
+            if (manual && model.updateState == "available") {
+                promptAvailableUpdate();
+                return 0;
+            }
             if (manual) {
                 auto body = tv::i18n::format(T(tv::i18n::Key::UpdateCheckFailedBodyFmt), L"{error}",
                                              tv::i18n::toWide(res->error));

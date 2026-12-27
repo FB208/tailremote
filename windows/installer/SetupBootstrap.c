@@ -215,15 +215,15 @@ void WINAPI wWinMainCRTStartup(void) {
     }
     SIZE_T tarSize = (SIZE_T)hdr.uncompressedSize;
     uint8_t *tarBuf = (uint8_t *)VirtualAlloc(NULL, tarSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    void *probsBuf = VirtualAlloc(NULL, hdr.probsBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!tarBuf || !probsBuf) {
+    void *workspace = VirtualAlloc(NULL, hdr.probsBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!tarBuf || !workspace) {
         if (tarBuf) VirtualFree(tarBuf, 0, MEM_RELEASE);
-        if (probsBuf) VirtualFree(probsBuf, 0, MEM_RELEASE);
+        if (workspace) VirtualFree(workspace, 0, MEM_RELEASE);
         fail_msg(L"Out of memory while extracting installer.", silent);
         ExitProcess(1);
     }
-    int dOk = TrLzmaBcjDecode((const uint8_t *)resData, resSize, tarBuf, tarSize, probsBuf, hdr.probsBytes);
-    VirtualFree(probsBuf, 0, MEM_RELEASE);
+    int dOk = TrLzmaBcjDecode((const uint8_t *)resData, resSize, tarBuf, tarSize, workspace, hdr.probsBytes);
+    VirtualFree(workspace, 0, MEM_RELEASE);
     if (!dOk) {
         VirtualFree(tarBuf, 0, MEM_RELEASE);
         fail_msg(L"Failed to decompress installer payload.", silent);

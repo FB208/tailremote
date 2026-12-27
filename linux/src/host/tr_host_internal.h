@@ -6,9 +6,11 @@
 #include "tr_update.h"
 #include "tr_audio.h"
 #include "tr_capture.h"
+#include "capture/tr_portal_session.h"
 #include "tr_encoder.h"
 #include "tailhttp/tailhttp.h"
 #include "tr_input.h"
+#include "input/tr_stylus_uinput.h"
 #include "tr_json.h"
 #include "tr_omarchy.h"
 #include "tr_tailscale.h"
@@ -40,18 +42,26 @@ typedef struct {
 } auth_fail_entry_t;
 
 typedef struct tr_session {
+    struct tr_focus_worker *focus;
     bool in_use;
     char id[40];
     char owner[64];
     char client_id[65];
     char display_id[64];
-    char host_ip[64];
+    char host_ips[8][64];
+    size_t host_ip_count;
     bool direct;
     int fps;
     uint32_t max_bitrate_bps;
     bool show_cursor;
+    bool clipboard_ready;
+    uint64_t clipboard_revision;
+    bool cursor_shape_sent;
+    uint8_t cursor_shape;
     bool audio_enabled;
     tr_codec_t codec;
+    bool hdr_requested;
+    bool hdr;
     tr_capture_limits_t capture_limits;
     uint32_t max_capture_width;
     uint32_t max_capture_height;
@@ -65,6 +75,12 @@ typedef struct tr_session {
     tr_input_t *input;
 
     pthread_mutex_t media_mu;
+    pthread_cond_t capture_idle;
+    unsigned captures_draining;
+    pthread_t startup_thread;
+    bool startup_started;
+    bool startup_done;
+    atomic_bool startup_failed;
     atomic_bool force_idr;
     atomic_bool connected;
     atomic_bool pacer_active;
@@ -83,12 +99,22 @@ typedef struct tr_session {
     char backend[64];
     char last_error[128];
     bool codec_renegotiate_sent;
-    int64_t first_video_pts_us;
-    int64_t first_audio_pts_us;
     uint32_t last_pointer_seq;
+    tr_stylus_uinput_t stylus;
 } tr_session_t;
 
+struct tr_host_lock;
+void tr_host_lock_start(tr_host_t *host);
+void tr_host_lock_stop(tr_host_t *host);
+void tr_host_handle_unlock(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req);
+
 struct tr_host {
+    struct tr_host_lock *lock_watch;
+    bool session_locked;
+    bool can_unlock;
+    unsigned unlock_failures;
+    uint64_t unlock_window_ms;
+    bool unlock_busy;
     tr_host_config_t cfg;
     char web_dir[PATH_MAX];
     char hostname[128];
@@ -110,9 +136,14 @@ struct tr_host {
     tr_transfer_t *transfer;
     tr_input_t *input;
     tr_ts_status_t ts;
+    void *peer_cache;
     tr_omarchy_theme_t omarchy;
     tr_sleep_inhibit_t sleep_inhibit;
     tr_update_info_t update;
+    uint64_t update_checked_ms;
+    bool update_refresh_requested;
+    bool update_install_requested;
+    char update_error[128];
     bool update_launching;
     uint64_t update_launch_ms;
     char notified_update_version[64];
@@ -147,6 +178,7 @@ bool tr_host_is_short_direct_token(const char *token);
 bool tr_host_direct_token_matches(const char *candidate, const char *expected);
 void tr_host_format_direct_share_url(const char *ip, uint16_t port, const char *token,
                                      char *out, size_t cap);
+bool tr_host_refresh_tailscale_state(tr_host_t *host, bool force_query);
 void tr_host_refresh_idle_inhibit_locked(tr_host_t *host);
 void tr_host_sync_sleep_inhibit(tr_host_t *host);
 bool tr_host_detach_session_locked(tr_host_t *host, tr_session_t *s);
@@ -163,7 +195,7 @@ void tr_host_sync_direct_mdns(tr_host_t *host);
 int tr_host_start_http(tr_host_t *host);
 
 /* tr_host_status.c */
-void tr_host_write_display_json(tr_jb_t *jb, const tr_display_t *d);
+void tr_host_write_display_json(tr_jb_t *jb, const tr_display_t *d, bool hdr, tr_capture_backend_t backend);
 void tr_host_handle_status(tr_host_t *host, tailhttp_conn_t *conn,
                            const tailhttp_req_t *req, bool is_direct_req);
 void tr_host_handle_update_install(tr_host_t *host, tailhttp_conn_t *conn);
@@ -175,6 +207,8 @@ void tr_host_handle_wake(tr_host_t *host, tailhttp_conn_t *conn,
                          const tailhttp_req_t *req, bool is_direct_req, bool local);
 
 /* tr_host_peers.c */
+void tr_host_peers_cancel(tr_host_t *host);
+void tr_host_peers_stop(tr_host_t *host);
 void tr_host_handle_peers(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req);
 
 /* tr_host_media.c */
@@ -183,6 +217,7 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
 tailrtc_t *tr_host_create_rtc(tr_session_t *s);
 tr_capture_t *tr_host_create_capture(tr_session_t *s);
 void tr_host_start_audio(tr_session_t *s);
+void *tr_host_start_media(void *userdata);
 void tr_host_teardown_session_resources(tr_session_t *s);
 
 /* tr_host_offer.c */
@@ -203,3 +238,10 @@ void tr_host_handle_drop_target(tr_host_t *host, tailhttp_conn_t *conn, const ta
 void tr_host_handle_clipboard(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req);
 void tr_host_handle_clipboard_image(tr_host_t *host, tailhttp_conn_t *conn);
 void tr_host_handle_upload(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req);
+
+void tr_host_media_cursor_shape(tr_session_t *s, uint8_t shape);
+
+void tr_host_focus_start(tr_session_t *s);
+void tr_host_focus_request(tr_session_t *s);
+void tr_host_focus_stop(tr_session_t *s);
+void tr_host_focus_destroy(tr_session_t *s);

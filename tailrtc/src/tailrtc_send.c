@@ -1,6 +1,34 @@
 #include "tailrtc_internal.h"
 
 #include <string.h>
+#if defined(__APPLE__)
+#include <time.h>
+#endif
+
+uint64_t tailrtc_media_now_ms(void)
+{
+#if defined(__APPLE__)
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL;
+#else
+    return tailrtc_now_ms();
+#endif
+}
+
+void tailrtc_set_media_clock(tailrtc_t *rtc, uint64_t host_time_ns)
+{
+    if (!rtc) {
+        return;
+    }
+    uint64_t now_ms = host_time_ns / 1000000ULL;
+    uint64_t seconds = host_time_ns / 1000000000ULL;
+    uint64_t remainder = host_time_ns % 1000000000ULL;
+    tailrtc_mutex_lock(&rtc->send_lock);
+    rtc->rtp_sender.clock_mono_ms = now_ms;
+    rtc->rtp_sender.clock_rtp_ts = (uint32_t)(seconds * 90000ULL + remainder * 90000ULL / 1000000000ULL);
+    rtc->audio_rtp_sender.clock_mono_ms = now_ms;
+    rtc->audio_rtp_sender.clock_rtp_ts = (uint32_t)(seconds * 48000ULL + remainder * 48000ULL / 1000000000ULL);
+    tailrtc_mutex_unlock(&rtc->send_lock);
+}
 
 int tailrtc_send_audio_packet(tailrtc_t *rtc,
                               const uint8_t *opus_data,
@@ -203,7 +231,7 @@ int tailrtc_send_video_frame_ex(tailrtc_t *rtc, const tailrtc_video_frame_t *fra
             &ctx);
     }
     if (pkts > 0) {
-        rtc->rtp_sender.last_rtp_mono_ms = ctx.enqueue_ms;
+        rtc->rtp_sender.last_rtp_mono_ms = tailrtc_media_now_ms();
     }
     tailrtc_mutex_unlock(&rtc->send_lock);
 

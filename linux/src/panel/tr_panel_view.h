@@ -222,6 +222,7 @@ typedef enum {
     TR_HIT_SETTINGS_CHECK,
     TR_HIT_CLOSE_BTN,
     TR_HIT_COPY_BTN,
+    TR_HIT_GET_TAILSCALE,
     TR_HIT_AI_FIX,
     TR_HIT_QR_BADGE,
     TR_HIT_DIRECT_TOGGLE,
@@ -254,6 +255,7 @@ typedef struct {
     double content_y;
     double content_w;
     double content_h;
+    tr_rect_t body_viewport;
     tr_rect_t header;
     tr_rect_t seg_track;
     tr_rect_t tab_tailscale;
@@ -271,6 +273,8 @@ typedef struct {
     /* Tailscale tab controls */
     tr_rect_t qr_badge;
     tr_rect_t copy_btn;
+    double ts_link_prefix_w;
+    double ts_link_text_h;
     /* Direct Network (LAN / VPN) tab controls */
     tr_rect_t direct_toggle;
     tr_rect_t direct_port_pill;
@@ -306,14 +310,17 @@ tr_rgba_t tr_panel_pick_wcag_button_fg(tr_rgba_t button_bg);
 void tr_panel_build_palette(const tr_omarchy_theme_t *theme, tr_palette_t *p);
 int tr_panel_compute_shadow_pad(bool compositor_sized, bool server_decorations, bool is_omarchy_hypr);
 void tr_panel_preferred_size(const tr_panel_state_t *st, int *out_w, int *out_h);
-void tr_panel_compute_layout(int w, int h, const tr_panel_state_t *st, tr_layout_t *l);
+void tr_panel_compute_layout(const tr_gfx_t *g, int w, int h, const tr_panel_state_t *st, tr_layout_t *l);
 tr_rect_t tr_panel_peer_row_rect(const tr_layout_t *l, size_t idx, double scroll_y);
 tr_rect_t tr_panel_peer_action_btn_rect(const tr_rect_t *row);
 tr_rect_t tr_panel_peer_name_hit_rect(const tr_rect_t *row, const tr_rect_t *btn);
-double tr_panel_max_peers_scroll(const tr_layout_t *l, size_t peer_count);
+double tr_panel_max_content_scroll(const tr_layout_t *l);
+bool tr_panel_scrollbar(const tr_layout_t *l, double scroll_y, tr_rect_t *track, tr_rect_t *thumb);
 tr_hit_t tr_panel_hit_test(const tr_layout_t *l, const tr_panel_state_t *st,
                            double scroll_y, double x, double y);
 
+bool tr_panel_focus_target(const tr_layout_t *l, const tr_panel_state_t *st, int index,
+                           tr_hit_t *hit, tr_rect_t *rect, bool *body);
 void tr_panel_set_color(const tr_gfx_t *g, cairo_t *cr, tr_rgba_t c);
 void tr_panel_path_rounded_rect(const tr_gfx_t *g, cairo_t *cr,
                                 double x, double y, double w, double h, double r);
@@ -359,6 +366,8 @@ void tr_panel_draw_dot_label(const tr_gfx_t *g, cairo_t *cr,
                              double x, double y, double w,
                              tr_rgba_t dot_col, tr_rgba_t text_col,
                              const char *text, const tr_text_style_t *style);
+tr_hit_kind_t tr_panel_tailscale_action(const tr_panel_state_t *st);
+
 void tr_panel_draw_secondary_btn(const tr_gfx_t *g, cairo_t *cr, tr_rect_t r,
                                  const char *label, bool disabled, bool hot, bool pressed,
                                  const tr_text_style_t *style, const tr_palette_t *pal);
@@ -398,4 +407,5 @@ void tr_panel_draw_settings_menu(const tr_gfx_t *g, cairo_t *cr,
 void tr_panel_render(const tr_gfx_t *g, cairo_t *cr, double scale_x, double scale_y,
                      tr_layout_t *l, const tr_palette_t *pal,
                      const tr_panel_state_t *st, double scroll_y,
-                     tr_hit_t hovered, tr_hit_t pressed, int64_t now_ms);
+                     tr_hit_t hovered, tr_hit_t pressed, tr_hit_t focused,
+                     int64_t now_ms, int64_t now_epoch);

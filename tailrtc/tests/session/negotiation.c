@@ -403,3 +403,59 @@ void run_h265_main10_negotiation_scenario(void)
     CHECK(strstr(answer_sdp, "profile-id=1") != NULL);
     tailrtc_destroy(rtc_main);
 }
+
+void run_ipv4_only_socket_candidate_filter_scenario(void)
+{
+    const char *dual_ips[] = {"100.64.0.10", "fd7a:115c:a1e0::10"};
+    const char *v6_only_ips[] = {"fd7a:115c:a1e0::10"};
+    char answer_sdp[4096];
+    tailrtc_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+
+    const char *offer =
+        "v=0\r\n"
+        "o=- 6003 2 IN IP4 127.0.0.1\r\n"
+        "s=-\r\n"
+        "t=0 0\r\n"
+        "a=group:BUNDLE 0\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 104\r\n"
+        "c=IN IP4 127.0.0.1\r\n"
+        "a=ice-ufrag:candufrag\r\n"
+        "a=ice-pwd:candpassword123456789012\r\n"
+        "a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n"
+        "a=setup:active\r\n"
+        "a=mid:0\r\n"
+        "a=recvonly\r\n"
+        "a=rtcp-mux\r\n"
+        "a=rtpmap:104 H264/90000\r\n"
+        "a=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n";
+
+    /* Dual-stack socket emits both IPv4 and IPv6 candidates with IPv4 first. */
+    tailrtc_t *rtc_dual = tailrtc_create(&cfg);
+    CHECK(rtc_dual != NULL);
+    if (rtc_dual->is_dual_stack) {
+        CHECK(tailrtc_handle_offer(rtc_dual, offer, dual_ips, 2, answer_sdp, sizeof(answer_sdp)) == 0);
+        const char *c4 = strstr(answer_sdp, "c=IN IP4 100.64.0.10");
+        const char *cand4 = strstr(answer_sdp, "100.64.0.10 ");
+        const char *cand6 = strstr(answer_sdp, "fd7a:115c:a1e0::10 ");
+        CHECK(c4 != NULL && cand4 != NULL && cand6 != NULL);
+        CHECK(cand4 < cand6);
+    }
+    tailrtc_destroy(rtc_dual);
+
+    /* IPv4-only fallback socket strips IPv6 candidates from the answer. */
+    tailrtc_t *rtc_v4 = tailrtc_create(&cfg);
+    CHECK(rtc_v4 != NULL);
+    rtc_v4->is_dual_stack = 0;
+    CHECK(tailrtc_handle_offer(rtc_v4, offer, dual_ips, 2, answer_sdp, sizeof(answer_sdp)) == 0);
+    CHECK(strstr(answer_sdp, "100.64.0.10 ") != NULL);
+    CHECK(strstr(answer_sdp, "fd7a:115c:a1e0::10") == NULL);
+    tailrtc_destroy(rtc_v4);
+
+    /* IPv4-only fallback socket fails cleanly when given only IPv6 candidates. */
+    tailrtc_t *rtc_v6_fail = tailrtc_create(&cfg);
+    CHECK(rtc_v6_fail != NULL);
+    rtc_v6_fail->is_dual_stack = 0;
+    CHECK(tailrtc_handle_offer(rtc_v6_fail, offer, v6_only_ips, 1, answer_sdp, sizeof(answer_sdp)) != 0);
+    tailrtc_destroy(rtc_v6_fail);
+}

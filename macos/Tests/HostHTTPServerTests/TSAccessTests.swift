@@ -59,8 +59,13 @@ final class TSAccessTests: XCTestCase {
         )
 
         XCTAssertThrowsError(try TSAccess.resolveExecutable(candidates: [staleWrapper])) { error in
-            XCTAssertEqual(error.localizedDescription, "Connect Tailscale to continue.")
+            XCTAssertEqual(error as? TSAccess.AccessError, .notInstalled)
             XCTAssertTrue(AITroubleshoot.isSimpleTailscalePrerequisite(error.localizedDescription))
+        }
+
+        let failingCLI = try makeScript(named: "failing-tailscale", body: "#!/bin/sh\nexit 127\n")
+        XCTAssertThrowsError(try TSAccess.resolveExecutable(candidates: [staleWrapper, failingCLI])) { error in
+            XCTAssertEqual(error.localizedDescription, "Connect Tailscale to continue.")
         }
     }
 

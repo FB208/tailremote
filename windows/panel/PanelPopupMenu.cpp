@@ -230,7 +230,14 @@ UINT showPopupMenu(HWND owner, int screenX, int screenY, const std::vector<Popup
     SetFocus(popup);
 
     MSG msg{};
-    while (!st.closed && IsWindow(popup) && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    while (!st.closed && IsWindow(popup)) {
+        BOOL gm = GetMessageW(&msg, nullptr, 0, 0);
+        if (gm == 0) {
+            PostQuitMessage(int(msg.wParam));
+            break;
+        }
+        if (gm < 0)
+            break;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

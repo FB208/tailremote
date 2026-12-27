@@ -1,5 +1,6 @@
 #include "tr_panel_peer_actions.h"
 #include "host/tr_update.h"
+#include <time.h>
 #include "util/tr_hypr.h"
 enum {
     TR_CLIP_OP_NONE = 0,
@@ -253,9 +254,13 @@ void tr_panel_relayout(tr_wl_panel_t *p) {
     p->state.shadow_pad = tr_panel_compute_shadow_pad(p->compositor_sized,
                                                       p->state.server_decorations,
                                                       p->is_hypr_session);
-    tr_panel_compute_layout(p->width, p->height, &p->state, &p->layout);
-    double max_sc = tr_panel_max_peers_scroll(&p->layout, p->state.peer_count);
+    if (p->width != p->layout.width || p->height != p->layout.height)
+        p->scroll_dragging = false;
+    tr_panel_compute_layout(&p->gfx, p->width, p->height, &p->state, &p->layout);
+    double max_sc = tr_panel_max_content_scroll(&p->layout);
     if (p->scroll_y > max_sc) p->scroll_y = max_sc;
+    if (max_sc <= 0.0 || p->state.update_sheet_open) p->scroll_dragging = false;
+    p->hovered = tr_panel_hit_test(&p->layout, &p->state, p->scroll_y, p->ptr_x, p->ptr_y);
     p->dirty = true;
 }
 
@@ -455,32 +460,43 @@ static void action_toggle_launch_at_login(tr_wl_panel_t *p) {
 
 typedef struct {
     tr_wl_panel_t *panel;
-    char latest[64];
-    char pkg_url[320];
-    char sha256[65];
+    tr_update_info_t info;
+    uint64_t checked_ms;
+    bool show_sheet;
 } tr_update_launch_job_t;
 
 static void *update_launch_worker(void *arg) {
     tr_update_launch_job_t *job = (tr_update_launch_job_t *)arg;
     tr_wl_panel_t *p = job->panel;
 
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    tr_update_refresh_if_stale(TAILREMOTE_VERSION, NULL, &job->info, &job->checked_ms, now, 60000);
     char toast[96] = { 0 };
-    if (tr_update_launch_terminal(job->latest, job->pkg_url, job->sha256)) {
-        snprintf(toast, sizeof(toast), "Opening terminal to update...");
-    } else {
-        char cmd[1024];
-        if (!tr_update_format_command(job->latest, job->pkg_url, job->sha256, cmd, sizeof(cmd))) {
-            snprintf(toast, sizeof(toast), "No update command available");
-        } else if (tr_omarchy_copy_text(cmd)) {
-            snprintf(toast, sizeof(toast), "Copied update command");
+    if (!job->show_sheet) {
+        if (!job->info.available) {
+            snprintf(toast, sizeof(toast), "No update available");
+        } else if (tr_update_launch_terminal(job->info.latest, job->info.pkg_url, job->info.sha256)) {
+            snprintf(toast, sizeof(toast), "Opening terminal to update...");
         } else {
-            snprintf(toast, sizeof(toast), "Install wl-clipboard to copy");
+            char cmd[1024];
+            if (!tr_update_format_command(job->info.latest, job->info.pkg_url, job->info.sha256, cmd, sizeof(cmd))) {
+                snprintf(toast, sizeof(toast), "No update command available");
+            } else if (tr_omarchy_copy_text(cmd)) {
+                snprintf(toast, sizeof(toast), "Copied update command");
+            } else {
+                snprintf(toast, sizeof(toast), "Install wl-clipboard to copy");
+            }
         }
     }
 
     if (p->update_mu_init) {
         pthread_mutex_lock(&p->update_mu);
         snprintf(p->update_toast, sizeof(p->update_toast), "%s", toast);
+        p->update_show_sheet = job->show_sheet;
+        p->update_checked_ms = job->checked_ms;
+        p->update_result = job->info;
         p->update_done = true;
         pthread_mutex_unlock(&p->update_mu);
     }
@@ -500,6 +516,15 @@ void tr_panel_poll_update_result(tr_wl_panel_t *p) {
     pthread_mutex_lock(&p->update_mu);
     if (p->update_done) {
         done = true;
+        p->state.update_available = p->update_result.available;
+        snprintf(p->state.update_latest, sizeof(p->state.update_latest), "%s", p->update_result.latest);
+        snprintf(p->state.update_notes, sizeof(p->state.update_notes), "%s", p->update_result.notes);
+        snprintf(p->state.update_release_url, sizeof(p->state.update_release_url), "%s", p->update_result.release_url);
+        snprintf(p->state.update_pkg_url, sizeof(p->state.update_pkg_url), "%s", p->update_result.pkg_url);
+        snprintf(p->state.update_sha256, sizeof(p->state.update_sha256), "%s", p->update_result.sha256);
+        if (p->update_show_sheet) p->state.update_sheet_open = p->state.update_available;
+        tr_panel_relayout(p);
+        p->dirty = true;
         snprintf(toast, sizeof(toast), "%s", p->update_toast);
         p->update_done = false;
         p->update_toast[0] = '\0';
@@ -526,17 +551,24 @@ void tr_panel_cleanup_update(tr_wl_panel_t *p) {
     }
 }
 
-static void action_run_update(tr_wl_panel_t *p) {
+static void action_run_update(tr_wl_panel_t *p, bool show_sheet) {
     if (!p->state.update_available || !p->state.update_latest[0]) return;
     if (p->update_thread_active || !p->update_mu_init) return;
 
     tr_update_launch_job_t *job = (tr_update_launch_job_t *)calloc(1, sizeof(*job));
     if (!job) return;
     job->panel = p;
-    snprintf(job->latest, sizeof(job->latest), "%s", p->state.update_latest);
-    snprintf(job->pkg_url, sizeof(job->pkg_url), "%s", p->state.update_pkg_url);
-    snprintf(job->sha256, sizeof(job->sha256), "%s", p->state.update_sha256);
+    job->info.available = p->state.update_available;
+    job->checked_ms = p->update_checked_ms;
+    job->show_sheet = show_sheet;
+    snprintf(job->info.latest, sizeof(job->info.latest), "%s", p->state.update_latest);
+    snprintf(job->info.notes, sizeof(job->info.notes), "%s", p->state.update_notes);
+    snprintf(job->info.release_url, sizeof(job->info.release_url), "%s", p->state.update_release_url);
+    snprintf(job->info.pkg_url, sizeof(job->info.pkg_url), "%s", p->state.update_pkg_url);
+    snprintf(job->info.sha256, sizeof(job->info.sha256), "%s", p->state.update_sha256);
 
+    if (p->update_checked_ms && tr_update_semver_is_newer(p->update_result.latest, job->info.latest))
+        job->info = p->update_result;
     pthread_mutex_lock(&p->update_mu);
     p->update_done = false;
     p->update_toast[0] = '\0';
@@ -639,6 +671,9 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
     case TR_HIT_QR_BADGE:
         tr_panel_action_copy_url(p);
         break;
+    case TR_HIT_GET_TAILSCALE:
+        tr_panel_open_default_browser("https://tailscale.com/download/linux");
+        break;
     case TR_HIT_AI_FIX:
         action_ai_fix(p);
         break;
@@ -660,14 +695,13 @@ void tr_panel_handle_click(tr_wl_panel_t *p, tr_hit_t hit) {
         break;
     case TR_HIT_FOOTER_UPDATE:
         if (p->state.update_available && p->state.update_latest[0]) {
-            p->state.update_sheet_open = !p->state.update_sheet_open;
-            tr_panel_relayout(p);
+            action_run_update(p, true);
         }
         break;
     case TR_HIT_UPDATE_SHEET_NOW:
         p->state.update_sheet_open = false;
         tr_panel_relayout(p);
-        action_run_update(p);
+        action_run_update(p, false);
         break;
     case TR_HIT_UPDATE_SHEET_LATER:
     case TR_HIT_UPDATE_SHEET_BACKDROP:

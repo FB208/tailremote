@@ -1,4 +1,5 @@
 #include "Desktop.h"
+#include "MediaClock.h"
 #include "CapturePolicy.h"
 #include "DesktopSync.h"
 #include "GraphicsCapture.h"
@@ -136,6 +137,7 @@ CaptureResult Desktop::captureSecureGdi(unsigned timeout, bool showCursor, std::
         setHrError(HRESULT_FROM_WIN32(winErr ? winErr : ERROR_GEN_FAILURE), "Acquire secure desktop DC", err);
         return CaptureResult::Error;
     }
+    captureTimeNs_ = mediaNowNs();
     const BOOL bltOk = BitBlt(dstDc, 0, 0, static_cast<int>(w), static_cast<int>(h),
                               srcDc, bounds_.left, bounds_.top, SRCCOPY);
     const DWORD bltErr = bltOk ? ERROR_SUCCESS : GetLastError();
@@ -319,6 +321,7 @@ CaptureResult Desktop::captureSoftwareGdi(unsigned timeout, bool showCursor, std
         setHrError(HRESULT_FROM_WIN32(winErr ? winErr : ERROR_GEN_FAILURE), "Acquire desktop DC", err);
         return CaptureResult::Error;
     }
+    captureTimeNs_ = mediaNowNs();
     const BOOL bltOk = BitBlt(memDc_, 0, 0, static_cast<int>(w), static_cast<int>(h),
                               srcDc, bounds_.left, bounds_.top, SRCCOPY);
     const DWORD bltErr = bltOk ? ERROR_SUCCESS : GetLastError();

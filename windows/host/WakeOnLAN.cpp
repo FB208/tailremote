@@ -215,11 +215,21 @@ bool subnetsMatch(std::string_view a, std::string_view b) {
     return parseCIDR(a, netA, maskA, prefA) && parseCIDR(b, netB, maskB, prefB) && netA == netB && prefA == prefB;
 }
 
+const LanInterface* findMatchingLan(const std::vector<LanInterface>& interfaces, std::string_view subnet, std::string_view ip) {
+    if (subnet.empty() && ip.empty()) return nullptr;
+    for (const auto& l : interfaces) {
+        if (l.subnet.empty()) continue;
+        if (!ip.empty()) {
+            if (ipInSubnet(ip, l.subnet)) return &l;
+        } else if (subnetsMatch(l.subnet, subnet)) {
+            return &l;
+        }
+    }
+    return nullptr;
+}
+
 bool matchesSubnet(const std::vector<LanInterface>& interfaces, std::string_view subnet, std::string_view ip) {
-    return std::any_of(interfaces.begin(), interfaces.end(), [&](const LanInterface& l) {
-        return (!subnet.empty() && ((!l.subnet.empty() && subnetsMatch(l.subnet, subnet)) || ipInSubnet(l.ip, subnet))) ||
-               (!ip.empty() && !l.subnet.empty() && ipInSubnet(ip, l.subnet));
-    });
+    return findMatchingLan(interfaces, subnet, ip) != nullptr;
 }
 
 std::vector<LanInterface> resolveInterfaces(std::string_view query, const CachedPeerWol* cached) {
@@ -281,7 +291,8 @@ std::vector<LanInterface> activeLanInterfaces() {
     return out;
 }
 
-bool sendMagicPacket(std::string_view mac, std::string_view broadcast, std::string* errOut, int* statusOut) {
+bool sendMagicPacket(std::string_view mac, std::string_view broadcast, std::string* errOut, int* statusOut,
+                     const std::vector<LanInterface>* localLans) {
     auto fail = [&](const char* msg, int status) {
         if (errOut) *errOut = msg;
         if (statusOut) *statusOut = status;
@@ -290,18 +301,19 @@ bool sendMagicPacket(std::string_view mac, std::string_view broadcast, std::stri
     std::array<uint8_t, kMagicPacketLength> packet{};
     if (!buildMagicPacket(mac, packet)) return fail("Invalid MAC address. Expected XX:XX:XX:XX:XX:XX.", 400);
 
-    const auto localLans = activeLanInterfaces();
+    std::vector<LanInterface> discovered;
+    const auto& activeLans = localLans ? *localLans : (discovered = activeLanInterfaces());
     std::vector<std::string> targets;
     auto pushUnique = [&](std::string_view ip) {
         if (std::find(targets.begin(), targets.end(), ip) == targets.end()) targets.emplace_back(ip);
     };
     if (!broadcast.empty()) {
-        if (!isAllowedLocalBroadcast(broadcast, localLans)) {
+        if (!isAllowedLocalBroadcast(broadcast, activeLans)) {
             return fail("Broadcast address must match a local LAN broadcast address or 255.255.255.255.", 400);
         }
         pushUnique(broadcast);
     } else {
-        for (const auto& l : localLans) pushUnique(l.broadcast);
+        for (const auto& l : activeLans) pushUnique(l.broadcast);
     }
     pushUnique("255.255.255.255");
 
@@ -341,6 +353,8 @@ std::vector<CachedPeerWol> loadCachedPeers() {
         if (name.empty() || !normMac) return;
         CachedPeerWol e{std::string(key), std::move(name), val.str("hostName"), val.str("dns"), val.str("deviceType", "laptop"),
                         *normMac, val.str("ip"), val.str("broadcast"), val.str("subnet"), {}, val.i64("updatedAt", 0)};
+        auto rawDid = val.str("deviceId");
+        if (settings::isValidDeviceId(rawDid)) e.deviceId = std::move(rawDid);
         val["lan"].forEachArray([&](JsonVal item) {
             if (!item.isObject()) return;
             auto m = normalizeMac(item.str("mac"));
@@ -367,12 +381,17 @@ void cacheOnlinePeers(const std::vector<TailnetPeer>& peers) {
         for (const auto& p : peers) {
             const std::string key = p.id.empty() ? p.dns : p.id;
             if (!p.available || p.lan.empty() || key.empty()) continue;
+            const std::string prevDid = map.view()[key].str("deviceId");
             const auto& pri = p.lan.front();
             auto entry = map.addObj(key.c_str());
             entry.set("name", p.name.empty() ? p.dns : p.name).set("dns", p.dns)
                  .set("deviceType", p.deviceType.empty() ? "laptop" : p.deviceType)
                  .set("mac", pri.mac).set("ip", pri.ip).set("broadcast", pri.broadcast)
                  .set("subnet", pri.subnet).set("updatedAt", now);
+            const std::string& did = settings::isValidDeviceId(p.deviceId) ? p.deviceId : prevDid;
+            if (settings::isValidDeviceId(did)) {
+                entry.set("deviceId", did);
+            }
             if (!p.hostName.empty()) {
                 entry.set("hostName", p.hostName);
             }
@@ -410,30 +429,41 @@ std::optional<CachedPeerWol> findCachedPeer(std::string_view query) {
 }
 
 WakeResult wakeInterfaces(const std::vector<LanInterface>& interfaces, std::string_view broadcastOverride,
-                          const std::vector<TailnetPeer>& onlinePeers, std::string_view localDeviceName) {
+                          const std::vector<TailnetPeer>& onlinePeers, std::string_view localDeviceName,
+                          const std::vector<LanInterface>* localLans, LocalWakeHook localHook,
+                          RelayWakeHook relayHook, void* hookCtx) {
     if (interfaces.empty()) return {false, false, {}, {}, "No cached LAN interfaces available for Wake-on-LAN.", 404};
     if (!broadcastOverride.empty() && !isValidBroadcastIPv4(broadcastOverride)) {
         return {false, false, {}, {}, "Invalid broadcast IPv4 address.", 400};
     }
-    const auto localLANs = activeLanInterfaces();
+    std::vector<LanInterface> discovered;
+    const auto& currentLans = localLans ? *localLans : (discovered = activeLanInterfaces());
     for (const auto& iface : interfaces) {
-        if ((iface.subnet.empty() && iface.ip.empty()) || matchesSubnet(localLANs, iface.subnet, iface.ip)) {
-            const std::string_view bcast = !broadcastOverride.empty() ? broadcastOverride : std::string_view(iface.broadcast);
-            std::string err;
-            int status = 500;
-            if (!sendMagicPacket(iface.mac, bcast, &err, &status)) {
-                return {false, false, {}, {}, err.empty() ? "Could not send Wake-on-LAN packet." : std::move(err), status};
-            }
-            return {true, false, iface.mac, localDeviceName.empty() ? "This PC" : std::string(localDeviceName), {}, 200};
+        const bool noSubnetInfo = iface.subnet.empty() && iface.ip.empty();
+        const LanInterface* matched = noSubnetInfo ? nullptr : findMatchingLan(currentLans, iface.subnet, iface.ip);
+        if (!noSubnetInfo && !matched) continue;
+        const std::string_view bcast = !broadcastOverride.empty()
+            ? broadcastOverride
+            : (matched && !matched->broadcast.empty() ? std::string_view(matched->broadcast) : std::string_view{});
+        std::string err;
+        int status = 500;
+        const bool sent = localHook
+            ? localHook(iface.mac, bcast, &currentLans, &err, &status, hookCtx)
+            : sendMagicPacket(iface.mac, bcast, &err, &status, &currentLans);
+        if (!sent) {
+            return {false, false, {}, {}, err.empty() ? "Could not send Wake-on-LAN packet." : std::move(err), status};
         }
+        return {true, false, iface.mac, localDeviceName.empty() ? "This PC" : std::string(localDeviceName), {}, 200};
     }
     std::string lastErr;
     for (const auto& iface : interfaces) {
-        const std::string_view bcast = !broadcastOverride.empty() ? broadcastOverride : std::string_view(iface.broadcast);
         for (const auto& peer : onlinePeers) {
             if (!peer.available || peer.dns.empty() || !matchesSubnet(peer.lan, iface.subnet, iface.ip)) continue;
             std::string via, err;
-            if (relayWakeHttp(peer.dns, iface.mac, bcast, via, err)) {
+            const bool sent = relayHook
+                ? relayHook(peer.dns, iface.mac, broadcastOverride, via, err, hookCtx)
+                : relayWakeHttp(peer.dns, iface.mac, broadcastOverride, via, err);
+            if (sent) {
                 return {true, true, iface.mac, via.empty() ? (peer.name.empty() ? peer.dns : peer.name) : std::move(via), {}, 200};
             }
             lastErr = std::move(err);

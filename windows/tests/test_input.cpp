@@ -145,7 +145,8 @@ void testScanCodeMapping() {
     assertScanKey(input, sink, "ControlRight", 0x1D, true);
     assertScanKey(input, sink, "AltLeft", 0x38, false);
     assertScanKey(input, sink, "AltRight", 0x38, true);
-    assertScanKey(input, sink, "NumLock", 0x45, true);
+    assertScanKey(input, sink, "NumLock", 0x45, false);
+    CHECK(MapVirtualKeyW(0x45, MAPVK_VSC_TO_VK_EX) == VK_NUMLOCK);
     assertScanKey(input, sink, "NumpadDivide", 0x35, true);
     assertScanKey(input, sink, "PrintScreen", 0x37, true);
     assertScanKey(input, sink, "ArrowLeft", 0x4B, true);
@@ -228,37 +229,26 @@ void testHeldKeysRepeatReleaseAndMalformed() {
     sink.clear();
     sendBinKey(input, true, "AltRight");
     sendBinKey(input, true, "IntlBackslash");
-    sendBinKey(input, true, "Lang1");
-    sendBinKey(input, true, "Lang2");
-    sendBinKey(input, true, "Pause");
-    CHECK(sink.events.size() == 5);
+    sendBinKey(input, true, "Lang1"); sendBinKey(input, true, "Lang2");
+    sendBinKey(input, true, "NumLock"); sendBinKey(input, true, "Pause");
+    CHECK(sink.events.size() == 6);
 
     sink.clear();
     input.release();
-    // Should release NumpadEnter (0x9C), AltRight (0xB8), IntlBackslash (0x56), Pause (0x45), Lang1 (0x7F), Lang2 (0xFF)
-    CHECK(sink.events.size() == 6);
-    bool sawNumpadEnter = false, sawAltRight = false, sawIso = false, sawPause = false, sawHangul = false, sawHanja = false;
+    // Should release NumpadEnter (0x9C), AltRight (0xB8), IntlBackslash (0x56), NumLock (0x45), Pause (0xFE), Lang1 (0x7F), Lang2 (0xFF)
+    CHECK(sink.events.size() == 7);
+    bool sawNumpadEnter = false, sawAltRight = false, sawIso = false, sawNumLock = false, sawPause = false, sawHangul = false, sawHanja = false;
     for (const auto& ev : sink.events) {
-        CHECK(ev.type == INPUT_KEYBOARD);
-        CHECK((ev.ki.dwFlags & KEYEVENTF_KEYUP) != 0);
-        if (ev.ki.wVk == VK_PAUSE) {
-            CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
-            sawPause = true;
-        } else if (ev.ki.wVk == VK_HANGUL) {
-            CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
-            sawHangul = true;
-        } else if (ev.ki.wVk == VK_HANJA) {
-            CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP);
-            sawHanja = true;
-        } else if (ev.ki.wScan == 0x1C && (ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) {
-            sawNumpadEnter = true;
-        } else if (ev.ki.wScan == 0x38 && (ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) {
-            sawAltRight = true;
-        } else if (ev.ki.wScan == 0x56 && !(ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) {
-            sawIso = true;
-        }
+        CHECK(ev.type == INPUT_KEYBOARD && (ev.ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+        if (ev.ki.wVk == VK_PAUSE) { CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP); sawPause = true; }
+        else if (ev.ki.wVk == VK_HANGUL) { CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP); sawHangul = true; }
+        else if (ev.ki.wVk == VK_HANJA) { CHECK(ev.ki.wScan == 0 && ev.ki.dwFlags == KEYEVENTF_KEYUP); sawHanja = true; }
+        else if (ev.ki.wScan == 0x1C && (ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) sawNumpadEnter = true;
+        else if (ev.ki.wScan == 0x38 && (ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) sawAltRight = true;
+        else if (ev.ki.wScan == 0x45 && !(ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) sawNumLock = true;
+        else if (ev.ki.wScan == 0x56 && !(ev.ki.dwFlags & KEYEVENTF_EXTENDEDKEY)) sawIso = true;
     }
-    CHECK(sawNumpadEnter && sawAltRight && sawIso && sawPause && sawHangul && sawHanja);
+    CHECK(sawNumpadEnter && sawAltRight && sawIso && sawNumLock && sawPause && sawHangul && sawHanja);
 
     // Second release is a no-op
     sink.clear();
@@ -619,6 +609,14 @@ void testLiveSendInput() {
         liveTap(input, "Quote");     // '
         CHECK(cap.chars == L";/'");
     }
+
+    const bool origNum = (GetKeyState(VK_NUMLOCK) & 1) != 0;
+    liveTap(input, "NumLock");
+    const bool afterNum = (GetKeyState(VK_NUMLOCK) & 1) != 0;
+    liveTap(input, "Pause");
+    const bool afterPause = (GetKeyState(VK_NUMLOCK) & 1) != 0;
+    if (afterPause != origNum) liveTap(input, "NumLock");
+    CHECK(afterNum != origNum && afterPause == afterNum && ((GetKeyState(VK_NUMLOCK) & 1) != 0) == origNum);
 }
 
 void testFractionalWheelAndClose() {

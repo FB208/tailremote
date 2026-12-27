@@ -595,7 +595,9 @@ int tailrtc_rtcp_build_sr_clock(const tailrtc_rtp_sender_t *sender,
     uint32_t ntp_msw = (uint32_t)sec;
     uint32_t ntp_lsw = (uint32_t)((usec << 32) / 1000000ULL);
     uint32_t sr_rtp_ts = sender->last_rtp_ts;
-    if (sender->last_rtp_mono_ms > 0 && now_ms_mono > sender->last_rtp_mono_ms) {
+    if (sender->clock_mono_ms > 0 && now_ms_mono >= sender->clock_mono_ms) {
+        sr_rtp_ts = sender->clock_rtp_ts + (uint32_t)(((now_ms_mono - sender->clock_mono_ms) * (uint64_t)clock_rate_hz) / 1000ULL);
+    } else if (sender->last_rtp_mono_ms > 0 && now_ms_mono > sender->last_rtp_mono_ms) {
         sr_rtp_ts += (uint32_t)(((now_ms_mono - sender->last_rtp_mono_ms) * (uint64_t)clock_rate_hz) / 1000ULL);
     }
 

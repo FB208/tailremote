@@ -4,6 +4,7 @@
 
 #include "tr_encoder.h"
 
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -115,7 +116,7 @@ static bool try_fallback_backend(tr_encoder_t *enc) {
         }
     }
 
-    if (enc->cfg.codec == TR_CODEC_HEVC) {
+    if (enc->cfg.codec == TR_CODEC_HEVC && !enc->cfg.hdr) {
         tr_encoder_cfg_t h264_cfg = enc->cfg;
         h264_cfg.codec = TR_CODEC_H264;
         for (size_t i = enc->backend_idx + 1; i < count; i++) {
@@ -218,6 +219,27 @@ bool tr_encoder_supports_hevc(void) {
         }
     }
     return false;
+}
+
+static pthread_once_t hdr_probe_once = PTHREAD_ONCE_INIT;
+static bool hdr10_supported;
+
+static void discard_probe_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
+    (void)pkt;
+    (void)userdata;
+}
+
+static void probe_hdr10(void) {
+    tr_encoder_cfg_t cfg = {.codec = TR_CODEC_HEVC, .hdr = true, .width = 1280,
+        .height = 720, .fps = 30, .bitrate_bps = 4000000};
+    tr_encoder_t *enc = tr_encoder_create(&cfg, discard_probe_packet, NULL);
+    hdr10_supported = enc != NULL;
+    tr_encoder_destroy(enc);
+}
+
+bool tr_encoder_supports_hdr10(void) {
+    pthread_once(&hdr_probe_once, probe_hdr10);
+    return hdr10_supported;
 }
 
 void tr_encoder_probe(tr_encoder_probe_t *out) {

@@ -145,6 +145,56 @@ int main() {
         CHECK(sink.events.empty());
     }
 
+    // 3. Session::answer advertises both IPv4 and IPv6 candidates on initial offer and renegotiation.
+    {
+        tv::Session s(rtc, makeTestDisplay(), 60, 25000000);
+        CHECK(s.valid());
+        const std::string offerVideo =
+            "v=0\r\n"
+            "o=- 7001 2 IN IP4 127.0.0.1\r\n"
+            "s=-\r\n"
+            "t=0 0\r\n"
+            "a=group:BUNDLE 0\r\n"
+            "m=video 9 UDP/TLS/RTP/SAVPF 104\r\n"
+            "c=IN IP4 127.0.0.1\r\n"
+            "a=ice-ufrag:winufrag\r\n"
+            "a=ice-pwd:winpassword1234567890123\r\n"
+            "a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n"
+            "a=setup:active\r\n"
+            "a=mid:0\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:104 H264/90000\r\n"
+            "a=fmtp:104 packetization-mode=1;profile-level-id=42e01f\r\n";
+        const std::string offerWithAudio = offerVideo +
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+            "c=IN IP4 127.0.0.1\r\n"
+            "a=ice-ufrag:winufrag\r\n"
+            "a=ice-pwd:winpassword1234567890123\r\n"
+            "a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n"
+            "a=setup:active\r\n"
+            "a=mid:1\r\n"
+            "a=recvonly\r\n"
+            "a=rtcp-mux\r\n"
+            "a=rtpmap:111 opus/48000/2\r\n";
+        const std::vector<std::string> dualIps = {"100.64.0.10", "fd7a:115c:a1e0::10"};
+        std::string sdp1, err1;
+        CHECK(s.answer(offerVideo, dualIps, false, sdp1, err1));
+        const size_t pos4a = sdp1.find("a=candidate:");
+        const size_t ip4a = sdp1.find("100.64.0.10 ", pos4a);
+        const size_t ip6a = sdp1.find("fd7a:115c:a1e0::10 ", pos4a);
+        CHECK(sdp1.find("c=IN IP4 100.64.0.10") != std::string::npos);
+        CHECK(ip4a != std::string::npos && ip6a != std::string::npos && ip4a < ip6a);
+
+        std::string sdp2, err2;
+        CHECK(s.answer(offerWithAudio, dualIps, true, sdp2, err2));
+        const size_t pos4b = sdp2.find("a=candidate:");
+        const size_t ip4b = sdp2.find("100.64.0.10 ", pos4b);
+        const size_t ip6b = sdp2.find("fd7a:115c:a1e0::10 ", pos4b);
+        CHECK(sdp2.find("c=IN IP4 100.64.0.10") != std::string::npos);
+        CHECK(ip4b != std::string::npos && ip6b != std::string::npos && ip4b < ip6b);
+    }
+
     WSACleanup();
     std::printf("test_session_bitrate: all tests passed\n");
     return 0;

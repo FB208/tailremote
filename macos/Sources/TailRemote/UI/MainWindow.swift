@@ -345,9 +345,11 @@ final class HubViewController: NSViewController {
             let tunRequired = error == TSAccess.AccessError.tunRequired.errorDescription
             emptyIconView.image = HubTheme.symbolImage("wifi.exclamationmark", size: 22, weight: .regular)
             emptyTitleLabel.stringValue = lang.t("devices.errorTitle")
-            emptySubtitleLabel.stringValue = tunRequired
-                ? lang.t("tailscale.tunRequired")
-                : (showAI ? lang.t("ai.tailscaleFailed") : error)
+            if error == TSAccess.AccessError.notInstalled.errorDescription {
+                emptySubtitleLabel.stringValue = lang.t("tailscale.notInstalled")
+            } else {
+                emptySubtitleLabel.stringValue = tunRequired ? lang.t("tailscale.tunRequired") : (showAI ? lang.t("ai.tailscaleFailed") : error)
+            }
             emptyAICopyButton.isHidden = !showAI
             if showAI {
                 configureAICopyButton(emptyAICopyButton, copied: state.aiCopiedTarget == .discovery, lang: lang)

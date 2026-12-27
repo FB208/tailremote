@@ -444,6 +444,8 @@ int installService() {
         std::fprintf(stderr, "Refusing to install service from an unprotected path.\n");
         return static_cast<int>(packSetupError(SetupStage::ServiceConfig, ERROR_ACCESS_DENIED));
     }
+    if (!settings::preserveServiceUser())
+        return static_cast<int>(packSetupError(SetupStage::ServiceConfig, ERROR_ACCESS_DENIED));
     stopUserHost();
     ensureFirewallRules(exePath);
     std::wstring binPath = L"\"" + exePath + L"\" --service";
@@ -518,20 +520,22 @@ int uninstallService() {
     if (!svc) {
         const DWORD err = GetLastError();
         return err == ERROR_SERVICE_DOES_NOT_EXIST
-            ? 0
+            ? (settings::restoreServiceUserAccess() ? 0 : static_cast<int>(packSetupError(SetupStage::ServiceRemove, ERROR_ACCESS_DENIED)))
             : static_cast<int>(packSetupError(SetupStage::ServiceRemove, err));
     }
-    SERVICE_STATUS status{};
-    ControlService(svc, SERVICE_CONTROL_STOP, &status);
-    for (int i = 0; i < 50; ++i) {
-        SERVICE_STATUS_PROCESS ssp{};
-        DWORD needed = 0;
-        if (!QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, reinterpret_cast<LPBYTE>(&ssp), sizeof(ssp), &needed) ||
-            ssp.dwCurrentState == SERVICE_STOPPED) {
-            break;
-        }
-        Sleep(100);
+    SERVICE_STATUS_PROCESS ssp{};
+    if (!queryServiceStatus(svc, ssp))
+        return static_cast<int>(packSetupError(SetupStage::ServiceRemove, GetLastError()));
+    if (ssp.dwCurrentState != SERVICE_STOPPED) {
+        SERVICE_STATUS status{};
+        if (ssp.dwCurrentState != SERVICE_STOP_PENDING && !ControlService(svc, SERVICE_CONTROL_STOP, &status))
+            return static_cast<int>(packSetupError(SetupStage::ServiceRemove, GetLastError()));
+        DWORD state = ssp.dwCurrentState;
+        if (!waitWhileServiceState(svc, SERVICE_STOP_PENDING, 10000, nullptr, state) || state != SERVICE_STOPPED)
+            return static_cast<int>(packSetupError(SetupStage::ServiceRemove, ERROR_SERVICE_REQUEST_TIMEOUT));
     }
+    if (!settings::restoreServiceUserAccess())
+        return static_cast<int>(packSetupError(SetupStage::ServiceRemove, ERROR_ACCESS_DENIED));
     if (!DeleteService(svc)) {
         const DWORD err = GetLastError();
         if (err != ERROR_SERVICE_MARKED_FOR_DELETE) {

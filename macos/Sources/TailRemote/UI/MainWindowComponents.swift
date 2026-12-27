@@ -538,6 +538,11 @@ final class PeerRow {
         update(peer: peer, incoming: incoming, isConnecting: isConnecting, isWaking: isWaking, wakeFeedback: wakeFeedback, copiedURL: copiedURL, lang: AppLanguage.shared)
     }
 
+    private static func joinDot(_ lhs: String, _ rhs: String?) -> String {
+        guard let rhs, !rhs.isEmpty else { return lhs }
+        return lhs.isEmpty ? rhs : "\(lhs) · \(rhs)"
+    }
+
     func update(
         peer: DesktopPeer,
         incoming: Bool,
@@ -551,6 +556,7 @@ final class PeerRow {
 
         let isViewing = peer.available && peer.viewing && !incoming
         let isRelayed = peer.networkPath?.hasPrefix("relay:") == true
+        let isPeerRelay = peer.networkPath == "peer-relay"
         let relayRegion = isRelayed
             ? String(peer.networkPath!.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
             : ""
@@ -559,23 +565,16 @@ final class PeerRow {
         if incoming {
             baseSubtitle = lang.t("devices.controlling")
         } else if !peer.available {
-            if let lastSeen = peer.lastSeen {
-                baseSubtitle = "\(lang.t("devices.offline")) · \(lang.relativeTime(from: lastSeen))"
-            } else {
-                baseSubtitle = lang.t("devices.offline")
-            }
+            baseSubtitle = Self.joinDot(lang.t("devices.offline"), peer.lastSeen.map { lang.relativeTime(from: $0) })
         } else if isViewing {
-            if let ms = peer.latencyMs {
-                baseSubtitle = "\(lang.t("devices.connected")) · \(ms) ms"
-            } else {
-                baseSubtitle = lang.t("devices.connected")
-            }
+            baseSubtitle = Self.joinDot(lang.t("devices.connected"), peer.latencyMs.map { "\($0) ms" })
         } else if let ms = peer.latencyMs {
             baseSubtitle = "\(ms) ms"
         } else {
-            baseSubtitle = isRelayed ? "" : lang.t("devices.online")
+            baseSubtitle = (isRelayed || isPeerRelay) ? "" : lang.t("devices.online")
         }
-        let relayText = baseSubtitle.isEmpty ? relayTag : "\(baseSubtitle) · \(relayTag)"
+        let relayText = Self.joinDot(baseSubtitle, relayTag)
+        let directText = Self.joinDot(baseSubtitle, isPeerRelay ? "Peer relay" : nil)
 
         badge.configure(
             symbol: peer.deviceType == "desktop" ? "desktopcomputer" : "laptopcomputer",
@@ -587,41 +586,37 @@ final class PeerRow {
         nameButton.toolTip = peer.url?.absoluteString
         nameButton.customAccessibilityLabel = peer.name
 
-        enum SubtitleMode { case status, relay, direct }
-        let mode: SubtitleMode
-        var statusToolTip: String? = nil
+        var activeSubtitle: NSView = statusSubtitleStack
+        var statusToolTip: String?
         if copiedURL {
             statusDot.style = .fill(HubTheme.successGreen)
             statusLabel.textColor = HubTheme.successGreen
             statusLabel.stringValue = lang.t("share.copied")
-            mode = .status
         } else if !peer.available, let wakeFeedback {
             let color: NSColor = wakeFeedback.isError ? .systemOrange : HubTheme.successGreen
             statusDot.style = .fill(color)
             statusLabel.textColor = color
             statusLabel.stringValue = wakeFeedback.message
             statusToolTip = wakeFeedback.detail ?? wakeFeedback.message
-            mode = .status
         } else if incoming || !peer.available {
             statusDot.style = incoming ? .fill(.systemBlue) : .fill(.secondaryLabelColor, alpha: 0.45)
             statusLabel.textColor = .secondaryLabelColor
             statusLabel.stringValue = baseSubtitle
-            mode = .status
         } else if isRelayed {
             relayBars.content = .signalBars(active: signalBarCount(isRelayed: true, latencyMs: peer.latencyMs), isRelayed: true)
             relayLabel.stringValue = relayText
             relaySubtitleButton.customAccessibilityLabel = relayText
-            mode = .relay
+            activeSubtitle = relaySubtitleButton
         } else {
             directBars.content = .signalBars(active: signalBarCount(isRelayed: false, latencyMs: peer.latencyMs), isRelayed: false)
             directLabel.textColor = isViewing ? HubTheme.successGreen : .secondaryLabelColor
-            directLabel.stringValue = baseSubtitle
-            mode = .direct
+            directLabel.stringValue = directText
+            activeSubtitle = directSubtitleStack
         }
         statusLabel.toolTip = statusToolTip
-        statusSubtitleStack.isHidden = mode != .status
-        relaySubtitleButton.isHidden = mode != .relay
-        directSubtitleStack.isHidden = mode != .direct
+        statusSubtitleStack.isHidden = activeSubtitle !== statusSubtitleStack
+        relaySubtitleButton.isHidden = activeSubtitle !== relaySubtitleButton
+        directSubtitleStack.isHidden = activeSubtitle !== directSubtitleStack
 
         if lastStableWidthLang != lang.resolvedCode {
             lastStableWidthLang = lang.resolvedCode

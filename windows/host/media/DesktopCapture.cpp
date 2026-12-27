@@ -1,4 +1,5 @@
 #include "Desktop.h"
+#include "MediaClock.h"
 #include "CapturePolicy.h"
 #include "DesktopSync.h"
 #include "GraphicsCapture.h"
@@ -85,6 +86,7 @@ void Desktop::resetCachedCaptureState() {
     duplication_.Reset();
     received_ = false;
     lastFrame_.Reset();
+    capturedFrame_.Reset();
     cachedSrcSrv_.Reset();
     cachedSrcTex_.Reset();
     cachedSrcFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -134,6 +136,7 @@ CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::stri
     bool sizeMismatch = false;
     bool convertFailed = false;
     auto convertFrame = [this, &sizeMismatch, &convertFailed, err](ID3D11Texture2D* texture, auto size) {
+        captureTimeNs_ = graphics_->captureTimeNs();
         D3D11_TEXTURE2D_DESC desc{};
         texture->GetDesc(&desc);
         if ((monitorCapture_ && (size.Width != bounds_.right - bounds_.left || size.Height != bounds_.bottom - bounds_.top)) ||
@@ -147,7 +150,8 @@ CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::stri
         cursorEmbedded_ = false;
         if (!secureActive) {
             bool convErr = false;
-            auto result = wgcBridge_->read(timeout, showCursor, [this, &convErr, err](auto* texture) {
+            auto result = wgcBridge_->read(timeout, showCursor, [this, &convErr, err](auto* texture, uint64_t captureNs) {
+                captureTimeNs_ = captureNs;
                 if (!convert(texture, err)) { convErr = true; return false; }
                 return true;
             });
@@ -292,6 +296,7 @@ CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::stri
         }
         if (showCursor != lastShowCursor_ && lastFrame_) {
             lastShowCursor_ = showCursor;
+            captureTimeNs_ = mediaNowNs();
             if (!convert(showCursor ? compositeCursor(lastFrame_.Get()) : lastFrame_.Get(), err))
                 return CaptureResult::Error;
             return CaptureResult::Frame;
@@ -359,6 +364,7 @@ CaptureResult Desktop::captureFrame(unsigned timeout, bool showCursor, std::stri
             cursorEmbedded_ = !showCursor && GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) != 0;
         }
     }
+    captureTimeNs_ = mediaQpcNs(std::max(info.LastPresentTime.QuadPart, info.LastMouseUpdateTime.QuadPart));
     ComPtr<ID3D11Texture2D> texture;
     if (!setHrError(resource.As(&texture), "Desktop texture", err)) return CaptureResult::Error;
     D3D11_TEXTURE2D_DESC frameDesc{};

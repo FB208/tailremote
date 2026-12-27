@@ -63,9 +63,9 @@ final class PeersAuthTests: XCTestCase {
     private func assertPeerPayload(_ data: Data) throws {
         let obj = try JSONSerialization.jsonObject(with: data)
         let arr = try XCTUnwrap(obj as? [[String: Any]])
-        XCTAssertEqual(arr.count, 1)
-        let row = arr[0]
-        XCTAssertEqual(row["id"] as? String, "peer-1")
+        XCTAssertEqual(arr.count, 2)
+        let row = try XCTUnwrap(arr.first { $0["id"] as? String == "peer-1" })
+        XCTAssertEqual(row["deviceId"] as? String, "01234567-89ab-cdef-0123-456789abcdef")
         XCTAssertEqual(row["name"] as? String, "Studio")
         XCTAssertEqual(row["dns"] as? String, "studio.ts.net")
         XCTAssertEqual(row["os"] as? String, "macOS")
@@ -74,6 +74,9 @@ final class PeersAuthTests: XCTestCase {
         XCTAssertEqual(row["available"] as? Bool, true)
         XCTAssertEqual(row["canWake"] as? Bool, true)
         XCTAssertEqual(row["viewing"] as? Bool, false)
+
+        let legacyRow = try XCTUnwrap(arr.first { $0["id"] as? String == "peer-legacy" })
+        XCTAssertNil(legacyRow["deviceId"])
     }
 
     func testPeersEndpointAuthBoundaries() async throws {
@@ -90,8 +93,17 @@ final class PeersAuthTests: XCTestCase {
             "Online": true,
             "TailscaleIPs": ["100.64.0.20"],
         ]))
+        let legacyNode = try XCTUnwrap(TSAccess.Node(dictionary: [
+            "ID": "peer-legacy",
+            "HostName": "Legacy",
+            "DNSName": "legacy.ts.net.",
+            "OS": "linux",
+            "Online": true,
+            "TailscaleIPs": ["100.64.0.21"],
+        ]))
         let samplePeer = DesktopPeer(
             id: "peer-1",
+            deviceId: "01234567-89ab-cdef-0123-456789abcdef",
             name: "Studio",
             hostName: "Studio",
             available: true,
@@ -102,6 +114,17 @@ final class PeersAuthTests: XCTestCase {
             url: URL(string: "https://studio.ts.net:7443"),
             lan: [LANInterface(mac: "aa:bb:cc:dd:ee:ff", ip: "192.168.1.20", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")]
         )
+        let legacyPeer = DesktopPeer(
+            id: "peer-legacy",
+            name: "Legacy",
+            hostName: "Legacy",
+            available: true,
+            latencyMs: 12,
+            networkPath: "direct",
+            viewing: false,
+            deviceType: "desktop",
+            url: URL(string: "https://legacy.ts.net:7443")
+        )
 
         let directPort = try unusedPort()
         let directToken = "A3K9M7"
@@ -110,11 +133,11 @@ final class PeersAuthTests: XCTestCase {
             controller.access = TSAccess(
                 url: URL(string: "https://mac.ts.net:7443")!,
                 addresses: ["100.64.0.10"],
-                peers: [sampleNode]
+                peers: [sampleNode, legacyNode]
             )
             controller.directConfig = DirectNetworkConfig(enabled: true, port: directPort, token: directToken)
-            controller.peersDiscoverer = { nodes in
-                PeerDiscovery.peersJSONPayload(peers: [samplePeer], nodes: nodes)
+            controller.peersDiscoverer = { nodes, _ in
+                PeerDiscovery.peersJSONPayload(peers: [samplePeer, legacyPeer], nodes: nodes)
             }
             return controller
         }
@@ -152,6 +175,27 @@ final class PeersAuthTests: XCTestCase {
         )
         XCTAssertEqual(localResp.status, 200)
         try assertPeerPayload(localResp.body)
+
+        let deviceResp = try request(
+            "/api/device",
+            hostHeader: "127.0.0.1:\(mainPort)",
+            headers: ["X-TailRemote-Local": srv.localKey],
+            on: mainPort
+        )
+        XCTAssertEqual(deviceResp.status, 200)
+        let deviceDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: deviceResp.body) as? [String: Any])
+        let deviceId = try XCTUnwrap(deviceDict["deviceId"] as? String)
+        XCTAssertTrue(SettingsStore.isValidDeviceID(deviceId))
+
+        let statusResp = try request(
+            "/api/status",
+            hostHeader: "127.0.0.1:\(mainPort)",
+            headers: ["X-TailRemote-Local": srv.localKey],
+            on: mainPort
+        )
+        XCTAssertEqual(statusResp.status, 200)
+        let statusDict = try XCTUnwrap(try JSONSerialization.jsonObject(with: statusResp.body) as? [String: Any])
+        XCTAssertEqual(statusDict["deviceId"] as? String, deviceId)
 
         // 2. Tailscale-authenticated remote request -> 200
         let tsResp = try request(
@@ -224,5 +268,122 @@ final class PeersAuthTests: XCTestCase {
             on: mainPort
         )
         XCTAssertEqual(remoteDirectPost.status, 403)
+    }
+
+    func testConcurrentDiscoveryPreservesEachCallersRecentPeersAndNodes() async throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("TailRemote-peer-discovery-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let cache = root.appendingPathComponent("settings.json")
+        let probing = try XCTUnwrap(TSAccess.Node(dictionary: [
+            "ID": "probing", "DNSName": "192.0.2.1", "OS": "macOS", "Online": true,
+        ]))
+        let offline = try XCTUnwrap(TSAccess.Node(dictionary: [
+            "ID": "recent", "DNSName": "studio.ts.net.", "OS": "macOS", "Online": false,
+            "LastSeen": "2026-12-20T12:00:00Z",
+        ]))
+        let other = try XCTUnwrap(TSAccess.Node(dictionary: [
+            "ID": "other", "DNSName": "office.ts.net.", "OS": "windows", "Online": false,
+        ]))
+        XCTAssertTrue(WakeOnLAN.loadCachedPeers(from: cache).isEmpty)
+        let endpoint = expectation(description: "Peer endpoint discovery")
+        let hub = expectation(description: "Hub discovery")
+        let menu = expectation(description: "Menu discovery")
+        PeerDiscovery.discover(recent: [:], nodes: [probing, offline], wolCacheURL: cache) { result in
+            XCTAssertEqual(try? result.get(), [])
+            endpoint.fulfill()
+        }
+        PeerDiscovery.discover(recent: [offline.ID: "Studio"], nodes: [offline], wolCacheURL: cache) { result in
+            let peers = try? result.get()
+            XCTAssertEqual(peers?.map(\.id), [offline.ID])
+            XCTAssertEqual(peers?.first?.hostName, "Studio")
+            XCTAssertEqual(peers?.first?.available, false)
+            XCTAssertEqual(peers?.first?.canWake, false)
+            XCTAssertEqual(peers?.first?.lastSeen, PeerDiscovery.parseRFC3339(offline.LastSeen))
+            hub.fulfill()
+        }
+        PeerDiscovery.discover(recent: [other.ID: "Office"], nodes: [other], wolCacheURL: cache) { result in
+            let peers = try? result.get()
+            XCTAssertEqual(peers?.map(\.id), [other.ID])
+            XCTAssertEqual(peers?.first?.hostName, "Office")
+            menu.fulfill()
+        }
+        await fulfillment(of: [endpoint, hub, menu], timeout: 4)
+        let payload = try await PeerDiscovery.discoverJSONPayload(nodes: [probing, offline], wolCacheURL: cache)
+        XCTAssertTrue(payload.isEmpty)
+    }
+
+    func testPeersRefreshQueryBypassesFiveSecondCache() async throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("TailRemote-peers-refresh-\(UUID())")
+        let webRoot = root.appendingPathComponent("web")
+        try FileManager.default.createDirectory(at: webRoot, withIntermediateDirectories: true)
+        try Data("<html></html>".utf8).write(to: webRoot.appendingPathComponent("index.html"))
+        let cache = root.appendingPathComponent("settings.json")
+
+        let nodeA = try XCTUnwrap(TSAccess.Node(dictionary: [
+            "ID": "peer-a", "HostName": "Alpha", "DNSName": "alpha.ts.net.", "OS": "macOS", "Online": false,
+        ]))
+        let nodeB = try XCTUnwrap(TSAccess.Node(dictionary: [
+            "ID": "peer-b", "HostName": "Beta", "DNSName": "beta.ts.net.", "OS": "macOS", "Online": false,
+        ]))
+        let cachedA = DesktopPeer(
+            id: "peer-a", name: "Alpha", hostName: "Alpha", available: true,
+            url: URL(string: "https://alpha.ts.net:7443"),
+            lan: [LANInterface(mac: "aa:bb:cc:dd:ee:01", ip: "192.168.1.11", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")]
+        )
+        let cachedB = DesktopPeer(
+            id: "peer-b", name: "Beta", hostName: "Beta", available: true,
+            url: URL(string: "https://beta.ts.net:7443"),
+            lan: [LANInterface(mac: "aa:bb:cc:dd:ee:02", ip: "192.168.1.12", broadcast: "192.168.1.255", subnet: "192.168.1.0/24")]
+        )
+        WakeOnLAN.cacheOnlinePeers([cachedA], to: cache)
+
+        let host = await MainActor.run { () -> HostController in
+            let controller = HostController()
+            controller.access = TSAccess(
+                url: URL(string: "https://mac.ts.net:7443")!,
+                addresses: ["100.64.0.10"],
+                peers: [nodeA, nodeB]
+            )
+            controller.peersDiscoverer = { nodes, forceRefresh in
+                try await PeerDiscovery.discoverJSONPayload(
+                    nodes: nodes,
+                    wolCacheURL: cache,
+                    forceRefresh: forceRefresh
+                )
+            }
+            return controller
+        }
+
+        let srv = HostHTTPServer(
+            webRoot: webRoot,
+            port: 0,
+            handler: { req in await host.handle(req) },
+            createUpload: { _, _, _, _, _, _ in throw PlatformError("unused", status: 500) },
+            downloadLookup: { _ in nil }
+        )
+        server = srv
+        runTask = Task { try await srv.run() }
+        try await srv.waitUntilListening()
+        let listeningPort = await srv.listeningPort
+        let mainPort = try XCTUnwrap(listeningPort)
+
+        func fetchPeerIDs(_ path: String) throws -> [String] {
+            let resp = try request(
+                path,
+                hostHeader: "127.0.0.1:\(mainPort)",
+                headers: ["X-TailRemote-Local": srv.localKey],
+                on: mainPort
+            )
+            XCTAssertEqual(resp.status, 200)
+            let arr = try XCTUnwrap(try JSONSerialization.jsonObject(with: resp.body) as? [[String: Any]])
+            return arr.compactMap { $0["id"] as? String }
+        }
+
+        XCTAssertEqual(try fetchPeerIDs("/api/peers"), ["peer-a"])
+
+        WakeOnLAN.cacheOnlinePeers([cachedB], to: cache)
+        XCTAssertEqual(try fetchPeerIDs("/api/peers"), ["peer-a"])
+        XCTAssertEqual(try fetchPeerIDs("/api/peers?refresh=0"), ["peer-a"])
+        XCTAssertEqual(Set(try fetchPeerIDs("/api/peers?refresh=1")), Set(["peer-a", "peer-b"]))
     }
 }

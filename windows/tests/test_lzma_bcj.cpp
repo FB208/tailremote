@@ -259,6 +259,43 @@ static void verifyTrl1File(const char *trl1Path, const char *rawPath) {
     CHECK(out == raw);
 }
 
+static void verifyTrl2File(const char *path, const char *rawPath) {
+    verifyTrl1File(path, rawPath);
+    auto src = readFile(path);
+    const auto raw = readFile(rawPath);
+    TrLzmaHeader hdr{};
+    CHECK(TrLzmaParseHeader(src.data(), src.size(), &hdr));
+    std::vector<uint8_t> out(raw.size());
+    std::vector<uint16_t> work((hdr.probsBytes + 1) / 2);
+    auto decode = [&](const std::vector<uint8_t> &data, size_t size) {
+        return TrLzmaBcjDecode(data.data(), size, out.data(), out.size(),
+                              work.data(), work.size() * 2);
+    };
+    for (size_t n = 0; n < src.size(); ++n) CHECK(!decode(src, n));
+    CHECK(!TrLzmaBcjDecode(src.data(), src.size(), out.data(), out.size() - 1,
+                           work.data(), work.size() * 2));
+    CHECK(!TrLzmaBcjDecode(src.data(), src.size(), out.data(), out.size(),
+                           work.data(), hdr.probsBytes - 1));
+    for (size_t at = 0; at < 53; ++at) {
+        for (uint8_t v : {uint8_t(0), uint8_t(255), uint8_t(128)}) {
+            auto bad = src;
+            bad[at] = v;
+            const int ok = decode(bad, bad.size());
+            CHECK(!ok || out == raw);
+        }
+    }
+    uint32_t rng = 123456789;
+    for (unsigned i = 0; i < 10000; ++i) {
+        auto bad = src;
+        rng = rng * 1664525u + 1013904223u;
+        size_t at = rng % bad.size();
+        rng = rng * 1664525u + 1013904223u;
+        bad[at] ^= static_cast<uint8_t>(1u << (rng & 7));
+        const int ok = decode(bad, bad.size());
+        CHECK(!ok || out == raw);
+    }
+}
+
 int main(int argc, char **argv) {
     testBoundaryOffsets();
     testHighByteAndMaskRules();
@@ -267,6 +304,10 @@ int main(int argc, char **argv) {
 
     if (argc == 4 && std::strcmp(argv[1], "--verify-trl1") == 0) {
         verifyTrl1File(argv[2], argv[3]);
+    }
+
+    if (argc == 4 && std::strcmp(argv[1], "--verify-trl2") == 0) {
+        verifyTrl2File(argv[2], argv[3]);
     }
 
     std::printf("PASS: test_lzma_bcj (%d checks)\n", g_checks);

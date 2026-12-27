@@ -98,6 +98,7 @@ struct tr_input {
     uint32_t mods_locked;
     uint32_t active_group;
     bool keymap_dirty;
+    bool main_keymap_restore_pending;
     bool mods_dirty;
     bool magnify_active;
     bool magnify_synth_ctrl;

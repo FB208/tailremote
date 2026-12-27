@@ -265,6 +265,8 @@ static void test_cidr_and_relay_and_cache(void) {
     snprintf(relay_peer.dns, sizeof(relay_peer.dns), "relay-box.tail.ts.net");
     relay_peer.available = true;
     relay_peer.lan_count = 1;
+    tr_lan_iface_t relay_lan = {0};
+    relay_peer.lans = &relay_lan;
     snprintf(relay_peer.lans[0].mac, sizeof(relay_peer.lans[0].mac), "22:33:44:55:66:77");
     snprintf(relay_peer.lans[0].ip, sizeof(relay_peer.lans[0].ip), "192.168.50.10");
     snprintf(relay_peer.lans[0].broadcast, sizeof(relay_peer.lans[0].broadcast), "192.168.50.255");
@@ -330,7 +332,7 @@ static void test_cidr_and_relay_and_cache(void) {
     snprintf(item.dns, sizeof(item.dns), "studio-pc.tail9a.ts.net");
     snprintf(item.device_type, sizeof(item.device_type), "desktop");
     item.lan_count = 1;
-    item.lans[0] = remote_target;
+    item.lans = &remote_target;
     item.updated_at = 1700000000;
     CHECK(tr_wol_cache_save(&item, 1));
 
@@ -361,13 +363,40 @@ static void test_cidr_and_relay_and_cache(void) {
     snprintf(item2.dns, sizeof(item2.dns), "office-box.tail9a.ts.net");
     snprintf(item2.device_type, sizeof(item2.device_type), "desktop");
     item2.lan_count = 1;
-    item2.lans[0] = local_target;
+    item2.lans = &local_target;
     item2.updated_at = 1700000100;
     CHECK(tr_wol_cache_merge_and_save(&item2, 1));
+    tr_wol_cache_free(loaded, 1);
     CHECK(tr_wol_cache_load(loaded, 4) == 2);
     CHECK(tr_wol_cache_find_query(loaded, 2, "studio-pc", &found));
     CHECK(tr_wol_cache_find_query(loaded, 2, "office-box", &found));
 
+    tr_wol_cached_peer_t *many = calloc(100, sizeof(*many));
+    CHECK(many != NULL);
+    tr_lan_iface_t adapters[16];
+    for (int i = 0; i < 16; ++i) {
+        adapters[i] = remote_target;
+        snprintf(adapters[i].mac, sizeof(adapters[i].mac), "02:22:33:44:55:%02X", i);
+    }
+    for (int i = 0; i < 100; ++i) {
+        snprintf(many[i].id, sizeof(many[i].id), "peer-%d", i);
+        snprintf(many[i].name, sizeof(many[i].name), "Peer %d", i);
+        many[i].lans = adapters;
+        many[i].lan_count = 16;
+    }
+    CHECK(tr_wol_cache_merge_and_save(many, 100));
+    free(many);
+    CHECK(stat(cache_tmp, &sb) == 0 && sb.st_size > 131072);
+    tr_wol_cached_peer_t *all = NULL;
+    size_t all_n = tr_wol_cache_load_alloc(&all);
+    CHECK(all_n == 102);
+    CHECK(tr_wol_cache_find_query(all, all_n, "peer-80", &found));
+    tr_lan_iface_t all_resolved[16];
+    CHECK(tr_wol_resolve_interfaces("peer-80", &found, all_resolved, 16) == 16);
+    CHECK(strcmp(all_resolved[15].mac, "02:22:33:44:55:0F") == 0);
+    tr_wol_cache_free(all, all_n);
+    free(all);
+    tr_wol_cache_free(loaded, 2);
     unlink(cache_tmp);
     char cache_lock[160];
     snprintf(cache_lock, sizeof(cache_lock), "%s.lock", cache_tmp);

@@ -80,11 +80,23 @@ export function normalizeMacVirtualTarget({ width, height, hiDPI }) {
   return { width: scaledW, height: scaledH, hiDPI };
 }
 
+export function normalizeWindowsVirtualTarget({ width, height, hiDPI }) {
+  if (!(Number.isFinite(width) && Number.isFinite(height) && width >= 1 && height >= 1 && width <= 32768 && height <= 32768)) {
+    return { width, height, hiDPI: false };
+  }
+  return {
+    width: Math.min(8192, Math.max(640, Math.round(width))) & ~1,
+    height: Math.min(8192, Math.max(480, Math.round(height))) & ~1,
+    hiDPI: false,
+  };
+}
+
 export function viewerMatchTarget(platform, { hiDPI, virtual = false } = {}) {
   const { width, height } = viewerScreenSize();
   const dpr = Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
   if (platform === 'windows') {
-    return { width: Math.round(width * dpr), height: Math.round(height * dpr), hiDPI: false };
+    const target = { width: Math.round(width * dpr), height: Math.round(height * dpr), hiDPI: false };
+    return virtual ? normalizeWindowsVirtualTarget(target) : target;
   }
   const target = { width, height, hiDPI: hiDPI ?? dpr >= 1.5 };
   return virtual ? normalizeMacVirtualTarget(target) : target;
@@ -103,13 +115,19 @@ export function resolveOfferMaxSize(touchViewer, display = null, dataSaver = fal
   }
   const scr = typeof screen !== 'undefined' ? screen : null;
   const win = typeof window !== 'undefined' ? window : null;
-  const dpr = win?.devicePixelRatio || 1;
+  const dpr = dataSaver ? 1 : win?.devicePixelRatio || 1;
   const cssW = Math.max(scr?.width || 0, win?.innerWidth || 0);
   const cssH = Math.max(scr?.height || 0, win?.innerHeight || 0);
+  const hostW = Number(display?.pixelWidth ?? display?.width) || 0;
+  const hostH = Number(display?.pixelHeight ?? display?.height) || 0;
+  const portrait = hostW > 0 && hostH > hostW;
+  const widthCap = portrait ? 1080 : 1920;
+  const heightCap = portrait ? 1920 : 1080;
   const rawW = Math.floor(Math.round(cssW * dpr) / 2) * 2;
   const rawH = Math.floor(Math.round(cssH * dpr) / 2) * 2;
   return Number.isFinite(rawW) && Number.isFinite(rawH) && rawW >= 320 && rawH >= 320
-    ? { maxWidth: rawW, maxHeight: rawH }
+    ? { maxWidth: dataSaver ? Math.min(rawW, widthCap) : rawW,
+        maxHeight: dataSaver ? Math.min(rawH, heightCap) : rawH }
     : null;
 }
 
@@ -287,10 +305,10 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
   const restore = box.querySelector('[data-restore]');
   const modeActions = box.querySelector('.modeActions');
   const message = box.querySelector('[data-message]');
-  const base = '/api/displays/' + encodeURIComponent(display.id);
+  const displayBase = () => '/api/displays/' + encodeURIComponent(display.id);
   const sizeKey = (w,h) => w + ' × ' + h;
   const target = () => {
-    const { width, height } = viewerMatchTarget('windows');
+    const { width, height } = viewerMatchTarget('windows', { virtual: Boolean(display.isVirtual) });
     return [width, height];
   };
   const controller = new AbortController();
@@ -300,14 +318,19 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
   let availableModes = Array.isArray(display.modes)
     ? display.modes
     : (winModesCache.get(display.id) ?? null);
+  const isValidTarget = (w, h) =>
+    Number.isInteger(w) && Number.isInteger(h) && w >= 1 && h >= 1 && w <= 32768 && h <= 32768;
   function render() {
     const [w,h] = target();
     const matched = w === display.pixelWidth && h === display.pixelHeight;
     const modes = Array.isArray(display.modes) ? display.modes : availableModes;
-    match.hidden = !matched && (!Array.isArray(modes) || !modes.some((m) => m.width === w && m.height === h));
+    const canMatch = (Boolean(display.isVirtual) && isValidTarget(w, h)) ||
+      (Array.isArray(modes) && modes.some((m) => m.width === w && m.height === h));
+    match.hidden = !matched && !canMatch;
     match.textContent = matched
       ? t('mode.matchedSize', { size: sizeKey(w, h) })
       : t('mode.matchSize', { size: sizeKey(w, h) });
+    match.title = display.isVirtual ? t('mode.matchVirtualTitle') : '';
     match.disabled = matched;
     restore.hidden = !display.canRestore;
     if (modeActions) modeActions.hidden = match.hidden && restore.hidden;
@@ -319,10 +342,28 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
     busy = box.disabled = true;
     message.hidden = true;
     try {
-      display = await api(base + '/mode','POST',{...body,sessionID:sessionID()});
+      const prevId = display.id;
+      display = await api(displayBase() + '/mode','POST',{...body,sessionID:sessionID()});
       bumpDisplayModeVersion();
-      if (active()) render();
+      if (display.isVirtual) {
+        winModesCache.delete(prevId);
+        winModesCache.delete(display.id);
+      }
+      if (active()) {
+        populateOptions(Array.isArray(display.modes) ? display.modes : availableModes);
+        render();
+      }
       await onChange(display,true);
+      if ((display.isVirtual || !Array.isArray(availableModes)) && active()) {
+        const version = getDisplayModeVersion();
+        api(displayBase() + '/modes').then((modes) => {
+          if (!active() || version !== getDisplayModeVersion() || !Array.isArray(modes)) return;
+          availableModes = modes;
+          winModesCache.set(display.id, modes);
+          populateOptions(modes);
+          render();
+        }).catch(() => {});
+      }
     } catch (err) {
       if (!active()) return;
       render();
@@ -332,6 +373,7 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
   }
   match.onclick = () => {
     const [width,height] = target();
+    if (!isValidTarget(width, height)) return;
     apply({width,height});
   };
   restore.onclick = () => apply({restore:true});
@@ -361,15 +403,16 @@ export function windowsDisplayModes(content, display, onChange, sessionID) {
   }
   content.append(box);
   render();
-  api(base + '/modes').then(modes => {
-    if (!active()) return;
+  const initVersion = getDisplayModeVersion();
+  api(displayBase() + '/modes').then(modes => {
+    if (!active() || initVersion !== getDisplayModeVersion()) return;
     if (Array.isArray(modes)) {
       availableModes = modes;
       winModesCache.set(display.id, modes);
       populateOptions(modes);
     }
     render();
-  }).catch(err => { if (!active()) return; message.textContent=err.message; message.hidden=false;});
+  }).catch(err => { if (!active() || initVersion !== getDisplayModeVersion()) return; message.textContent=err.message; message.hidden=false;});
   window.addEventListener('resize', render, {signal:controller.signal});
   screen?.orientation?.addEventListener?.('change', render, {signal:controller.signal});
   document.addEventListener('fullscreenchange', render, {signal:controller.signal});

@@ -10,6 +10,7 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         let port: UInt16
         let scheme: String
         let url: String?
+        let deviceId: String?
     }
 
     private let lock = NSLock()
@@ -29,28 +30,31 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         host: String?,
         port: UInt16,
         scheme: String = "http",
-        url: String? = nil
+        url: String? = nil,
+        deviceId: String? = nil
     ) -> [String: Data] {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = trimmedName.isEmpty ? "Mac" : trimmedName
-        if let url {
-            let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmedURL.isEmpty {
-                return [
-                    "name": Data(displayName.utf8),
-                    "os": Data("macOS".utf8),
-                    "url": Data(trimmedURL.utf8),
-                ]
-            }
-        }
+        let trimmedId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = url?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedHost = host?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedScheme = scheme.trimmingCharacters(in: .whitespacesAndNewlines)
+
         var txt: [String: Data] = [
             "name": Data(displayName.utf8),
             "os": Data("macOS".utf8),
-            "port": Data(String(port).utf8),
-            "scheme": Data(scheme.utf8),
         ]
-        if let host {
-            let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedId, !trimmedId.isEmpty {
+            txt["id"] = Data(trimmedId.utf8)
+        }
+        if !trimmedURL.isEmpty {
+            txt["url"] = Data(trimmedURL.utf8)
+        }
+        let includeDirect = trimmedURL.isEmpty || (!trimmedHost.isEmpty && !trimmedScheme.isEmpty)
+        if includeDirect {
+            let resolvedScheme = trimmedScheme.isEmpty ? "http" : trimmedScheme
+            txt["port"] = Data(String(port).utf8)
+            txt["scheme"] = Data(resolvedScheme.utf8)
             if !trimmedHost.isEmpty {
                 txt["host"] = Data(trimmedHost.utf8)
             }
@@ -58,19 +62,28 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         return txt
     }
 
-    func sync(remoteURL: String?, directPort: UInt16?) {
+    func sync(remoteURL: String?, directPort: UInt16?, deviceId: String? = SettingsStore.localDeviceID) {
+        var validTS: (url: String, port: UInt16)?
         if let remoteURL {
             let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
             if let parsed = URL(string: trimmed),
                parsed.scheme?.lowercased() == "https",
                let host = parsed.host, !host.isEmpty {
                 let port = parsed.port.flatMap { UInt16(exactly: $0) } ?? UInt16(TSAccess.remotePort)
-                start(port: port, url: trimmed)
-                return
+                validTS = (trimmed, port)
             }
         }
-        if let directPort, directPort > 0 {
-            start(port: directPort)
+        let validDirectPort = (directPort ?? 0) > 0 ? directPort : nil
+        if let validTS {
+            if let dp = validDirectPort, let lanHost = DirectNetwork.interfaces().first?.address {
+                start(host: lanHost, port: dp, scheme: "http", url: validTS.url, deviceId: deviceId)
+            } else {
+                start(host: nil, port: validTS.port, scheme: "", url: validTS.url, deviceId: deviceId)
+            }
+            return
+        }
+        if let dp = validDirectPort {
+            start(port: dp, scheme: "http", url: nil, deviceId: deviceId)
             return
         }
         stop()
@@ -81,7 +94,8 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         host: String? = nil,
         port: UInt16,
         scheme: String = "http",
-        url: String? = nil
+        url: String? = nil,
+        deviceId: String? = nil
     ) {
         guard port > 0 else {
             stop()
@@ -93,13 +107,16 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
         let displayName = resolvedName.isEmpty ? "Mac" : resolvedName
         let trimmedURL = url?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedURL = (trimmedURL?.isEmpty == false) ? trimmedURL : nil
-        let resolvedHost = resolvedURL == nil ? (host ?? DirectNetwork.interfaces().first?.address) : nil
+        let resolvedHost = resolvedURL == nil ? (host ?? DirectNetwork.interfaces().first?.address) : host
+        let trimmedId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedId = (trimmedId?.isEmpty == false) ? trimmedId : nil
         let nextConfig = AdvertisedConfig(
             name: displayName,
             host: resolvedHost,
             port: port,
             scheme: scheme,
-            url: resolvedURL
+            url: resolvedURL,
+            deviceId: resolvedId
         )
 
         lock.lock()
@@ -117,7 +134,8 @@ final class DirectNetworkAdvertiser: NSObject, NetServiceDelegate, @unchecked Se
                 host: resolvedHost,
                 port: port,
                 scheme: scheme,
-                url: resolvedURL
+                url: resolvedURL,
+                deviceId: resolvedId
             )
         )
 

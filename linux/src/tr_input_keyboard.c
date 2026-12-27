@@ -205,7 +205,10 @@ static void keyboard_handle_keymap(void *data, struct wl_keyboard *kbd,
         return;
     }
 
-    const int rc = tr_xkb_load_keymap(&in->xkb, (const char *)mapped, size, in->pressed_keys);
+    static const char unicode_tag[] = "xkb_symbols \"tailremote_unicode\"";
+    const bool temporary = memmem(mapped, size, unicode_tag, sizeof(unicode_tag) - 1u) != NULL;
+    const int rc = temporary ? 0 :
+        tr_xkb_load_keymap(&in->xkb, (const char *)mapped, size, in->pressed_keys);
     munmap(mapped, size);
     if (rc > 0) {
         in->keymap_dirty = true;
@@ -279,15 +282,10 @@ void tr_input_push_modifiers_locked(struct tr_input *in, uint32_t dep, uint32_t 
     }
 }
 
-int tr_input_upload_xkb_keymap(struct tr_input *in) {
+static int upload_keymap(struct tr_input *in, const char *src, size_t size) {
     if (!in || !in->vkbd) {
         return -1;
     }
-    const char *src = in->xkb.keymap_str ? in->xkb.keymap_str : k_us_evdev_keymap;
-    const size_t size = in->xkb.keymap_str
-        ? (in->xkb.keymap_len + 1u)
-        : sizeof(k_us_evdev_keymap); /* includes trailing NUL */
-
     int fd = memfd_create("tailremote-xkb-keymap", MFD_CLOEXEC);
     if (fd < 0) {
         return -1;
@@ -316,12 +314,26 @@ int tr_input_upload_xkb_keymap(struct tr_input *in) {
     zwp_virtual_keyboard_v1_keymap(in->vkbd, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1,
                                    fd, (uint32_t)size);
     close(fd);
-    tr_xkb_mark_uploaded(&in->xkb);
     return 0;
+}
+
+int tr_input_upload_xkb_keymap(struct tr_input *in) {
+    if (!in) return -1;
+    const char *src = in->xkb.keymap_str ? in->xkb.keymap_str : k_us_evdev_keymap;
+    size_t size = in->xkb.keymap_str ? in->xkb.keymap_len + 1u : sizeof(k_us_evdev_keymap);
+    int rc = upload_keymap(in, src, size);
+    if (rc == 0) {
+        tr_xkb_mark_uploaded(&in->xkb);
+        in->main_keymap_restore_pending = false;
+    }
+    return rc;
 }
 
 bool tr_input_set_magnify_ctrl_locked(struct tr_input *in, bool active) {
     if (!in) {
+        return false;
+    }
+    if (in->main_keymap_restore_pending && tr_input_upload_xkb_keymap(in) != 0) {
         return false;
     }
     if (!in->vkbd || !in->display) {
@@ -376,7 +388,7 @@ void tr_input_key(tr_input_t *in, const char *dom_code, bool down, uint8_t mods)
 
     pthread_mutex_lock(&in->lock);
     tr_input_sync_events_locked(in, false, true);
-    if (in->vkbd && in->display) {
+    if (in->vkbd && in->display && !in->main_keymap_restore_pending) {
         const uint32_t ts = tr_input_now_ms();
         const bool was_down = tr_input_key_bitset_get(in->pressed_keys, keycode) ||
                               (keycode == TR_KEY_LEFTCTRL && in->magnify_synth_ctrl);
@@ -446,7 +458,7 @@ void tr_input_text(tr_input_t *in, const char *utf8_text) {
 
     pthread_mutex_lock(&in->lock);
     tr_input_sync_events_locked(in, false, true);
-    if (in->vkbd && in->display) {
+    if (in->vkbd && in->display && !in->main_keymap_restore_pending) {
         const uint32_t saved_locked = in->mods_locked;
         const uint32_t saved_group = in->active_group;
         const char *p = utf8_text;
@@ -465,7 +477,15 @@ void tr_input_text(tr_input_t *in, const char *utf8_text) {
 
             tr_xkb_char_key_t mapped;
             if (!tr_xkb_lookup_char(&in->xkb, cp, &mapped)) {
-                continue;
+                char keymap[512];
+                size_t size = tr_xkb_unicode_keymap(cp, keymap, sizeof(keymap));
+                if (!size || upload_keymap(in, keymap, size) != 0) continue;
+                in->main_keymap_restore_pending = true;
+                mapped = (tr_xkb_char_key_t){247u, 0u, 0u};
+                tr_input_push_modifiers_locked(in, 0u, 0u, 0u, 0u, true);
+            } else if (in->main_keymap_restore_pending) {
+                if (tr_input_upload_xkb_keymap(in) != 0) break;
+                tr_input_push_modifiers_locked(in, 0u, 0u, 0u, mapped.group, true);
             }
 
             const uint32_t ts = tr_input_now_ms();
@@ -485,7 +505,8 @@ void tr_input_text(tr_input_t *in, const char *utf8_text) {
             emitted++;
         }
 
-        if (touched) {
+        if (in->main_keymap_restore_pending) (void)tr_input_upload_xkb_keymap(in);
+        if (touched && !in->main_keymap_restore_pending) {
             if (in->xkb.state) {
                 uint32_t dep = 0u, lat = 0u, lock = 0u, grp = 0u;
                 tr_xkb_serialize(&in->xkb, in->pressed_keys, 0u, false,
@@ -503,8 +524,8 @@ void tr_input_text(tr_input_t *in, const char *utf8_text) {
                         in->vkbd, rehold_ts, kc, WL_KEYBOARD_KEY_STATE_PRESSED);
                 }
             }
-            wl_display_flush(in->display);
         }
+        if (touched) wl_display_flush(in->display);
     } else if (tr_input_portal_is_active(&in->portal)) {
         tr_input_portal_text(&in->portal, utf8_text);
     }

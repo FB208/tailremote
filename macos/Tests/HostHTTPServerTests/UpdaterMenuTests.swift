@@ -257,7 +257,7 @@ final class UpdaterMenuTests: XCTestCase {
         try clickMenuItem(file: file, line: line) { $0.title == title }
     }
 
-    private func waitUntil(
+    func waitUntil(
         timeout: TimeInterval = 5.0,
         _ condition: @escaping @MainActor () -> Bool
     ) async -> Bool {

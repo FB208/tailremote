@@ -21,7 +21,6 @@ extern bool keyboardFocus;
 extern float tabAnim;
 extern HWND tooltipHwnd;
 void invalidateControl(int id);
-void discardPanelTarget();
 void applyTextRenderingParams();
 void activate(int id);
 void connectPeer(size_t i);

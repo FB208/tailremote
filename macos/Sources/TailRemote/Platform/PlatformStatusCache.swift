@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 import ServiceManagement
@@ -6,12 +7,16 @@ final class PlatformStatusCache: @unchecked Sendable {
     struct Snapshot: Sendable {
         let screenRecording: Bool
         let launchAtLogin: Bool
+        var accessibility: Bool = false
+        var lockScreenAccess: Bool = false
     }
 
     static let shared = PlatformStatusCache {
         Snapshot(
             screenRecording: CGPreflightScreenCaptureAccess(),
-            launchAtLogin: SMAppService.mainApp.status == .enabled
+            launchAtLogin: SMAppService.mainApp.status == .enabled,
+            accessibility: AXIsProcessTrusted(),
+            lockScreenAccess: PrivilegedDaemonService.service.status == .enabled
         )
     }
 

@@ -128,8 +128,35 @@ void tr_panel_apply_window_geometry_and_input(tr_wl_panel_t *p) {
     }
 }
 
+static void on_frame_done(void *data, struct wl_callback *cb, uint32_t time) {
+    (void)time;
+    tr_wl_panel_t *p = (tr_wl_panel_t *)data;
+    if (p->frame_cb == cb) {
+        p->frame_cb = NULL;
+    }
+    wl_callback_destroy(cb);
+}
+
+static const struct wl_callback_listener g_frame_listener = {
+    .done = on_frame_done,
+};
+
+static int64_t next_offline_peer_age_epoch(const tr_panel_state_t *st, int64_t now_sec) {
+    int64_t earliest = 0;
+    for (size_t i = 0; i < st->peer_count; ++i) {
+        const tr_panel_peer_t *peer = &st->peers[i];
+        if (peer->online || peer->last_seen_epoch <= 0) continue;
+        int64_t elapsed = now_sec > peer->last_seen_epoch ? (now_sec - peer->last_seen_epoch) : 0;
+        int64_t step = elapsed < 3600 ? 60 : (elapsed < 86400 ? 3600 : 86400);
+        int64_t boundary = peer->last_seen_epoch + ((elapsed / step) + 1) * step;
+        if (earliest == 0 || boundary < earliest) earliest = boundary;
+    }
+    return earliest;
+}
+
 static void draw_and_commit(tr_wl_panel_t *p) {
-    if (!p->configured || !p->surface || !p->shm) return;
+    if (!p->configured || !p->surface || !p->shm || p->suspended) return;
+    if (p->cfg.fuzz_steps == 0 && p->frame_cb) return;
 
     int pad = p->state.shadow_pad;
     int surf_w = p->width + 2 * pad;
@@ -155,8 +182,11 @@ static void draw_and_commit(tr_wl_panel_t *p) {
         return;
     }
 
+    int64_t now_epoch = (int64_t)time(NULL);
     tr_panel_render(&p->gfx, cr, sx, sy, &p->layout, &p->pal, &p->state,
-                    p->scroll_y, p->hovered, p->pressed, tr_panel_monotonic_ms());
+                    p->scroll_y, p->hovered, p->pressed, p->focused,
+                    tr_panel_monotonic_ms(), now_epoch);
+    p->next_peer_age_sec = next_offline_peer_age_epoch(&p->state, now_epoch);
     p->gfx.surface_flush(surf);
     p->gfx.destroy(cr);
     p->gfx.surface_destroy(surf);
@@ -166,6 +196,12 @@ static void draw_and_commit(tr_wl_panel_t *p) {
     tr_panel_apply_surface_scale(p, use_viewport);
     wl_surface_attach(p->surface, slot->buffer, 0, 0);
     wl_surface_damage(p->surface, 0, 0, surf_w, surf_h);
+    if (p->cfg.fuzz_steps == 0) {
+        p->frame_cb = wl_surface_frame(p->surface);
+        if (p->frame_cb) {
+            wl_callback_add_listener(p->frame_cb, &g_frame_listener, p);
+        }
+    }
     wl_surface_commit(p->surface);
     p->dirty = false;
 }
@@ -257,10 +293,12 @@ void tr_panel_poll_refresh_result(tr_wl_panel_t *p) {
 
     if (snap) {
         if (p->refresh_start_gen == p->refresh_gen) {
-            bool keep_autostart = p->state.launch_at_login;
-            tr_panel_merge_live_state(&p->state, snap);
-            if (p->autostart_thread_active) p->state.launch_at_login = keep_autostart;
-            tr_panel_relayout(p);
+            if (p->autostart_thread_active) {
+                snap->launch_at_login = p->state.launch_at_login;
+            }
+            if (tr_panel_merge_live_state(&p->state, snap)) {
+                tr_panel_relayout(p);
+            }
         }
         free(snap);
     }
@@ -338,7 +376,7 @@ bool tr_panel_wayland_create_window(tr_wl_panel_t *p) {
                                                       p->state.server_decorations,
                                                       p->is_hypr_session);
     if (p->layout.width != p->width || p->layout.height != p->height) {
-        tr_panel_compute_layout(p->width, p->height, &p->state, &p->layout);
+        tr_panel_compute_layout(&p->gfx, p->width, p->height, &p->state, &p->layout);
     }
 
     if (p->decoration_mgr) {
@@ -359,6 +397,7 @@ bool tr_panel_wayland_create_window(tr_wl_panel_t *p) {
 
 void tr_panel_wayland_destroy_window(tr_wl_panel_t *p) {
     if (!p) return;
+    if (p->frame_cb) { wl_callback_destroy(p->frame_cb); p->frame_cb = NULL; }
     shm_buf_destroy(&p->bufs[0]);
     shm_buf_destroy(&p->bufs[1]);
     if (p->toplevel_decoration) { zxdg_toplevel_decoration_v1_destroy(p->toplevel_decoration); p->toplevel_decoration = NULL; }
@@ -468,7 +507,7 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
     }
     tr_panel_apply_preview_update_sheet(&p.state, p.cfg.preview_update_sheet);
     tr_panel_preferred_size(&p.state, &p.width, &p.height);
-    tr_panel_compute_layout(p.width, p.height, &p.state, &p.layout);
+    tr_panel_compute_layout(&p.gfx, p.width, p.height, &p.state, &p.layout);
     p.last_refresh_ms = tr_panel_monotonic_ms();
     if (p.cfg.fuzz_steps == 0) {
         tr_panel_start_refresh_async(&p);
@@ -520,6 +559,9 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
 
         /* Expire copied / toast / peer transient feedback cleanly */
         bool any_active_timer = false;
+        if (p.next_peer_age_sec > 0 && (int64_t)time(NULL) >= p.next_peer_age_sec) {
+            p.dirty = true;
+        }
         if (p.state.copied_until_ms > 0) {
             if (now >= p.state.copied_until_ms) {
                 p.state.copied_until_ms = 0;
@@ -559,7 +601,7 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
                 if (now >= peer->waking_until_ms) {
                     peer->waking_until_ms = 0;
                     snprintf(peer->wake_feedback, sizeof(peer->wake_feedback), "%s",
-                             peer->pending_wake_feedback[0] ? peer->pending_wake_feedback : "Wake signal sent");
+                             peer->pending_wake_feedback[0] ? peer->pending_wake_feedback : "Waking up...");
                     peer->wake_feedback_is_err = peer->pending_wake_is_err;
                     peer->wake_feedback_until_ms = now + 4000;
                     p.dirty = true;
@@ -613,7 +655,8 @@ int tr_panel_run(const tr_panel_config_t *cfg) {
             p.last_refresh_ms = now;
         }
 
-        if (p.dirty && p.configured) {
+        if (p.dirty && p.configured && !p.suspended &&
+            (p.cfg.fuzz_steps > 0 || !p.frame_cb)) {
             draw_and_commit(&p);
             if (!p.dirty) {
                 fuzz_frames++;

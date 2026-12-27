@@ -125,6 +125,7 @@ float peerActionButtonWidth(int rowWidthPx) {
 std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut) {
     std::string region;
     const bool isRelayed = peerRelayInfo(peer, region);
+    const bool isPeerRelay = !stalePeers && peer.networkPath == "peer-relay";
     relayTagOut = region.empty() ? "DERP" : ("DERP (" + region + ")");
     std::wstring sub;
     if (!stalePeers && peer.viewing) {
@@ -134,6 +135,8 @@ std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut) {
         }
         if (isRelayed) {
             sub += L" \u00B7 " + wide(relayTagOut);
+        } else if (isPeerRelay) {
+            sub += L" \u00B7 Peer relay";
         }
         return sub;
     }
@@ -143,6 +146,9 @@ std::wstring peerRelaySubtitle(const Peer &peer, std::string &relayTagOut) {
     if (isRelayed) {
         if (!sub.empty()) sub += L" \u00B7 ";
         sub += wide(relayTagOut);
+    } else if (isPeerRelay) {
+        if (!sub.empty()) sub += L" \u00B7 ";
+        sub += L"Peer relay";
     }
     if (sub.empty()) {
         sub = T(tv::i18n::Key::DeviceOnline);

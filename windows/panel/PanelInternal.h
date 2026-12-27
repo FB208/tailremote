@@ -1,7 +1,6 @@
 #pragma once
 #include "Model.h"
 #include "I18n.h"
-#include "RenderTargetPolicy.h"
 #include "updater/Updater.h"
 #include "VirtualDisplay.h"
 #include <windowsx.h>
@@ -73,6 +72,7 @@ enum ID {
     TsCopyAiBtn = 32,
     DirCopyAiBtn = 33,
     SettingsBtn = 34,
+    TsGetTailscale = 35,
     StatusLabel, SectionLabel, HostLabel, HintLabel, DirectTitle, DirectSubtitle, NoInterface,
     PeersTitle, EmptyLabel, FirstPeer
 };
@@ -92,10 +92,13 @@ constexpr int kMaxH = 680;
 struct ThemeState {
     ComPtr<ID2D1Factory> d2dFactory;
     ComPtr<ID2D1DCRenderTarget> d2dRT;
-    ComPtr<ID2D1HwndRenderTarget> hwndRT;
-    PanelRenderTargetPolicy renderTargetPolicy{};
+    ComPtr<ID2D1DCRenderTarget> panelRT;
+    HDC panelDC = nullptr;
+    HBITMAP panelBitmap = nullptr;
+    HGDIOBJ panelOldBitmap = nullptr;
+    SIZE panelSize{};
     ID2D1RenderTarget *drawingTarget() const {
-        return drawingPanel ? static_cast<ID2D1RenderTarget *>(hwndRT.Get()) : d2dRT.Get();
+        return drawingPanel ? static_cast<ID2D1RenderTarget *>(panelRT.Get()) : d2dRT.Get();
     }
     bool drawingPanel = false;
     ComPtr<IDWriteFactory> dwFactory;
@@ -124,6 +127,7 @@ struct DialogState {
     std::optional<tv::updater::UpdateInfo> activeUpdateInfo;
     std::string activeUpdateCurrentVer;
     bool updateCheckBusy = false, updateApplyBusy = false, updatePromptOpen = false;
+    bool updateCheckManualPending = false;
     float updateSpinAngle = 0.0f;
 
     HWND vddWindow = nullptr, vddStatusLbl = nullptr, vddInstallBtn = nullptr, vddCancelBtn = nullptr;
@@ -153,6 +157,7 @@ float pxf(float n);
 D2D1_COLOR_F d2dColor(COLORREF c, float a = 1.0f);
 ComPtr<ID2D1SolidColorBrush> makeBrush(COLORREF c, float a = 1.0f);
 void ensureD2D();
+void discardPanelTarget();
 void fillRoundRect(float x, float y, float w, float h, float r, COLORREF fill, COLORREF edge,
                    float edgeAlpha = 1.0f, float stroke = 1.0f);
 void fillGradientButton(float x, float y, float w, float h, float r, COLORREF topCol, COLORREF botCol,
@@ -160,8 +165,9 @@ void fillGradientButton(float x, float y, float w, float h, float r, COLORREF to
 void ensureShadows();
 void drawNineSliceShadow(ID2D1Bitmap *bmp, float x, float y, float w, float h, int cornerPx, int blurPx, float yOff);
 void drawText(const std::wstring &text, IDWriteTextFormat *fmt, float x, float y, float w, float h, COLORREF color,
-              DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING);
+              DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING, bool underline = false, bool wrap = false);
 float measureTextWidth(const std::wstring &text, IDWriteTextFormat *fmt);
+float measureWrappedTextHeight(const std::wstring &text, IDWriteTextFormat *fmt, float maxWidth);
 void updateQrFont(HWND popup);
 ComPtr<ID2D1StrokeStyle> roundStroke();
 void drawBrandIcon(float x, float y, float w, float h);

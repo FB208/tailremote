@@ -109,7 +109,8 @@ extension TailRTCSession {
         isSettle: Bool = false,
         isKeyFrame: Bool = false,
         pixels: Int = 0,
-        lowLatency: Bool
+        lowLatency: Bool,
+        dataRateLimitBps: Int? = nil
     ) {
         let effectiveBps: Int
         if isFixed {
@@ -139,7 +140,8 @@ extension TailRTCSession {
         if !lowLatency {
             let windowSec = 0.5
             let burstMultiplier = isSettle ? 2.0 : 1.50
-            let bytesLimit = max(30_000, Int(Double(clamped) / 8.0 * burstMultiplier * windowSec))
+            let limitBps = max(300_000, dataRateLimitBps ?? clamped)
+            let bytesLimit = max(30_000, Int(Double(limitBps) / 8.0 * burstMultiplier * windowSec))
             let dataRateLimits: [NSNumber] = [NSNumber(value: bytesLimit), NSNumber(value: windowSec)]
             _ = VTSessionSetProperty(
                 vtSession,
@@ -171,16 +173,19 @@ extension TailRTCSession {
     private func ensureEncoderLocked(
         width: Int32,
         height: Int32,
-        wideGamut: Bool
+        color: MediaColor,
+        preferSpeed: Bool = true
     ) -> (session: VTCompressionSession?, oldEncoder: OwnedVTEncoder?, lowLatency: Bool) {
-        if let vtEncoder, vtWidth == width, vtHeight == height, vtWideGamut == wideGamut {
+        if let vtEncoder, vtWidth == width, vtHeight == height, vtColor == color,
+           (!isHEVC || vtPrefersSpeed == preferSpeed) {
             return (vtEncoder.session, nil, vtEncoder.isLowLatencyRateControl)
         }
+        videoEncoderGeneration &+= 1
         let oldEncoder = vtEncoder
         vtEncoder = nil
         vtWidth = 0
         vtHeight = 0
-        vtWideGamut = false
+        vtColor = .standard
 
         let codecType: CMVideoCodecType = isHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         let is4K = Int(width) * Int(height) > 2560 * 1440
@@ -193,7 +198,7 @@ extension TailRTCSession {
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true
         ]
         let attrs: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferPixelFormatTypeKey: color.pixelFormat,
             kCVPixelBufferIOSurfacePropertiesKey: [:]
         ]
 
@@ -256,16 +261,13 @@ extension TailRTCSession {
         }
 
         let initExpectedFps = max(1, targetFps)
-        let colorPrimaries: CFString = wideGamut
-            ? kCVImageBufferColorPrimaries_P3_D65
-            : kCVImageBufferColorPrimaries_ITU_R_709_2
         let coreProps: [(CFString, CFTypeRef)] = [
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
-            (kVTCompressionPropertyKey_ProfileLevel, profileLevel),
-            (kVTCompressionPropertyKey_ColorPrimaries, colorPrimaries),
-            (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_sRGB),
-            (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+            (kVTCompressionPropertyKey_ProfileLevel, color == .hdr10 ? kVTProfileLevel_HEVC_Main10_AutoLevel : profileLevel),
+            (kVTCompressionPropertyKey_ColorPrimaries, color.primaries),
+            (kVTCompressionPropertyKey_TransferFunction, color.transfer),
+            (kVTCompressionPropertyKey_YCbCrMatrix, color.matrix),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: initExpectedFps)),
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 7200)),
             (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, NSNumber(value: 240))
@@ -273,13 +275,21 @@ extension TailRTCSession {
         for (key, value) in coreProps {
             _ = VTSessionSetProperty(created, key: key, value: value)
         }
-        let (initBps, initFixed) = stateLock.withLock { ($0.targetBitrateBps, $0.fixedBenchmarkBitrateBps != nil) }
-        applyBitrateProperties(created, bps: initBps, isFixed: initFixed, lowLatency: lowLatencyRateControl)
+        let (initBps, initCapBps, initFixed) = stateLock.withLock {
+            ($0.targetBitrateBps, $0.maxBitrateCapBps, $0.fixedBenchmarkBitrateBps != nil)
+        }
+        applyBitrateProperties(
+            created,
+            bps: initBps,
+            isFixed: initFixed,
+            lowLatency: lowLatencyRateControl,
+            dataRateLimitBps: initFixed ? nil : max(initCapBps, 50_000_000)
+        )
 
         let maxDelayCount = (isHEVC && is4K) ? 1 : 0
         var optionalProps: [(CFString, CFTypeRef)] = [
             (kVTCompressionPropertyKey_MaxFrameDelayCount, NSNumber(value: maxDelayCount)),
-            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
+            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, (isHEVC && !preferSpeed) ? kCFBooleanFalse : kCFBooleanTrue)
         ]
         if #available(macOS 12.0, *) {
             optionalProps.append((kVTCompressionPropertyKey_MaxAllowedFrameQP, NSNumber(value: 51)))
@@ -298,7 +308,8 @@ extension TailRTCSession {
         )
         vtWidth = width
         vtHeight = height
-        vtWideGamut = wideGamut
+        vtColor = color
+        vtPrefersSpeed = preferSpeed
         lastEncodeTimestampNs = 0
         lastVTPtsNs = 0
         appliedExpectedFps = initExpectedFps
@@ -310,17 +321,31 @@ extension TailRTCSession {
         return (created, oldEncoder, lowLatencyRateControl)
     }
 
+    @discardableResult
+    func advanceVideoEncoderGeneration() -> UInt64 {
+        encodeLock.withLock {
+            videoEncoderGeneration &+= 1
+            return videoEncoderGeneration
+        }
+    }
+
+    func prepareVideoEncoder(width: Int, height: Int, color: MediaColor, generation: UInt64) {
+        encodeLock.withLock {
+            guard !isClosed, vtEncoder == nil, videoEncoderGeneration == generation else { return }
+            _ = ensureEncoderLocked(width: Int32(width), height: Int32(height), color: color)
+        }
+    }
+
     func setPostStopSettle(_ active: Bool) {
         encodeLock.withLock {
             isPostStopSettle = active
         }
     }
 
-    private static func isWideGamutPixelBuffer(_ pixelBuffer: CVPixelBuffer) -> Bool {
-        guard let raw = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) else {
-            return false
-        }
-        return CFEqual(raw, kCVImageBufferColorPrimaries_P3_D65)
+    private static func pixelColor(_ buffer: CVPixelBuffer) -> MediaColor {
+        if CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange { return .hdr10 }
+        guard let raw = CVBufferCopyAttachment(buffer, kCVImageBufferColorPrimariesKey, nil) else { return .standard }
+        return CFEqual(raw, kCVImageBufferColorPrimaries_P3_D65) ? .displayP3 : .standard
     }
 
     static let hevcMaxPtsStepNs: Int64 = 500_000_000
@@ -346,13 +371,29 @@ extension TailRTCSession {
         let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
         guard width > 0, height > 0 else { return }
-        let frameWideGamut = Self.isWideGamutPixelBuffer(pixelBuffer)
+        let frameColor = Self.pixelColor(pixelBuffer)
 
         let (session, oldEncoder, lowLatency, shouldForceKF, vtPtsNs, frameDurationNs, expectedFpsUpdate, settleActive): (VTCompressionSession?, OwnedVTEncoder?, Bool, Bool, Int64, Int64, Int?, Bool) = encodeLock.withLock {
             guard !isClosed else { return (nil, nil, false, false, 0, 0, nil, false) }
-            let (enc, old, isLL) = ensureEncoderLocked(width: width, height: height, wideGamut: frameWideGamut)
+            var preferSpeed = vtPrefersSpeed
+            if isHEVC {
+                if isPostStopSettle {
+                    hevcMotionFrames = 0
+                    if hevcLastMotionNs > 0, timestampNs - hevcLastMotionNs >= 150_000_000 {
+                        preferSpeed = false
+                    }
+                } else {
+                    let motionGapNs = max(Int64(50_000_000), Int64(2_000_000_000 / max(1, targetFps)))
+                    let delta = timestampNs - hevcLastMotionNs
+                    hevcMotionFrames = delta > 0 && delta <= motionGapNs ? min(3, hevcMotionFrames + 1) : 1
+                    hevcLastMotionNs = timestampNs
+                    if hevcMotionFrames >= 3 { preferSpeed = true }
+                }
+            }
+            let modeChanged = isHEVC && vtEncoder != nil && vtPrefersSpeed != preferSpeed
+            let (enc, old, isLL) = ensureEncoderLocked(width: width, height: height, color: frameColor, preferSpeed: preferSpeed)
             let (kf, kfDropped, currentBps): (Bool, Bool, Int) = stateLock.withLock { state in
-                let result = forceKeyFrame || state.pendingKeyFrame
+                let result = (old != nil && !modeChanged) || forceKeyFrame || state.pendingKeyFrame
                 state.pendingKeyFrame = false
                 return (result, state.keyFrameDropCount > 0, state.targetBitrateBps)
             }
@@ -432,6 +473,9 @@ extension TailRTCSession {
         }
 
         if let oldEncoder {
+            if isHEVC {
+                VTCompressionSessionCompleteFrames(oldEncoder.session, untilPresentationTimeStamp: .invalid)
+            }
             oldEncoder.invalidateAndRelease()
         }
         guard let session else { return }

@@ -143,6 +143,28 @@ static void test_real_libxkbcommon_if_present(void) {
     tr_xkb_destroy(&xkb);
 }
 
+static void test_unicode_keymap(void) {
+    tr_xkb_t xkb;
+    tr_xkb_init(&xkb);
+    CHECK(xkb.api.loaded && xkb.ctx);
+    const uint32_t codepoints[] = {0xe9, 0x4f60, 0x597d, 0x65e5, 0xd55c, 0x1f680, 0x10ffff};
+    for (size_t cycle = 0; cycle < 128; cycle++) {
+        for (size_t i = 0; i < sizeof(codepoints)/sizeof(codepoints[0]); i++) {
+            char map[512];
+            size_t len = tr_xkb_unicode_keymap(codepoints[i], map, sizeof(map));
+            CHECK(len > 0 && tr_xkb_load_keymap(&xkb, map, len, NULL) == 1);
+            CHECK(xkb.api.state_key_get_utf32(xkb.state, 255) == codepoints[i]);
+        }
+        CHECK(tr_xkb_load_keymap(&xkb, k_us_evdev_keymap, sizeof(k_us_evdev_keymap), NULL) == 1);
+        CHECK(xkb.api.state_key_get_utf32(xkb.state, 38) == 'a');
+    }
+    char map[512];
+    CHECK(!tr_xkb_unicode_keymap(0xd800, map, sizeof(map)));
+    CHECK(!tr_xkb_unicode_keymap(0x110000, map, sizeof(map)));
+    CHECK(!tr_xkb_unicode_keymap(0x4f60, map, 2));
+    tr_xkb_destroy(&xkb);
+}
+
 static void test_utf8_and_char_lookup_fallback(void) {
     /* Valid multi-byte UTF-8 */
     const char *s = "A\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80";
@@ -253,6 +275,7 @@ static void test_hypr_parsing_and_security(void) {
 
 int main(void) {
     test_real_libxkbcommon_if_present();
+    test_unicode_keymap();
     test_utf8_and_char_lookup_fallback();
     test_hypr_parsing_and_security();
     puts("test_input_xkb: OK");

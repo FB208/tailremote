@@ -451,6 +451,23 @@ bool Desktop::convertWithShader(ID3D11Texture2D* texture, std::string* err) {
 }
 
 bool Desktop::convert(ID3D11Texture2D* texture, std::string* err) {
+    if (texture != capturedFrame_.Get()) {
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        D3D11_TEXTURE2D_DESC cached{};
+        if (capturedFrame_) capturedFrame_->GetDesc(&cached);
+        if (cached.Width != desc.Width || cached.Height != desc.Height || cached.Format != desc.Format) {
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.CPUAccessFlags = desc.MiscFlags = 0;
+            ComPtr<ID3D11Texture2D> captured;
+            if (!setHrError(device_->CreateTexture2D(&desc, nullptr, &captured), "Create captured desktop texture", err))
+                return false;
+            capturedFrame_ = std::move(captured);
+        }
+        context_->CopyResource(capturedFrame_.Get(), texture);
+        texture = capturedFrame_.Get();
+    }
     if (yRtv_ && uvRtv_ && fullscreenVs_ && yPs_ && uvPs_ && colorParamsCb_) {
         return convertWithShader(texture, err);
     }
@@ -473,6 +490,7 @@ bool Desktop::convert(ID3D11Texture2D* texture, std::string* err) {
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = input.Get();
-    return setHrError(processorContext_->VideoProcessorBlt(processor_.Get(), output_.Get(), 0, 1, &stream), "Convert desktop to NV12", err);
+    if (!setHrError(processorContext_->VideoProcessorBlt(processor_.Get(), output_.Get(), 0, 1, &stream), "Convert desktop to NV12", err)) return false;
+    return true;
 }
 } // namespace tv

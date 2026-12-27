@@ -3,6 +3,7 @@
 #endif
 
 #include "tr_portal_internal.h"
+#include <stdlib.h>
 
 #ifdef TAILREMOTE_HAS_SDBUS
 
@@ -13,12 +14,13 @@ static int portal_input_call(void *ctx, enum tr_portal_input op,
         "NotifyPointerAxis", "NotifyPointerAxisDiscrete", "NotifyKeyboardKeycode",
         "NotifyKeyboardKeysym",
     };
-    tr_portal_session_t *ps = ctx;
+    tr_portal_route_t *route = ctx;
+    tr_portal_session_t *ps = route->session;
     pthread_mutex_lock(&ps->mu);
     int r = -1;
     if (!atomic_load(&ps->open)) goto done;
     if (ps->eis) {
-        r = tr_portal_eis_input(ps, op, x, y, code, state);
+        r = tr_portal_eis_input(ps, route->stream, op, x, y, code, state);
         goto done;
     }
     if (!ps->bus) goto done;
@@ -29,7 +31,11 @@ static int portal_input_call(void *ctx, enum tr_portal_input op,
     if (r >= 0) {
         switch (op) {
         case TR_PORTAL_ABSOLUTE:
-            r = sd_bus_message_append(m, "udd", ps->stream_node_id, x, y); break;
+            if (ps->uses_mutter && !ps->is_virtual && route->stream->display.scale > 0) {
+                x *= route->stream->display.scale;
+                y *= route->stream->display.scale;
+            }
+            r = sd_bus_message_append(m, "udd", route->stream->node_id, x, y); break;
         case TR_PORTAL_RELATIVE:
         case TR_PORTAL_SCROLL:
             r = sd_bus_message_append(m, "dd", x, y); break;
@@ -51,15 +57,20 @@ done:
 }
 
 static void ops_ref(void *ctx) {
-    (void)tr_portal_session_ref((tr_portal_session_t *)ctx);
+    tr_portal_route_t *route = ctx;
+    atomic_fetch_add(&route->refs, 1);
 }
 
 static void ops_unref(void *ctx) {
-    tr_portal_session_unref((tr_portal_session_t *)ctx);
+    tr_portal_route_t *route = ctx;
+    if (atomic_fetch_sub(&route->refs, 1) != 1) return;
+    tr_portal_session_unref(route->session);
+    free(route);
 }
 
 static void ops_stream_size(void *ctx, uint32_t *w, uint32_t *h) {
-    tr_portal_session_stream_size((const tr_portal_session_t *)ctx, w, h);
+    tr_portal_route_t *route = ctx;
+    tr_portal_stream_size(route->session, route->stream, w, h);
 }
 
 static int ops_pointer_motion_abs(void *ctx, double x, double y) {

@@ -159,10 +159,11 @@ else
     DEPENDS="libc6, libssl3t64 | libssl3, libwayland-client0, libpipewire-0.3-0t64 | libpipewire-0.3-0, libsystemd0, libei1, ${DLOPEN_DEPENDS}"
 fi
 
+SW_CODEC_RECOMMENDS="libx264-165 | libx264-164 | libx264-163 | libopenh264-8 | libopenh264-7 | libopenh264-6"
 if [[ "$ARCH" == "amd64" ]]; then
-    RECOMMENDS="libva2, libva-drm2, mesa-va-drivers, intel-media-va-driver, libx264-164 | libx264-163 | libopenh264-7, xdg-desktop-portal, wl-clipboard"
+    RECOMMENDS="libva2, libva-drm2, mesa-va-drivers, intel-media-va-driver, ${SW_CODEC_RECOMMENDS}, xdg-desktop-portal, wl-clipboard"
 else
-    RECOMMENDS="libva2, libva-drm2, mesa-va-drivers, libx264-164 | libx264-163 | libopenh264-7, xdg-desktop-portal, wl-clipboard"
+    RECOMMENDS="libva2, libva-drm2, mesa-va-drivers, ${SW_CODEC_RECOMMENDS}, xdg-desktop-portal, wl-clipboard"
 fi
 
 install -dm755 "${STAGE_DIR}/DEBIAN"
@@ -217,6 +218,14 @@ chmod 0755 "${STAGE_DIR}/DEBIAN/postrm"
 mkdir -p "$OUT_DIR"
 DEB_PATH="${OUT_DIR}/tailremote_${VERSION}_${ARCH}.deb"
 dpkg-deb --build --root-owner-group -Zxz -z9 -Sextreme "$STAGE_DIR" "$DEB_PATH"
+
+if [[ "$ARCH" == "amd64" ]]; then
+    DATA_FILTERS=(--x86 --lzma2=preset=9e,dict=1MiB,lc=4,lp=0,pb=0,mf=bt2,nice=128,depth=1024)
+else
+    DATA_FILTERS=(--lzma2=preset=9e,dict=1MiB,lc=1,lp=2,pb=2,mf=bt2,nice=64,depth=0)
+fi
+dpkg-deb --fsys-tarfile "$DEB_PATH" | xz -T1 -c "${DATA_FILTERS[@]}" > "${WORK_DIR}/data.tar.xz"
+ar rD "$DEB_PATH" "${WORK_DIR}/data.tar.xz"
 
 DEB_BYTES="$(wc -c < "$DEB_PATH" | tr -d ' ')"
 echo "Built ${DEB_PATH} (${DEB_BYTES} bytes)"

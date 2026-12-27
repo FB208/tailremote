@@ -298,6 +298,8 @@ typedef struct tailrtc_rtp_sender_s {
     uint32_t octets_sent;
     uint32_t last_rtp_ts;
     uint64_t last_rtp_mono_ms;
+    uint64_t clock_mono_ms;
+    uint32_t clock_rtp_ts;
 } tailrtc_rtp_sender_t;
 
 void tailrtc_rtp_sender_init(tailrtc_rtp_sender_t *sender,
@@ -446,6 +448,7 @@ void tailrtc_sctp_destroy(tailrtc_sctp_t *sctp);
 void tailrtc_sctp_start(tailrtc_sctp_t *sctp, uint64_t now_ms);
 int tailrtc_sctp_feed_packet(tailrtc_sctp_t *sctp, const uint8_t *pkt, size_t len, uint64_t now_ms);
 void tailrtc_sctp_tick(tailrtc_sctp_t *sctp, uint64_t now_ms);
+uint64_t tailrtc_sctp_next_timeout_ms(const tailrtc_sctp_t *sctp, uint64_t now_ms);
 
 /* Thread-safe enqueue for user DataChannel messages (drains on I/O thread). */
 int tailrtc_sctp_enqueue_text(tailrtc_sctp_t *sctp, const char *utf8, size_t len);
@@ -501,7 +504,10 @@ struct tailrtc_s {
     int is_dual_stack;
     uint16_t local_port;
 #if defined(_WIN32)
-    tailrtc_sock_t wake_sock;
+    WSAEVENT sock_event;
+    HANDLE wake_event;
+    HANDLE pacer_timer;
+    long sock_event_mask;
 #else
     int wake_pipe[2];
 #endif
@@ -559,6 +565,7 @@ struct tailrtc_s {
     _Atomic int audio_stereo;
 
     /* I/O-thread-only TX/RTX/BWE/Pacer state (zero lock contention on hot path) */
+    unsigned rtx_remaining;
     uint16_t rtx_seq;
     uint16_t twcc_seq;
     int has_protected_slot;
@@ -574,6 +581,7 @@ struct tailrtc_s {
     uint64_t socket_stall_since_ms;
     uint64_t last_impairment_us;
     int playout_elevated;
+    uint64_t last_audio_send_us;
     tailrtc_bwe_t bwe;
     tailrtc_rtp_hist_entry_t rtp_history[TAILRTC_HISTORY_SLOTS];
 
@@ -602,8 +610,8 @@ struct tailrtc_s {
     _Atomic int slab_oversized_stepdown;
 
     tailrtc_mutex_t stats_lock;
-    uint64_t packets_sent;
-    uint64_t bytes_sent;
+    _Atomic uint64_t packets_sent;
+    _Atomic uint64_t bytes_sent;
     uint64_t frames_sent;
     uint64_t keyframes_sent;
     uint64_t pli_count;
@@ -666,6 +674,7 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc);
 
 /* ---- Utility ---- */
 uint64_t tailrtc_now_ms(void);
+uint64_t tailrtc_media_now_ms(void);
 uint64_t tailrtc_now_us(void);
 uint64_t tailrtc_now_unix_us(void);
 

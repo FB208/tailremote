@@ -3,6 +3,7 @@
 
 #include <dlfcn.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 enum {
@@ -598,4 +599,15 @@ bool tr_xkb_lookup_char(const tr_xkb_t *xkb, uint32_t codepoint, tr_xkb_char_key
 
     const uint32_t shift_mask = (xkb && xkb->shift_mask != 0u) ? xkb->shift_mask : 1u;
     return lookup_us_ascii_fallback(codepoint, shift_mask, active, out);
+}
+
+size_t tr_xkb_unicode_keymap(uint32_t cp, char *out, size_t cap) {
+    if (!out || cp < 0x20u || cp == 0x7fu || cp > 0x10ffffu ||
+        (cp >= 0xd800u && cp <= 0xdfffu)) return 0;
+    int n = snprintf(out, cap,
+        "xkb_keymap { xkb_keycodes { minimum=8; maximum=255; <TEXT>=255; }; "
+        "xkb_types { type \"ONE_LEVEL\" { modifiers=None; map[None]=Level1; }; }; "
+        "xkb_compatibility {}; xkb_symbols \"tailremote_unicode\" { key <TEXT> { type=\"ONE_LEVEL\", "
+        "[ 0x%08X ] }; }; };", cp < 0x100u ? cp : (0x01000000u | cp));
+    return n > 0 && (size_t)n < cap ? (size_t)n + 1u : 0;
 }

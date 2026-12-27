@@ -396,7 +396,7 @@ final class BinaryInputTests: XCTestCase {
         session.handleDirect(Self.makeKeyFrame(down: false, mods: 0x00, code: "Fn"))
         XCTAssertEqual(posted.count, 4)
         XCTAssertEqual(posted[0].type, .flagsChanged)
-        XCTAssertEqual(posted[0].flags, [.maskControl])
+        XCTAssertEqual(posted[0].flags, [.maskControl, CGEventFlags(rawValue: 0x01)])
         XCTAssertEqual(posted[1].type, .flagsChanged)
         XCTAssertEqual(posted[1].flags, [])
         XCTAssertEqual(posted[2].type, .flagsChanged)
@@ -559,7 +559,16 @@ final class BinaryInputTests: XCTestCase {
         let session = PlatformInputSession(bounds: CGRect(x: 0, y: 0, width: 1001, height: 1001)) {
             posted.append($0)
         }
-        for (code, expected) in [("ContextMenu", Int64(0x6E)), ("IntlHash", Int64(0x2A)), ("Backslash", Int64(0x2A))] {
+        for (code, expected) in [
+            ("ContextMenu", Int64(0x6E)),
+            ("IntlHash", Int64(0x2A)),
+            ("Backslash", Int64(0x2A)),
+            ("Lang1", Int64(0x68)),
+            ("Lang2", Int64(0x66)),
+            ("KanaMode", Int64(0x68)),
+            ("Convert", Int64(0x68)),
+            ("NonConvert", Int64(0x66)),
+        ] {
             posted.removeAll()
             session.handleDirect(Self.makeKeyFrame(down: true, code: code))
             session.handleDirect(Self.makeKeyFrame(down: false, code: code))
@@ -569,5 +578,65 @@ final class BinaryInputTests: XCTestCase {
             XCTAssertEqual(posted[0].getIntegerValueField(.keyboardEventKeycode), expected)
             XCTAssertEqual(posted[1].getIntegerValueField(.keyboardEventKeycode), expected)
         }
+    }
+
+    @MainActor
+    func testKoreanHangulModeShortcutParsingAndKeyHandling() {
+        XCTAssertEqual(
+            PlatformInputSession.parseInputSourceShortcut(from: nil),
+            PlatformInputSession.InputSourceShortcut(keyCode: 0x31, flags: .maskControl)
+        )
+        let customF19: [String: Any] = [
+            "60": [
+                "enabled": 1,
+                "value": ["parameters": [65535, 80, Int(CGEventFlags.maskSecondaryFn.rawValue)], "type": "standard"],
+            ],
+        ]
+        let parsedF19 = PlatformInputSession.parseInputSourceShortcut(from: customF19)
+        XCTAssertEqual(parsedF19, PlatformInputSession.InputSourceShortcut(keyCode: 0x50, flags: .maskSecondaryFn))
+        XCTAssertEqual(
+            PlatformInputSession.shortcutEventFlags(for: PlatformInputSession.InputSourceShortcut(keyCode: 0x50, flags: [])),
+            [.maskSecondaryFn]
+        )
+
+        let fallback61: [String: Any] = [
+            "60": ["enabled": 0],
+            "61": [
+                "enabled": 1,
+                "value": [
+                    "parameters": [
+                        32,
+                        49,
+                        Int(CGEventFlags.maskControl.rawValue | CGEventFlags.maskAlternate.rawValue),
+                    ],
+                    "type": "standard",
+                ],
+            ],
+        ]
+        XCTAssertEqual(
+            PlatformInputSession.parseInputSourceShortcut(from: fallback61),
+            PlatformInputSession.InputSourceShortcut(keyCode: 0x31, flags: [.maskControl, .maskAlternate])
+        )
+        XCTAssertNil(PlatformInputSession.parseInputSourceShortcut(from: [
+            "60": ["enabled": 0],
+            "61": ["enabled": 0],
+        ]))
+
+        var posted: [CGEvent] = []
+        let session = PlatformInputSession(bounds: CGRect(x: 0, y: 0, width: 1001, height: 1001)) {
+            posted.append($0)
+        }
+        session.handleDirect(Self.makeKeyFrame(down: true, isRepeat: true, code: "HangulMode"))
+        session.handleDirect(Self.makeKeyFrame(down: false, isRepeat: false, code: "HangulMode"))
+        session.releaseHeld()
+        XCTAssertTrue(posted.isEmpty)
+
+        session.handleDirect(Self.makeKeyFrame(down: true, mods: 0x04, code: "AltRight"))
+        session.handleDirect(Self.makeKeyFrame(down: false, mods: 0x00, code: "AltRight"))
+        XCTAssertEqual(posted.count, 2)
+        XCTAssertEqual(posted[0].type, .flagsChanged)
+        XCTAssertEqual(posted[0].getIntegerValueField(.keyboardEventKeycode), 0x3D)
+        XCTAssertEqual(posted[1].type, .flagsChanged)
+        XCTAssertEqual(posted[1].getIntegerValueField(.keyboardEventKeycode), 0x3D)
     }
 }

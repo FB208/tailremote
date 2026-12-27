@@ -76,6 +76,7 @@ enum AITroubleshoot {
     /// (install/login Tailscale, or enable HTTPS in Admin Console).
     static func isSimpleTailscalePrerequisite(_ error: String) -> Bool {
         error.contains("login.tailscale.com/admin/dns")
+            || error == TSAccess.AccessError.notInstalled.errorDescription
             || error == "Connect Tailscale to continue."
             || error == "Connect to Tailscale."
             || error == TSAccess.AccessError.reconnecting.errorDescription

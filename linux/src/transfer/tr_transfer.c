@@ -254,6 +254,9 @@ tr_transfer_t *tr_transfer_create(void) {
     tr_transfer_t *t = (tr_transfer_t *)calloc(1, sizeof(*t));
     if (!t) return NULL;
     pthread_mutex_init(&t->mu, NULL);
+    atomic_init(&t->clip_polling, false);
+    pthread_mutex_init(&t->clip_mu, NULL);
+    pthread_cond_init(&t->clip_cv, NULL);
     tr_transfer_ensure_staging_dir(t->clipboard_dir, sizeof(t->clipboard_dir));
     tr_transfer_prune_staging(t->clipboard_dir, 600, NULL);
     return t;
@@ -261,6 +264,15 @@ tr_transfer_t *tr_transfer_create(void) {
 
 void tr_transfer_destroy(tr_transfer_t *t) {
     if (!t) return;
+    pthread_mutex_lock(&t->mu);
+    t->monitor_stop = true;
+    pthread_cond_signal(&t->clip_cv);
+    pthread_mutex_unlock(&t->mu);
+    if (t->monitor_started) pthread_join(t->clip_thread, NULL);
+    pthread_cond_destroy(&t->clip_cv);
+    pthread_mutex_destroy(&t->clip_mu);
+    free(t->clip_data);
+    free(t->clip_frame);
     free(t->last_png);
     pthread_mutex_destroy(&t->mu);
     free(t);

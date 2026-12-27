@@ -154,7 +154,11 @@ uint32_t tr_pw_build_buffer_meta_params(struct spa_pod_builder *b,
             (int32_t)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 64 * 64 * 4),
             (int32_t)sizeof(struct spa_meta_cursor),
             (int32_t)(sizeof(struct spa_meta_cursor) + sizeof(struct spa_meta_bitmap) + 512 * 512 * 4)));
-    return 2u;
+    out[2] = spa_pod_builder_add_object(
+        b, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+        SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Header),
+        SPA_PARAM_META_size, SPA_POD_Int(sizeof(struct spa_meta_header)));
+    return 3u;
 }
 
 void tr_pw_update_cursor_meta(tr_pw_cursor_state_t *cs,
@@ -166,7 +170,8 @@ void tr_pw_update_cursor_meta(tr_pw_cursor_state_t *cs,
     if (!meta || !meta->data || meta->size < sizeof(struct spa_meta_cursor)) {
         return;
     }
-    const struct spa_meta_cursor *mc = (const struct spa_meta_cursor *)meta->data;
+    const struct spa_meta_cursor *mc = spa_buffer_find_meta_data(
+        buf, SPA_META_Cursor, sizeof(struct spa_meta_cursor));
     bool has_bitmap_hdr = false;
     uint32_t spa_bitmap_fmt = 0u;
     uint32_t bmp_w = 0u;
@@ -177,9 +182,10 @@ void tr_pw_update_cursor_meta(tr_pw_cursor_state_t *cs,
     size_t px_avail = 0u;
 
     if (mc->bitmap_offset >= sizeof(struct spa_meta_cursor) &&
-        mc->bitmap_offset + sizeof(struct spa_meta_bitmap) <= meta->size) {
-        const struct spa_meta_bitmap *mb =
-            (const struct spa_meta_bitmap *)((const uint8_t *)mc + mc->bitmap_offset);
+        (size_t)mc->bitmap_offset + sizeof(struct spa_meta_bitmap) <= meta->size) {
+        struct spa_meta_bitmap bitmap;
+        memcpy(&bitmap, (const uint8_t *)mc + mc->bitmap_offset, sizeof(bitmap));
+        const struct spa_meta_bitmap *mb = &bitmap;
         has_bitmap_hdr = true;
         spa_bitmap_fmt = mb->format;
         bmp_w = mb->size.width;
@@ -203,6 +209,9 @@ void tr_pw_update_cursor_meta(tr_pw_cursor_state_t *cs,
 
 uint32_t tr_pw_spa_format_to_drm(uint32_t spa_video_format) {
     switch (spa_video_format) {
+        case TR_PW_SPA_FMT_P010: return TR_DRM_FORMAT_P010;
+        case TR_PW_SPA_FMT_XBGR10: return TR_DRM_FORMAT_XBGR2101010;
+        case TR_PW_SPA_FMT_ABGR10: return TR_DRM_FORMAT_ABGR2101010;
         case TR_PW_SPA_FMT_BGRX:
             return TR_DRM_FORMAT_XRGB8888;
         case TR_PW_SPA_FMT_BGRA:
@@ -249,16 +258,21 @@ bool tr_pw_calc_frame_layout(uint32_t drm_format,
     if (drm_format != TR_DRM_FORMAT_XRGB8888 &&
         drm_format != TR_DRM_FORMAT_ARGB8888 &&
         drm_format != TR_DRM_FORMAT_XBGR8888 &&
-        drm_format != TR_DRM_FORMAT_ABGR8888) {
+        drm_format != TR_DRM_FORMAT_ABGR8888 &&
+        drm_format != TR_DRM_FORMAT_ABGR2101010 &&
+        drm_format != TR_DRM_FORMAT_XBGR2101010 &&
+        drm_format != TR_DRM_FORMAT_P010) {
         return false;
     }
 
-    uint32_t min_stride = width * 4u;
+    uint32_t min_stride = width * (drm_format == TR_DRM_FORMAT_P010 ? 2u : 4u);
+    if (drm_format == TR_DRM_FORMAT_P010 && ((width | height) & 1u)) return false;
     uint32_t stride = (chunk_stride > 0u) ? chunk_stride : min_stride;
     if (stride < min_stride) {
         return false;
     }
     size_t min_size = (size_t)stride * (size_t)height;
+    if (drm_format == TR_DRM_FORMAT_P010) min_size += min_size / 2;
     if (out_stride) *out_stride = stride;
     if (out_min_size) *out_min_size = min_size;
 
@@ -277,11 +291,16 @@ bool tr_pw_calc_frame_layout(uint32_t drm_format,
 void tr_pw_cursor_state_init(tr_pw_cursor_state_t *cs, bool show_cursor) {
     if (!cs) return;
     memset(cs, 0, sizeof(*cs));
+    tr_pw_hdr_cursor_init();
     cs->show_cursor = show_cursor;
+    cs->pixels_cap = 512u * 512u * 4u;
+    cs->pixels = malloc(cs->pixels_cap);
+    if (!cs->pixels) cs->pixels_cap = 0;
 }
 
 void tr_pw_cursor_state_destroy(tr_pw_cursor_state_t *cs) {
     if (!cs) return;
+    free(cs->shapes);
     free(cs->pixels);
     free(cs->scratch);
     memset(cs, 0, sizeof(*cs));
@@ -330,25 +349,20 @@ bool tr_pw_cursor_state_update_bitmap(tr_pw_cursor_state_t *cs,
         drm_format != TR_DRM_FORMAT_ABGR8888 && drm_format != TR_DRM_FORMAT_XBGR8888) {
         return false;
     }
-    uint32_t min_stride = width * 4u;
+    uint32_t min_stride = width * (drm_format == TR_DRM_FORMAT_P010 ? 2u : 4u);
+    if (drm_format == TR_DRM_FORMAT_P010 && ((width | height) & 1u)) return false;
     uint32_t use_stride = (stride >= min_stride) ? stride : min_stride;
-    size_t need = (size_t)use_stride * (size_t)height;
-    if (pixels_size < need) {
+    size_t need = (size_t)min_stride * height;
+    if ((size_t)(height - 1) * use_stride + min_stride > pixels_size) {
         return false;
     }
-    if (cs->pixels_cap < need) {
-        uint8_t *nb = (uint8_t *)realloc(cs->pixels, need);
-        if (!nb) {
-            return false;
-        }
-        cs->pixels = nb;
-        cs->pixels_cap = need;
-    }
-    memcpy(cs->pixels, pixels, need);
+    if (cs->pixels_cap < need) return false;
+    for (uint32_t y = 0; y < height; ++y)
+        memcpy(cs->pixels + (size_t)y * min_stride, pixels + (size_t)y * use_stride, min_stride);
     cs->drm_format = drm_format;
     cs->width = width;
     cs->height = height;
-    cs->stride = use_stride;
+    cs->stride = min_stride;
     cs->hot_x = hot_x;
     cs->hot_y = hot_y;
     cs->has_bitmap = true;
@@ -374,24 +388,31 @@ void tr_pw_cursor_state_handle_meta(tr_pw_cursor_state_t *cs,
                                     int32_t *out_y,
                                     bool *out_has_pos) {
     if (!cs) return;
-    if (cursor_id == 0u) {
-        tr_pw_cursor_state_set_cursor_visible(cs, false);
-        return;
-    }
+    if (cursor_id == 0u) return;
     if (out_x) *out_x = pos_x;
     if (out_y) *out_y = pos_y;
     if (out_has_pos) *out_has_pos = true;
 
-    if (!has_bitmap_hdr) {
-        tr_pw_cursor_state_set_cursor_visible(cs, cs->has_bitmap);
-        return;
-    }
-    if (spa_bitmap_fmt == 0u || bmp_offset == 0u || bmp_w == 0u || bmp_h == 0u) {
+    if (!has_bitmap_hdr || spa_bitmap_fmt == 0u) return;
+    if (bmp_offset == 0u || bmp_w == 0u || bmp_h == 0u) {
+        cs->bitmap_hash = 0;
+        cs->shape = 1;
+        cs->shape_known = true;
         tr_pw_cursor_state_clear_bitmap(cs);
         return;
     }
     uint32_t drm_fmt = tr_pw_spa_format_to_drm(spa_bitmap_fmt);
     if (drm_fmt != 0u && pixels != NULL) {
+        cs->shape = tr_cursor_bitmap_match(cs->shapes, pixels, pixels_size,
+            bmp_w, bmp_h, bmp_stride,
+            drm_fmt == TR_DRM_FORMAT_ARGB8888 || drm_fmt == TR_DRM_FORMAT_XRGB8888,
+            drm_fmt == TR_DRM_FORMAT_XRGB8888 || drm_fmt == TR_DRM_FORMAT_XBGR8888,
+            &cs->bitmap_hash);
+        cs->shape_known = true;
+        if (cs->shape == 1) {
+            tr_pw_cursor_state_clear_bitmap(cs);
+            return;
+        }
         (void)tr_pw_cursor_state_update_bitmap(
             cs, drm_fmt, bmp_w, bmp_h, bmp_stride, hot_x, hot_y, pixels, pixels_size);
     }
@@ -424,14 +445,7 @@ const uint8_t *tr_pw_cursor_state_apply(tr_pw_cursor_state_t *cs,
         return src_frame;
     }
 
-    if (cs->scratch_cap < src_size) {
-        uint8_t *nb = (uint8_t *)realloc(cs->scratch, src_size);
-        if (!nb) {
-            return src_frame;
-        }
-        cs->scratch = nb;
-        cs->scratch_cap = src_size;
-    }
+    if (cs->scratch_cap < src_size) return src_frame;
     memcpy(cs->scratch, src_frame, src_size);
 
     const bool dst_is_rgbx = (frame_drm_fmt == TR_DRM_FORMAT_ABGR8888 ||
