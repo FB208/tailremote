@@ -188,6 +188,7 @@ final class UpdaterMenuTests: XCTestCase {
         return appURL
     }
 
+    // 构造使用 GitHub 渠道桩协议的测试更新器实例
     func makeTestUpdater(executableURL: URL?) -> AppUpdater {
         AppUpdater(
             makeSessionConfiguration: {
@@ -195,7 +196,8 @@ final class UpdaterMenuTests: XCTestCase {
                 config.protocolClasses = [StubUpdaterURLProtocol.self]
                 return config
             },
-            executableURLProvider: { executableURL }
+            executableURLProvider: { executableURL },
+            channelProvider: { "github" }
         )
     }
 
