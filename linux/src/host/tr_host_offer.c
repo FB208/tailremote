@@ -1,4 +1,5 @@
 #include "tr_host_internal.h"
+#include "capture/drm/tr_capture_hdr_display.h"
 #include "util/tr_curl.h"
 
 #include <stdio.h>
@@ -492,7 +493,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         }
         tr_host_teardown_session_resources(displaced[i]);
     }
-    if (need_wake || published) tr_host_wake_reaper(host);
+    if (need_wake) tr_host_wake_reaper(host);
 
     if (!published) {
         tr_host_teardown_session_resources(s);
@@ -523,7 +524,9 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     tr_jb_kv_str(&jb, "sdp", answer_sdp);
     if (used_fallback) {
         tr_jb_key(&jb, "display");
-        tr_host_write_display_json(&jb, &fallback_disp);
+        tr_host_write_display_json(&jb, &fallback_disp,
+                                   tr_capture_display_hdr(&fallback_disp) && tr_encoder_supports_hdr10(),
+                                   tr_capture_detect_backend());
     }
     tr_jb_obj_end(&jb);
     size_t jlen = 0;
